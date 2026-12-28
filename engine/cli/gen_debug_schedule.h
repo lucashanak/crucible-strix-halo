@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // gen --debug-schedule. Diagnostic only, off unless the option is
 // given; serve never reaches it. It runs the prompt in an explicit chunk schedule, so a per-layer --dump of a cold
 // prefill can be compared with the schedule of a server extend (a slot resume runs an 8-row Forward head, then bulk
@@ -7,6 +8,8 @@
 #pragma once
 #include <chrono>
 #include <filesystem>
+
+#include "../runtime/prefill_lanes.h"
 
 struct DebugChunk {
   int rows = 0;
@@ -99,7 +102,11 @@ template <class E> GenResult RunDebugSchedule(E& eng, const GenOptions& o) {
     throw std::invalid_argument("--debug-schedule needs greedy spec 0 without a conversation");
   const std::vector<DebugChunk> chunks = ParseDebugSchedule(o.debug_schedule);
   size_t total = 0;
-  for (const auto& c : chunks) total += size_t(c.rows);
+  for (const auto& c : chunks) {
+    total += size_t(c.rows);
+    if (!c.forward && crucible::PrefillLanes::ShortTail(c.rows, crucible::EngineLaneRows(eng)))
+      throw std::invalid_argument("a chunk ends in a prompt lane of 8 rows or fewer: " + std::to_string(c.rows));
+  }
   if (total != o.ids.size()) throw std::invalid_argument("the schedule rows must sum to the prompt length");
   const int step = std::max(eng.PrefillRows(), 1);
   GenResult res;

@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #include "batch_mock_engine.h"
 #include "../engine/serve/batch_conversation_cache.h"
 #include "../engine/serve/batch_mtp_history.h"
@@ -2305,6 +2306,22 @@ int main() {
     assert(chunk_stacks_calls == 0);  // deferred past TTFT until SettlePrompt
     wide_sess.SettlePrompt();
     assert(chunk_stacks_calls == 12 && skip_warm_calls == 12);
+
+    // An engine whose batch pass is narrower than its launch (two-device split: one lane) gets a pass of that width.
+    {
+      struct LaneMockEngine : MockEngine {
+        int PrefillBatchRows() const { return 4096; }
+      } e;
+      e.context = 1024; e.prefill_rows = 4096; e.launch_rows = 8192;
+      crucible::BatchSession<LaneMockEngine> s(e, 12);
+      for (uint64_t id : ids12) {
+        auto req = Request(int(id % 16), 4);
+        req.ids.assign(384, int(id % 16));
+        s.Open(id, req, true);
+      }
+      assert(s.PrefillBatch(ids12).size() == 12);
+      assert(e.prefill_batch_widths == std::vector<int>{3840});  // the other two prompts run alone
+    }
 
     // Regression (CRITICAL-2): if a later span in PrefillBatch ends on token 0 (Ends == true) while an earlier
     // span stays deferred (!Ends), calling chunk_stacks on the Ends span must NOT run before the earlier span

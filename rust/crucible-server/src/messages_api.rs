@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! server/messages_api.py: POST /v1/messages (Anthropic Messages API) on the chat path.
 //!
 //! The request maps to a chat request body (server/anthropic.py for messages, system, tools, tool_choice and thinking;
@@ -36,8 +37,16 @@ pub const GENERATION: [&str; 10] = [
 ];
 /// HINTS: client hints with no effect on the reply: account, routing and speed hints of the hosted API, and prompt
 /// caching (Crucible caches by itself).
-pub const HINTS: [&str; 7] =
-    ["metadata", "service_tier", "cache_control", "inference_geo", "speed", "user_profile_id", "workspace_id"];
+pub const HINTS: [&str; 8] = [
+    "metadata",
+    "service_tier",
+    "cache_control",
+    "inference_geo",
+    "speed",
+    "user_profile_id",
+    "workspace_id",
+    "context_management", // nothing is dropped; anthropic::chat_dict refuses edits other than clear_*
+];
 /// CONVERTED (FIELDS = GENERATION | HINTS | CONVERTED).
 pub const CONVERTED: [&str; 7] = anthropic::CONVERTED;
 pub const BLOCKS: [&str; 6] = ["text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"];
@@ -586,7 +595,7 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_refused_by_name_and_hints_are_accepted() {
-        for field in ["container", "mcp_servers", "context_management", "frequency", "diagnostics"] {
+        for field in ["container", "mcp_servers", "frequency", "diagnostics"] {
             let error = refused(&base(&format!(r#", "{field}": {{}}"#)));
             assert_eq!(error.message, format!("{field} is not supported by /v1/messages."));
             assert_eq!(error.param.as_deref(), Some(field));
@@ -596,6 +605,23 @@ mod tests {
         assert!(body.get("metadata").is_none() && body.get("speed").is_none());
         let error = chat_body(&j("[]")).expect_err("not an object");
         assert_eq!((error.message.as_str(), error.param.as_deref()), ("The request must be a JSON object.", None));
+    }
+
+    #[test]
+    fn context_edits_and_deferred_tools_do_not_change_the_chat_body() {
+        let tool = |more: &str| format!(r#""tools": [{{"name": "add", "input_schema": {{"type": "object"}}{more}}}]"#);
+        let plain = chat_body(&base(&format!(", {}", tool("")))).expect("plain body");
+        let edits = r#""context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}"#;
+        let body = chat_body(&base(&format!(", {edits}, {}", tool(r#", "defer_loading": true"#)))).expect("body");
+        assert!(py_eq(&body, &plain), "the deferred tool is an ordinary tool");
+        let error = refused(&base(r#", "context_management": {"edits": [{"type": "compact_20260112"}]}"#));
+        assert_eq!(error.message, "context_management supports edits of the clear_ types only.");
+        let error = refused(&base(r#", "context_management": "off""#));
+        assert_eq!(error.param.as_deref(), Some("context_management"));
+        let error = refused(&base(&format!(", {}", tool(r#", "defer_loading": "yes""#))));
+        assert_eq!(error.message, "defer_loading must be true or false.");
+        // The tool search tool is a server tool: still refused, so no client waits for a search that never runs.
+        assert!(chat_body(&base(r#", "tools": [{"type": "tool_search_tool_regex_20251119", "name": "s"}]"#)).is_err());
     }
 
     #[test]

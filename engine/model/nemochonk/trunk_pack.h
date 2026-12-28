@@ -1,5 +1,7 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "fast_load.h"
 #include "loader.h"
 #include "../../exl3/host_exl3.h"
 #include <array>
@@ -65,7 +67,7 @@ inline constexpr auto kFile="trunk.safetensors";
 inline constexpr auto kIndex="trunk.safetensors.index.json";
 inline constexpr auto kCalibration="231b1dfbfd4d50cd630a5c76d13643d15b10df9e0bbfce1cabe7eab16b5d0761";
 inline constexpr auto kIndexHash="9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c";
-inline constexpr const char* kShardHash[]={
+inline constexpr const char* const kShardHash[]={
     "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
     "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
     "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
@@ -82,9 +84,12 @@ inline std::string ShardDigest(const std::string& path) {
   }
   return hash.HexDigest();
 }
-inline void VerifyBase(const std::string& root) {
+inline void VerifyBaseIndex(const std::string& root) {
   ValidateParams(ReadText(root+"/params.json"));
   Require(ShardDigest(root+"/consolidated.safetensors.index.json")==kIndexHash,"trunk base index mismatch");
+}
+inline void VerifyBase(const std::string& root) {
+  VerifyBaseIndex(root);
   std::array<std::future<std::string>, 4> jobs;
   for (int i=0;i<4;++i)
     jobs[i]=std::async(std::launch::async,[path=root+"/"+Shard(i)] { return ShardDigest(path); });
@@ -298,7 +303,10 @@ struct Pack {
 
   // Hash exactly the bytes we upload, on the same descriptor as the header.
   // The caller publishes the jobs only after the final digest matches.
-  template<class Sink> void Upload(const File& file, const std::string& expected, Sink sink) const {
+  // With `threads`, sink runs on several threads and in any order. The digest covers the bytes that sink gets in both cases,
+  // and a mismatch throws after the last sink.
+  template<class Sink> void Upload(const File& file, const std::string& expected, Sink sink, int threads=0) const {
+    if (threads) return UploadParallel(file,expected,sink,threads);
     Sha256 hash;
     const uint64_t base=8+header.size();
     std::vector<uint8_t> raw(base);
@@ -310,19 +318,72 @@ struct Pack {
       raw.resize(field.bytes);
       file.Read(base+field.offset,raw.data(),field.bytes);
       hash.Update(raw.data(),field.bytes);
-      if (field.dtype=="I32") {
-        Require(std::memcmp(raw.data(),&kMul1,sizeof(kMul1))==0,"invalid trunk mul1 marker");
-      } else if (field.dtype=="F16") {
-        for (size_t j=1;j<field.bytes;j+=2) Require((raw[j]&0x7c)!=0x7c,"nonfinite trunk scale");
-        sink(field,raw.data());
-      } else {
-        const auto& m=matrices.at(i/3);
-        front.resize(field.bytes/sizeof(uint32_t));
-        exl3_host::RepackTrellisToFront(raw.data(),m.in,m.out,field.code,m.splits,front.data());
-        sink(field,front.data());
-      }
+      Convert(i,raw,front,sink);
     }
     Require(hash.HexDigest()==expected,"trunk payload digest mismatch");
+  }
+  template<class Sink> void Convert(size_t i, const std::vector<uint8_t>& raw, std::vector<uint32_t>& front, Sink& sink) const {
+    const auto& field=tensors[i];
+    if (field.dtype=="I32") {
+      Require(std::memcmp(raw.data(),&kMul1,sizeof(kMul1))==0,"invalid trunk mul1 marker");
+    } else if (field.dtype=="F16") {
+      for (size_t j=1;j<field.bytes;j+=2) Require((raw[j]&0x7c)!=0x7c,"nonfinite trunk scale");
+      sink(field,raw.data());
+    } else {
+      const auto& m=matrices.at(i/3);
+      front.resize(field.bytes/sizeof(uint32_t));
+      exl3_host::RepackTrellisToFront(raw.data(),m.in,m.out,field.code,m.splits,front.data());
+      sink(field,front.data());
+    }
+  }
+  // Each thread keeps its tensor until the hash, which goes in file order, has read it.
+  template<class Sink> void UploadParallel(const File& file, const std::string& expected, Sink& sink, int threads) const {
+    const uint64_t base=8+header.size();
+    std::vector<std::vector<uint8_t>> raw(tensors.size());
+    std::vector<char> ready(tensors.size());
+    size_t next=0,hashed=0;
+    std::mutex mutex;
+    std::condition_variable changed;
+    fast::Crew crew;
+    crew.on_stop=[&] { const std::lock_guard<std::mutex> lock(mutex); changed.notify_all(); };
+    for (int t=0;t<threads;++t) crew.Start([&] {
+      std::vector<uint32_t> front;
+      while (true) {
+        size_t i;
+        {
+          const std::lock_guard<std::mutex> lock(mutex);
+          if (next==tensors.size() || crew.stop) return;
+          i=next++;
+        }
+        raw[i].resize(tensors[i].bytes);
+        file.Read(base+tensors[i].offset,raw[i].data(),tensors[i].bytes);
+        { const std::lock_guard<std::mutex> lock(mutex); ready[i]=true; changed.notify_all(); }
+        Convert(i,raw[i],front,sink);
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock,[&] { return crew.stop || hashed>i; });
+        if (crew.stop) return;
+        std::vector<uint8_t>().swap(raw[i]);
+      }
+    });
+    crew.Start([&] {
+      Sha256 hash;
+      std::vector<uint8_t> head(base);
+      file.Read(0,head.data(),base);
+      hash.Update(head.data(),base);
+      for (size_t i=0;i<tensors.size();++i) {
+        {
+          std::unique_lock<std::mutex> lock(mutex);
+          changed.wait(lock,[&] { return crew.stop || ready[i]; });
+          if (crew.stop) return;
+        }
+        hash.Update(raw[i].data(),raw[i].size());
+        const std::lock_guard<std::mutex> lock(mutex);
+        hashed=i+1;
+        changed.notify_all();
+      }
+      Require(hash.HexDigest()==expected,"trunk payload digest mismatch");
+    });
+    crew.Join();
   }
 
   // Only the file digest is variable. Compare the entire canonical index, including every source,

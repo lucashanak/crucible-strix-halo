@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // One caller owns the engine. The frontend selects ready requests without blocking peers.
 #pragma once
 #include "../exl3/head_screen_policy.h"
@@ -221,7 +222,10 @@ class BatchSession {
   // Multi-slot short-prefill batch: shares dense and MoE weight reads across >= 2 cold single-chunk short prompts
   // (<= 1024 tokens each, sum <= PrefillLaunchRows) while running per-slot PLE, QSA, GDN, and prefix-cache checks.
   // Any request that hits cache, needs vision, or is ineligible falls back cleanly to single-slot Prefill(id).
-  std::vector<BatchEvent> PrefillBatch(const std::vector<uint64_t>& ids);
+  // An engine with prompt lanes (EngineLaneBatchLanes) first runs the longer prompts, each in a lane of its own.
+  // Only those launches run verify passes for `decoders`, as Prefill does.
+  std::vector<BatchEvent> PrefillBatch(const std::vector<uint64_t>& ids, const std::vector<uint64_t>& decoders = {},
+                                       int every = 0, const PartSink& part = {});
 
   void RunPrefillBatchBucket(const PrefillBatchBucket& bucket, std::vector<BatchEvent>& all_events,
                              std::vector<uint64_t>& fallback);
@@ -520,6 +524,7 @@ class BatchSession {
   struct LaunchPlan {
     int step = 0, rows = 0;
     bool bulk = false;
+    bool merges = false;  // whole grid chunks may share this launch
     std::optional<JoinedLaunch> joined;
     size_t pre = 0;  // the end Pre point that a chunk end can still save (0: none)
     bool pre_cut = false, header_cut = false;
@@ -676,10 +681,10 @@ class BatchSession {
   BatchRestore CopyFrontier(int slot, const ServeRequest& request, std::pair<int, int> donor);
 
   // batch_session_launch.h: the rows, joins and save points of one prefill launch
-  LaunchPlan PlanLaunch(const Request& state, bool alone) const;
+  LaunchPlan PlanLaunch(const Request& state, bool alone, bool one_lane = false) const;
   int CorePointRows(const Request& state, int step, int rows) const;
-  std::pair<int, std::optional<JoinedLaunch>> PlanRows(const Request& state, const LaunchPlan& launch, bool alone,
-                                                       size_t point, bool capture_cut) const;
+  std::pair<int, std::optional<JoinedLaunch>> PlanRows(const Request& state, const LaunchPlan& launch, size_t point,
+                                                       bool capture_cut) const;
   void PlanSavePoints(const Request& state, bool alone, LaunchPlan& launch) const;
   std::pair<size_t, bool> PickCut(const Request& state, const LaunchPlan& launch, int planned, size_t margin,
                                   size_t header) const;
@@ -705,6 +710,20 @@ class BatchSession {
   void KeepPromptOutputs(Request& state, int greedy, int row);
   std::vector<BatchEvent> FinishLaunch(Request& state, const LaunchPlan& launch, int greedy, double start,
                                        std::function<void()>& send);
+  void CheckInterleave(const std::vector<uint64_t>& ids, const std::vector<uint64_t>& decoders, int every,
+                       const PartSink& part) const;
+  bool InterleavePass(const std::vector<uint64_t>& decoders, const PartSink& part);
+  struct LaneEntry {
+    uint64_t id;
+    LaunchPlan launch;
+  };
+  bool LaneBatchReady(const Request& state);
+  std::vector<LaneEntry> PlanLaneBatch(const std::vector<uint64_t>& ids, int lanes);
+  void PrefillLanePrompts(const std::vector<uint64_t>& ids, const std::vector<uint64_t>& decoders, int every,
+                          const PartSink& part, std::vector<BatchEvent>& all_events);
+  std::vector<BatchEvent> RunLaneBatch(std::vector<LaneEntry>& entries, const std::vector<uint64_t>& decoders, int every,
+                                       const PartSink& part);
+  std::vector<BatchEvent> FinishLane(const LaneEntry& entry, int offset, int token, double start, int decoders);
   void AdvancePrompt(Request& state, int rows, bool checkpoint);
   void KeepPagedPrompt(const Request& state, bool checkpoint);
   void SaveChunkEnd(Request& state, const LaunchPlan& launch, double start);
@@ -726,6 +745,7 @@ class BatchSession {
                                             const std::vector<int>& firsts, std::span<const int> greedy);
   void CheckRows(const std::vector<uint64_t>& ids, const std::vector<VerifySpan>& spans, const std::vector<int>& firsts,
                  const std::vector<std::vector<int>>& outputs, const std::vector<std::vector<float>>& checked);
+  void CheckSoloRows(uint64_t id, const std::vector<int>& tokens);
   sampling::ShortlistPackets CollectBatchShortlistPackets(const std::vector<uint64_t>& ids);
   sampling::ShortlistPackets CollectVerifyShortlistPackets(const std::vector<uint64_t>& ids,
                                                            const std::vector<int>& firsts,

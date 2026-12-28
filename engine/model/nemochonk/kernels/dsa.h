@@ -1,7 +1,9 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // NemoChonk target-model DSA, gfx1151 Wave32. The MTP draft uses a different KV type.
 #pragma once
 
 #include "formats.h"
+#include "mad_i64.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -384,8 +386,7 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
         for (int h = 0; h < 4; ++h) {
 #pragma unroll
           for (int d = 0; d < 4; ++d) {
-            // Force a signed multiply-add. Clang otherwise emits unsigned MADs and sign corrections.
-            asm("v_mad_i64_i32 %0, null, %1, %2, %0" : "+v"(dot[h]) : "v"(key[d]), "v"(qh[h][i][d]));
+            mad_i64(dot[h], key[d], qh[h][i][d]);
           }
         }
       }

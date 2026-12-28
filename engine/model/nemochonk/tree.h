@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 #include "../../layers/keyed_noise.h"
 #include "kernels/tree_layout.h"
@@ -113,7 +114,8 @@ TreeWindow PlanTree(int root, Propose propose, int depth = 3, int budget = 4) {
 // within the fast R<=6 verify budget.
 template<class ProposeOne, class ProposePair>
 TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
-                     int depth = 3, int budget = 6, bool allow_pair = true) {
+                     int depth = 3, int budget = 6, bool allow_pair = true,
+                     float bar_scale = 1) {
   TreeWindow w;
   w.tokens[0] = root;
   budget = std::min(budget, int(w.tokens.size()));
@@ -121,7 +123,8 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
   if (depth < 1) return w;
 
   const auto a = propose_one(0, root);
-  constexpr float kFirst = .25f, kExtend = .45f, kExtra = .22f, kExtraWide = .28f, kAltDraft = .26f;
+  const float kFirst = .25f * bar_scale, kExtend = .45f * bar_scale, kExtra = .22f * bar_scale,
+              kExtraWide = .28f * bar_scale, kAltDraft = .26f * bar_scale, kFull = .34f * bar_scale;
   if (a.first < 0 || a.primary < kFirst) return w;
   w.Append(a.first);
 
@@ -166,7 +169,7 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
 
   // Attach lateral branches up to R <= min(budget, 6) (or budget for depth > 3 when very strong).
   const int branch_cap = std::min(budget, depth > 3 ? budget : 6);
-  auto bar = [&]() { return w.count >= 6 ? .34f : (w.count >= 4 ? kExtraWide : kExtra); };
+  auto bar = [&]() { return w.count >= 6 ? kFull : (w.count >= 4 ? kExtraWide : kExtra); };
   int alt1_row = -1;
   auto try_alt1 = [&]() {
     if (alt1_row < 0 && w.count < branch_cap && a.second >= 0 && p_alt1 >= bar()) {

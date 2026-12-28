@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Unified fused-stage stream-grid decode MoE kernel (CRUCIBLE_MOE_B128=13, R = 1..8).
 //
 // Fuses the full five-kernel decode MoE stage into one persistent b128 stream-grid launch:
@@ -626,7 +627,8 @@ template <int R, int MUT = 0, int D = kSgModeShape12.depth, int WPE = kSgModeSha
           int KR = 4, int KS = 6, bool DynK = false>
 int MoeSgStageGrid() {
   static_assert(NP >= 2 && NP <= 5);
-  static const int grid = [] {
+  static split::PerDeviceInt grid;  // the two-device split launches this instance on both devices
+  return grid.Get([] {
     const auto kernel = MoeSgStageKernel<R, D, DS, 4, MUT, WPE, 1, CBD_, NP | OPT << 4, KR, KS, DynK>;
     int per = 0, dev = 0;
     HIP_OK(hipGetDevice(&dev));
@@ -639,8 +641,7 @@ int MoeSgStageGrid() {
       std::exit(1);
     }
     return blocks;
-  }();
-  return grid;
+  });
 }
 
 template <int R, int MUT = 0, int KR = 4, int KS = 6, bool DynK = false>

@@ -1,21 +1,61 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Round planning, prefill/decode step dispatch, prefill batching, and Nano tail burst coordination.
 use super::{
-    id_value, ids_value, protocol, Batch, LiveRequest, AR_DECODERS, CAP_HOLD_SECONDS, NANO_BURST_SECONDS,
-    NANO_BURST_STEPS, NANO_CONTENDED_ROWS, NANO_FULL_ROWS, NANO_TAIL_TOKENS, SMALL_ROW_CHUNK,
+    id_value, ids_value, protocol, Batch, LiveRequest, AR_DECODERS, CAP_HOLD_SECONDS, LANE_BATCH_LAUNCHES,
+    NANO_BURST_SECONDS, NANO_BURST_STEPS, NANO_CONTENDED_ROWS, NANO_FULL_ROWS, NANO_TAIL_TOKENS, SMALL_ROW_CHUNK,
 };
-use crate::sched::backend::{error_event, Shared, OUTPUT_TIMED_OUT};
+use crate::sched::backend::{dumps_line, error_event, Shared, OUTPUT_TIMED_OUT};
 use crate::sched::error::SchedResult;
 use crate::sched::job::SchedJob;
 use crate::sched::lines;
 use crate::sched::prefill_adapt;
 use crate::sched::scheduler::{
-    choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
-    BURST_SHORT_ROWS, ENCODER_SLICE_BAND,
+    choose_with, encoder_rows, interleave_passes, is_overdue, packed_mode, Action, ChooseOptions, PendingPrefill,
+    BURST_SHORT_ROWS, DECODE_MAX_SECONDS, ENCODER_SLICE_BAND,
 };
 use crate::sched::sync::lock;
-use crucible_chat::Value;
+use crucible_chat::{Dict, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
+
+/// The prompts of a packed pass start at a multiple of this many rows (PromptPack in the engine).
+const PACK_PANEL_ROWS: i64 = 128;
+/// A packed pass (or gathered lane batch) of several prompts runs a third of the decode passes. Each one stops both
+/// devices, and every prompt of the pass waits for it.
+const PACK_EVERY_FACTOR: i64 = 3;
+/// The most layers between two decode passes that the engine accepts.
+const EVERY_MAX: i64 = 47;
+/// An idle engine waits this long after a packable prompt for the next one, and never longer than PACK_GATHER_SECONDS
+/// after the first. A prompt that comes alone starts this much later: about 1 % of its own pass.
+const PACK_QUIET_SECONDS: f64 = 0.008;
+const PACK_GATHER_SECONDS: f64 = 0.03;
+
+/// Row limits of an engine that reads several prompts in one pass: without decoders, beside decoders, and per prompt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrefillPack {
+    pub rows: i64,
+    pub contended: i64,
+    pub prompt: i64,
+    /// The engine also packs the rest of a prompt behind a cached prefix.
+    pub warm: bool,
+}
+
+impl PrefillPack {
+    /// The optional fields of `ready`. None without all three, or with limits that no prompt can meet.
+    pub fn from_ready(ready: &Value) -> Option<Self> {
+        let field = |key: &str| match ready.get(key) {
+            Some(Value::Int(n)) if (1..=32768).contains(n) => Some(*n),
+            _ => None,
+        };
+        let pack = Self {
+            rows: field("prefill_pack_rows")?,
+            contended: field("prefill_pack_contended")?,
+            prompt: field("prefill_pack_prompt")?,
+            warm: matches!(ready.get("prefill_pack_warm"), Some(Value::Bool(true))),
+        };
+        (BURST_SHORT_ROWS < pack.prompt && pack.prompt < pack.contended && pack.contended <= pack.rows).then_some(pack)
+    }
+}
 
 impl Batch {
     fn check_output_room_parts(
@@ -235,6 +275,7 @@ impl Batch {
             if let Some(entry) = self.active.get_mut(&id) {
                 entry.last_step = Some(self.last_step);
                 entry.stepped = true;
+                entry.sat_out = false;
             }
         }
     }
@@ -277,6 +318,11 @@ impl Batch {
     /// server/batch_backend.py: _interleave_decoders. Ready decoders that can decode inside this chunk, each with
     /// output room for every pass of it.
     pub fn interleave_decoders(&mut self, id: u64, rows: i64) -> SchedResult<Vec<u64>> {
+        self.interleave_launches(id, rows, 1)
+    }
+
+    /// The same for a command that can run `launches` interleaved launches.
+    fn interleave_launches(&mut self, id: u64, rows: i64, launches: usize) -> SchedResult<Vec<u64>> {
         if self.prefill_interleave == 0 || rows <= SMALL_ROW_CHUNK || rows < self.interleave_min_rows {
             return Ok(vec![]);
         }
@@ -288,7 +334,7 @@ impl Batch {
         let need = if nano_single_pass {
             per_pass
         } else {
-            per_pass * interleave_passes(every, self.model_layers)
+            per_pass * interleave_passes(every, self.model_layers) * launches
         };
         let ready = self.ready()?;
         let decoders: Vec<u64> = ready
@@ -303,11 +349,15 @@ impl Batch {
         Ok(decoders)
     }
 
-    fn prefill_batch_eligible(&self, entry: &LiveRequest) -> Option<i64> {
+    /// The prompt rows of a cold stock request, which can share a prefill command with others.
+    fn cold_batch_rows(&self, entry: &LiveRequest) -> Option<i64> {
+        self.batch_rows(entry).filter(|_| entry.prefilled == 0 && !entry.restored)
+    }
+
+    /// The prompt rows that are left of a stock request, cold or behind a cached prefix.
+    fn batch_rows(&self, entry: &LiveRequest) -> Option<i64> {
         if entry.ready
             || entry.job.is_cancelled()
-            || entry.prefilled != 0
-            || entry.restored
             || entry.vision_slices != 0
             || entry.already_emitted > 0
             || entry.prefix_cut != 0
@@ -322,8 +372,146 @@ impl Batch {
         {
             return None;
         }
-        let rem = entry.effective_prompt_len() - entry.prefilled;
-        (rem > SMALL_ROW_CHUNK && rem <= BURST_SHORT_ROWS).then_some(rem)
+        Some(entry.effective_prompt_len() - entry.prefilled)
+    }
+
+    fn prefill_batch_eligible(&self, entry: &LiveRequest) -> Option<i64> {
+        self.cold_batch_rows(entry).filter(|rem| *rem > SMALL_ROW_CHUNK && *rem <= BURST_SHORT_ROWS)
+    }
+
+    /// The rows that a prompt takes in a packed pass, which starts every prompt at a panel.
+    fn pack_eligible(&self, entry: &LiveRequest) -> Option<i64> {
+        let pack = self.prefill_pack?;
+        let left = if pack.warm { self.batch_rows(entry) } else { self.cold_batch_rows(entry) };
+        let rows = left.filter(|rem| *rem > BURST_SHORT_ROWS && *rem <= pack.prompt)?;
+        Some((rows + PACK_PANEL_ROWS - 1) / PACK_PANEL_ROWS * PACK_PANEL_ROWS)
+    }
+
+    /// False for a prompt with a checkpoint inside the rows that are left. The engine reads such a prompt alone, also in
+    /// a command with others (`PackCut`), and the others would only wait for it.
+    pub(in crate::sched) fn shares_pass(&self, entry: &LiveRequest) -> bool {
+        let fields = &entry.job.payload.fields;
+        let inside = |key| {
+            lines::int_of(fields.get(key)).is_some_and(|cut| entry.prefilled < cut && cut < entry.effective_prompt_len())
+        };
+        !inside("cache_prefix_tokens")
+            && !inside("shared_prefix_tokens")
+            && !fields.get("cache_breakpoints").is_some_and(Value::truthy)
+    }
+
+    /// A new stream that has only its first token and got it a moment ago. Not fresh: a stream after a decode step, a
+    /// resumed one, the continuation of a think cap, and a follow-up turn, which read only the rest of its prompt.
+    /// Their clients are in the middle of a reply or of an agent loop.
+    fn fresh(&self, id: u64) -> bool {
+        let entry = &self.active[&id];
+        !entry.stepped
+            && entry.already_emitted == 0
+            && entry.job.after.is_none()
+            && entry.initial_prefill_rows.is_none_or(|rows| rows >= entry.effective_prompt_len())
+            && entry.last_step.is_none_or(|at| self.mono() - at < DECODE_MAX_SECONDS)
+    }
+
+    /// Packed pass: `target` and other cold prompts longer than a short one, with the decoders that run between the
+    /// layers. Beside decoders one prompt is enough: it takes one launch instead of a contended chunk and its rest.
+    /// Fresh decoders sit out one full pass: the rest of a burst gets its first tokens sooner, and then all decode
+    /// together. `step_clock` counts that wait, so a decode step follows and they are established from then on.
+    /// None when an established decoder would have to wait for the whole launch.
+    pub fn pack_candidates(
+        &mut self,
+        target: u64,
+        pending: &[PendingPrefill],
+    ) -> SchedResult<Option<(Vec<u64>, Vec<u64>)>> {
+        let Some(pack) = self.prefill_pack else { return Ok(None) };
+        let Some(mut rows) = self.active.get(&target).and_then(|e| self.pack_eligible(e)) else {
+            return Ok(None);
+        };
+        let ready = self.ready()?;
+        let mut peers = self.batch_peers(target, pending, Self::pack_eligible);
+        let mut alone = ready.is_empty();
+        if !alone && self.shares_pass(&self.active[&target]) && ready.iter().all(|id| self.fresh(*id)) {
+            let share = |(rem, id): &(i64, u64)| rows + rem <= pack.rows && self.shares_pass(&self.active[id]);
+            if peers.iter().any(share) {
+                peers.retain(share);
+                alone = true;
+            }
+        }
+        let ready = ready.len();
+        let budget = if alone { pack.rows } else { pack.contended };
+        let mut ids = vec![target];
+        for (rem, id) in peers {
+            if rows + rem <= budget {
+                ids.push(id);
+                rows += rem;
+            }
+        }
+        if alone {
+            return Ok((ids.len() >= 2).then_some((ids, vec![])));
+        }
+        let decoders = self.interleave_decoders(target, rows)?;
+        Ok((decoders.len() == ready).then_some((ids, decoders)))
+    }
+
+    /// The rows of a prompt that takes a prompt lane of its own: longer than a packed short prompt, one chunk at most.
+    fn lane_batch_eligible(&self, entry: &LiveRequest) -> Option<i64> {
+        // Each breakpoint ends a launch, and a command keeps output room for LANE_BATCH_LAUNCHES of them.
+        if entry.job.payload.fields.get("cache_breakpoints").is_some_and(Value::truthy) {
+            return None;
+        }
+        let grid = self.prefill_rows?;
+        self.cold_batch_rows(entry).filter(|rem| *rem > BURST_SHORT_ROWS && *rem <= grid)
+    }
+
+    /// Lane batch: `target` and other cold prompts of 1,025 rows to one chunk, at most one for each lane of the engine,
+    /// with the decoders that run between the layers. With `prefill_lane_gather`, decoders that are all fresh sit out one
+    /// launch, as in `pack_candidates`. None when fewer than two prompts fit, or when an established decoder would have
+    /// to wait for the whole launch.
+    pub fn lane_batch_candidates(
+        &mut self,
+        target: u64,
+        pending: &[PendingPrefill],
+    ) -> SchedResult<Option<(Vec<u64>, Vec<u64>)>> {
+        if !self.prefill_batch_op || self.prefill_lane_batch < 2 {
+            return Ok(None);
+        }
+        let Some(target_rows) = self.active.get(&target).and_then(|e| self.lane_batch_eligible(e)) else {
+            return Ok(None);
+        };
+        let others = self.batch_peers(target, pending, Self::lane_batch_eligible);
+        if others.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = vec![target];
+        let mut rows = target_rows;
+        for (rem, id) in others.into_iter().take(self.prefill_lane_batch - 1) {
+            ids.push(id);
+            rows += rem;
+        }
+        let ready = self.ready()?;
+        if self.prefill_lane_gather && !ready.is_empty() && ready.iter().all(|id| self.fresh(*id)) {
+            return Ok(Some((ids, vec![])));
+        }
+        let ready = ready.len();
+        let decoders = if ready == 0 { vec![] } else { self.interleave_launches(target, rows, LANE_BATCH_LAUNCHES)? };
+        Ok((decoders.len() == ready).then_some((ids, decoders)))
+    }
+
+    /// The other pending cold prompts that `eligible` takes, with their rows: the shortest first, then the oldest.
+    fn batch_peers(
+        &self,
+        target: u64,
+        pending: &[PendingPrefill],
+        eligible: fn(&Self, &LiveRequest) -> Option<i64>,
+    ) -> Vec<(i64, u64)> {
+        let mut others: Vec<(i64, f64, u64)> = pending
+            .iter()
+            .filter(|item| item.request_id != target && !item.continuation)
+            .filter_map(|item| {
+                let rem = self.active.get(&item.request_id).and_then(|e| eligible(self, e))?;
+                Some((rem, item.admitted_at, item.request_id))
+            })
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        others.into_iter().map(|(rem, _, id)| (rem, id)).collect()
     }
 
     fn prefill_batch_budget(&self) -> Option<i64> {
@@ -350,18 +538,9 @@ impl Batch {
             return Ok(vec![]);
         }
         let slot_cap = (self.streams.max(1) as usize).min(32);
-        let mut others: Vec<(i64, f64, u64)> = pending
-            .iter()
-            .filter(|item| item.request_id != target && !item.continuation)
-            .filter_map(|item| {
-                let rem = self.active.get(&item.request_id).and_then(|e| self.prefill_batch_eligible(e))?;
-                Some((rem, item.admitted_at, item.request_id))
-            })
-            .collect();
-        others.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
         let mut ids = vec![target];
         let mut total = target_rows;
-        for (rem, _, id) in others {
+        for (rem, id) in self.batch_peers(target, pending, Self::prefill_batch_eligible) {
             if ids.len() >= slot_cap {
                 break;
             }
@@ -373,8 +552,9 @@ impl Batch {
         if ids.len() < 2 { Ok(vec![]) } else { Ok(ids) }
     }
 
-    /// Runs one multi-slot short-prefill batch command over `ids` (all single-chunk cold short prompts).
-    pub fn prefill_batch(&mut self, ids: &[u64]) -> SchedResult<()> {
+    /// Runs one multi-slot prefill batch command over `ids`: single-chunk cold short prompts, or a packed pass or lane batch
+    /// of longer ones, whose `decoders` decode between the layers.
+    pub fn prefill_batch(&mut self, ids: &[u64], decoders: &[u64]) -> SchedResult<()> {
         let mut planned: Vec<(u64, i64)> = Vec::with_capacity(ids.len());
         let mut total_rows = 0i64;
         for &id in ids {
@@ -386,10 +566,22 @@ impl Batch {
         let waiting: Vec<Arc<SchedJob>> = self
             .active
             .iter()
-            .filter(|(other_id, other)| !ids.contains(other_id) && other.ready && !other.job.is_cancelled())
+            .filter(|(other_id, other)| {
+                !ids.contains(other_id) && !decoders.contains(other_id) && other.ready && !other.job.is_cancelled()
+            })
             .map(|(_, other)| other.job.clone())
             .collect();
-        let payload = crate::dict! {"op" => "prefill_batch", "request_ids" => ids_value(ids)};
+        let mut payload = crate::dict! {"op" => "prefill_batch", "request_ids" => ids_value(ids)};
+        if !decoders.is_empty() {
+            // Fewer passes than interleave_launches kept output room for.
+            let every = if (self.prefill_pack.is_some() || self.prefill_lane_gather) && ids.len() >= 2 {
+                (self.prefill_interleave * PACK_EVERY_FACTOR).min(EVERY_MAX)
+            } else {
+                self.prefill_interleave
+            };
+            payload.insert("decoders".into(), ids_value(decoders));
+            payload.insert("every".into(), Value::Int(every));
+        }
         let (start, end) = self.command(payload, Some(total_rows))?;
         let elapsed = end - start;
         for job in &waiting {
@@ -453,7 +645,11 @@ impl Batch {
         let pending = self.pending_prefills();
         let burst_fresh = !ready.is_empty() && ready.iter().all(|id| !self.active[id].stepped);
         let burst_short_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| g.min(BURST_SHORT_ROWS));
-        let options = ChooseOptions { burst_fresh, burst_short_rows, ..Default::default() };
+        let short_pass_rows = if self.overdue_launch { self.prefill_short_pass } else { 0 };
+        // It ends with the prompt: first token, cancel, pause or a client that does not read.
+        self.short_pass = self.short_pass.filter(|id| pending.iter().any(|item| item.request_id == *id));
+        let passing = self.short_pass;
+        let options = ChooseOptions { burst_fresh, burst_short_rows, short_pass_rows, passing, ..Default::default() };
         let now = self.mono();
         let nano_tail = self.nano_tail(&ready, &pending);
         // A slow step can exceed the normal decode deadline. The interleaved chunk already gives
@@ -465,30 +661,67 @@ impl Batch {
             (_, true) => self.last_step,
             _ => self.step_clock(&ready),
         };
-        let action = choose_with(now, &ready, &pending, last_step, self.prefill_rate, options);
+        // A stream that sat out a lane batch decodes before any other prompt runs, however short the launch was.
+        let action = if ready.iter().any(|id| self.active[id].sat_out) {
+            Some(Action::Step(ready.clone()))
+        } else {
+            choose_with(now, &ready, &pending, last_step, self.prefill_rate, options)
+        };
         let Some(mut action) = action else { return Ok(false) };
-        if let Action::Prefill(target) = action {
+        if let Action::Prefill(target) | Action::ShortPass { id: target, .. } = action {
             if self.entry(target)?.job.after.is_none() && self.awaiting_continuation() {
                 // A held chunk leaves the device to the ready decoders; the capped job does not step.
                 ready.retain(|id| !self.holding(&self.active[id]));
                 if ready.is_empty() {
                     return Ok(false);
                 }
-                action = Action::Step(ready);
+                action = Action::Step(std::mem::take(&mut ready));
             } else if nano_tail && self.take_nano_step(now) {
-                action = Action::Step(ready);
+                action = Action::Step(std::mem::take(&mut ready));
             }
         }
         match action {
             Action::Prefill(target) => {
                 self.nano_burst = None;
                 self.prompt_waited = false;
+                self.overdue_launch = self.prefill_short_pass > 0
+                    && self.entry(target)?.vision_slices == 0 // else the command runs one encoder slice and no launch
+                    && pending.iter().any(|item| {
+                        item.request_id == target
+                            && !item.continuation
+                            && item.remaining > self.prefill_short_pass
+                            && is_overdue(item, now, self.prefill_rate, &options)
+                    });
                 let batch = self.prefill_batch_candidates(target, &pending)?;
                 if batch.len() >= 2 {
-                    self.prefill_batch(&batch)?;
+                    self.prefill_batch(&batch, &[])?;
+                } else if let Some((ids, decoders)) = self.pack_candidates(target, &pending)? {
+                    self.prefill_batch(&ids, &decoders)?;
+                } else if let Some((ids, decoders)) = self.lane_batch_candidates(target, &pending)? {
+                    if self.prefill_lane_gather {
+                        self.note_lane_batch(&ids, &decoders, &ready);
+                    }
+                    self.prefill_batch(&ids, &decoders)?;
                 } else {
                     self.prefill(target)?;
                 }
+            }
+            Action::ShortPass { id, behind } => {
+                self.nano_burst = None;
+                self.overdue_launch = false;
+                self.prompt_waited = false;
+                if self.short_pass != Some(id) {
+                    self.short_pass = Some(id);
+                    let rows = |id| pending.iter().find(|item| item.request_id == id).map_or(0, |item| item.remaining);
+                    self.emit_sched(crate::dict! {
+                        "op" => "short_pass",
+                        "request_id" => self.log_id(id),
+                        "rows" => Value::Int(rows(id)),
+                        "behind" => self.log_id(behind),
+                        "behind_rows" => Value::Int(rows(behind)),
+                    });
+                }
+                self.prefill(id)?;
             }
             Action::Step(target) => {
                 let decoders =
@@ -518,6 +751,35 @@ impl Batch {
         Ok(true)
     }
 
+    /// The request ID of the other log lines.
+    fn log_id(&self, id: u64) -> Value {
+        self.active.get(&id).and_then(|entry| entry.job.turn_get("request_id")).unwrap_or(Value::Null)
+    }
+
+    /// A line for each command that only `sched=N` of the split sends.
+    fn emit_sched(&self, fields: Dict) {
+        if let Some(body) = dumps_line(&Value::Dict(fields), false) {
+            self.emit(&format!("crucible_sched {}", body.trim_end()));
+        }
+    }
+
+    /// Logs a lane batch with `prefill_lane_gather`, and marks the streams of `ready` that it leaves out.
+    fn note_lane_batch(&mut self, ids: &[u64], decoders: &[u64], ready: &[u64]) {
+        let mut sat_out = 0;
+        for id in ready.iter().filter(|id| !decoders.contains(id)) {
+            if let Some(entry) = self.active.get_mut(id) {
+                entry.sat_out = true;
+                sat_out += 1;
+            }
+        }
+        self.emit_sched(crate::dict! {
+            "op" => "lane_batch",
+            "request_ids" => Value::List(ids.iter().map(|id| self.log_id(*id)).collect()),
+            "decoders" => Value::Int(decoders.len() as i64),
+            "sat_out" => Value::Int(sat_out),
+        });
+    }
+
     /// server/batch_backend.py: _awaiting_continuation
     pub fn awaiting_continuation(&self) -> bool {
         self.active.values().any(|e| self.holding(e))
@@ -534,12 +796,20 @@ impl Batch {
     pub(in crate::sched) fn cold_burst_wait(&self) -> Option<f64> {
         const PROBE_SECONDS: f64 = 0.001;
         const BURST_SECONDS: f64 = 0.008;
-        if self.streams <= AR_DECODERS
-            || self.free_contexts.is_empty()
+        if self.free_contexts.is_empty()
             || !self.waiting.is_empty()
             || !self.kept.is_empty()
             || self.shared.closed.is_set()
         {
+            return None;
+        }
+        if let Some(wait) = self.pack_burst_wait() {
+            return Some(wait);
+        }
+        if let Some(wait) = self.lane_burst_wait() {
+            return Some(wait);
+        }
+        if self.streams <= AR_DECODERS {
             return None;
         }
         let first = self.active.first()?.1.admitted_at;
@@ -552,6 +822,36 @@ impl Batch {
         }
         let limit = if self.active.len() == 1 { PROBE_SECONDS } else { BURST_SECONDS };
         let left = limit - (self.mono() - first);
+        (left > 0.0).then_some(left)
+    }
+
+    /// The same for packable prompts: until no other came for a moment, or no other fits. None unless every active
+    /// request is such a prompt, so nothing else waits for it.
+    fn pack_burst_wait(&self) -> Option<f64> {
+        let mut room = self.prefill_pack?.rows;
+        for entry in self.active.values() {
+            room -= self.pack_eligible(entry).filter(|_| self.shares_pass(entry))?;
+        }
+        if room <= BURST_SHORT_ROWS {
+            return None;
+        }
+        self.gather_left()
+    }
+
+    /// The same for the prompts of a lane batch, until each lane has one.
+    fn lane_burst_wait(&self) -> Option<f64> {
+        let gather = self.prefill_lane_gather && self.prefill_batch_op && self.active.len() < self.prefill_lane_batch;
+        if !gather || self.active.values().any(|entry| self.lane_batch_eligible(entry).is_none()) {
+            return None;
+        }
+        self.gather_left()
+    }
+
+    /// The rest of the wait for more prompts of a burst: PACK_QUIET_SECONDS after the last, PACK_GATHER_SECONDS at most.
+    fn gather_left(&self) -> Option<f64> {
+        let first = self.active.first()?.1.admitted_at;
+        let last = self.active.last()?.1.admitted_at;
+        let left = (last + PACK_QUIET_SECONDS).min(first + PACK_GATHER_SECONDS) - self.mono();
         (left > 0.0).then_some(left)
     }
 }

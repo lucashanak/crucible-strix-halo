@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
@@ -50,8 +51,24 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   }
   // A zero-width main range leaves only logits and the optional shortcut in the stock grid.
   static_assert(trunk::kGdpStride==kernels::kGdpInput);
-  auto project=[&] { gpu::ProjectInput<4,8>(grid,m); };
-  if (w.sidecar.q && m==1) {
+  const bool remote=next && RemoteExperts(*next);
+  const MixerLaunches order=!next ? SplitMixer(MixerKind::kGdp,nullptr,m) :
+                            remote ? SplitMixer(MixerKind::kGdpRouted,next,m) : PlanMixer(0,m,MixerKind::kGdp,false);
+  const bool early=order.early;
+  auto project=[&] {
+    gpu::ProjectInput<4,8>(grid,m);
+    if (early && order.input==InputAt::kAfter) SplitRouteFirst(*next,m);
+    else if (early) {
+      gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m),a_->down,m);
+      SplitSendDecode(*next,m);
+    }
+  };
+  if (w.sidecar.q && order.input==InputAt::kAfter) {
+    // Nothing runs beside the wide projection, so it needs no stream of its own. The routes go before it.
+    if (next) project();
+    w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,true,nullptr);
+    if (!next) project();
+  } else if (w.sidecar.q && order.input==InputAt::kFused) {
     w.sidecar.Launch<1>(a_->x,a_->expert_mid,nullptr,gpu::GdpExtras{grid});
   } else if (w.sidecar.q) {
     sidecar_.Run([&](hipStream_t stream) { w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,true,stream); },project);
@@ -84,7 +101,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     });
     return;
   }
-  if (!next) {
+  if (!next || early) {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
       kernels::gdp_detail::scan<512,true,false,true,true><<<kernels::kGdpHeads,512>>>(
@@ -99,6 +116,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
           m,w.params,io,live_base,saved_base,nullptr,layer,{},slot_->gdp_map);
       HIP_OK(hipGetLastError());
     }
+    if (early) return SplitProject(w.out.sidecar,a_->heads,a_->update,m);
     return Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
@@ -125,6 +143,11 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
       gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),a_->down,a_->expert_mid,wo,a_->heads,m);
     });
     return;
+  }
+  if (remote) {
+    run_scan(SplitOpenDecode(*next,m));
+    SplitRunDecode(*next,m);
+    return SplitProject(w.out.sidecar,a_->heads,a_->update,m);
   }
   run_scan(gpu::Routing{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m)},a_->down});
   sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
@@ -223,6 +246,7 @@ inline void Network::Teach(std::span<const int> tokens, int pos, bool use_anchor
   }
   constexpr int kTeachStep = workspace_layout::ActivePhasePlan::kTeachChunk;
   const int base_shift = use_anchor ? 0 : 1;
+  const float* const hidden = a_->hidden + hidden_row_ * kWidth;
   for (int off = 0; off < total; off += kTeachStep) {
     const int m = std::min(kTeachStep, total - off);
     const auto slice = tokens.subspan(size_t(off), size_t(m));
@@ -231,12 +255,12 @@ inline void Network::Teach(std::span<const int> tokens, int pos, bool use_anchor
       gpu::ScatterEmbedOverrides(a_->temp, vision_ws_, override_rows_, override_embeds_, 1, base_shift + off, m);
     Norm(a_->temp, a_->temp, plan_.embed_norm, m);
     if (!use_anchor) {
-      Buffer::Copy(a_->x, a_->hidden + size_t(off) * kWidth, size_t(m) * kWidth * sizeof(float));
+      Buffer::Copy(a_->x, hidden + size_t(off) * kWidth, size_t(m) * kWidth * sizeof(float));
     } else if (off == 0) {
       Buffer::Copy(a_->x, slot_->Anchor(), kWidth * sizeof(float));
-      if (m > 1) Buffer::Copy(a_->x + kWidth, a_->hidden, size_t(m - 1) * kWidth * sizeof(float));
+      if (m > 1) Buffer::Copy(a_->x + kWidth, hidden, size_t(m - 1) * kWidth * sizeof(float));
     } else {
-      Buffer::Copy(a_->x, a_->hidden + size_t(off - 1) * kWidth, size_t(m) * kWidth * sizeof(float));
+      Buffer::Copy(a_->x, hidden + size_t(off - 1) * kWidth, size_t(m) * kWidth * sizeof(float));
     }
     Norm(a_->x, a_->x, plan_.hidden_norm, m);
     gpu::Concat<<<dim3(kWidth/256, m), 256>>>(a_->concat, a_->temp, a_->x);

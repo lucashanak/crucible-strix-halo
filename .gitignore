@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 build/
 .venv/
 /models/
@@ -16,3 +17,7 @@ scratch/
 dist/
 rust/target/
 rust/target-asan/
+
+# Crash dumps hold the environment of the process.
+/core
+/core.[0-9]*

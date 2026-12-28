@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 """x4-tail: CRUCIBLE_PF_LAUNCH_ROWS=8192 allocates the bytes it allocated before.
 
 The join rows come only from PrefillJoinSetting, which gives 0 for a set value without "+T" and the default 128 when the
@@ -41,10 +42,17 @@ class RoomRows(unittest.TestCase):
     def test_row_buffers_use_room_rows(self):
         self.assertIn('const int capacity = std::max(kPackedRows, pf_room_rows_);', self.engine)
         arena = body(self.engine, 'void AllocateStageArena(int capacity)')
-        self.assertIn('(size_t)pf_room_rows_', arena)
+        inputs = body(self.engine, 'crucible::StageInputs ArenaInputs(int capacity)')
+        self.assertIn('ArenaInputs(capacity)', arena)
+        # LaneRows() and PF_LANE_ROWS are pf_room_rows_, except in the two-device split, which has no join rows.
+        self.assertIn('in.launch = (size_t)LaneRows();', inputs)
+        self.assertIn('pf_lane_rows_ = split_ ? prefill_rows_ : PrefillRoomRows(pf_launch_rows_, pf_join_rows_);',
+                      (ROOT / 'engine/runtime/split_engine.inc').read_text())
+        self.assertIn('int LaneRows() const { return pf_room_rows_; }',
+                      (ROOT / 'engine/runtime/split_none.inc').read_text())
         init = body(self.prefill, 'void Engine::InitPrefill()')
-        self.assertGreaterEqual(init.count('pf_room_rows_'), 9)
-        for text in (arena, init):
+        self.assertGreaterEqual(init.count('pf_room_rows_') + init.count('PF_LANE_ROWS'), 9)
+        for text in (arena, inputs, init):
             self.assertNotIn('pf_launch_rows_', text)
             self.assertNotIn('pf_join_rows_', text)
 

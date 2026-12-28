@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Unified dynamic paged KV pool, refcounted prefix page tree, and strict FIFO admission controller.
 // CPU-testable foundation for dynamic UMA KV allocation (Phase 2A) with a GPU PageTableView for Phase 2B.
 #pragma once
@@ -847,10 +848,13 @@ class KvPagePool {
 
   // Returns the newest active sequence ID (LIFO) excluding `exclude_seq_id` (0 = none excluded).
   std::optional<uint64_t> NewestActiveSequence(uint64_t exclude_seq_id = 0) const noexcept {
+    return NewestActiveSequence(std::span<const uint64_t>(&exclude_seq_id, 1));
+  }
+  std::optional<uint64_t> NewestActiveSequence(std::span<const uint64_t> exclude) const noexcept {
     std::optional<uint64_t> best;
     uint64_t best_order = 0;
     for (const auto& [id, seq] : sequences_) {
-      if (id == exclude_seq_id) continue;
+      if (std::find(exclude.begin(), exclude.end(), id) != exclude.end()) continue;
       if (!best.has_value() || seq.admit_order > best_order) {
         best = id;
         best_order = seq.admit_order;

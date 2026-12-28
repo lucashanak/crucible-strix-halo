@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Start-time batch admission: one reserve covers the OS, the engine plans and the frontend, and the refusal text says
 // what the user can do. Existing allocations have already reduced the free memory, so the check charges only the state
 // that is not allocated yet, while the text names the state of the whole requested setting.
@@ -247,6 +248,7 @@ inline const char* FitStepName(FitStep step) {
 struct FitLimits {
   int min_streams = 1;    // the smallest slot count that the other options allow (--short-streams plus one)
   int floor_context = 0;  // the fit keeps --ctx above this value (the native context for a YaRN layout)
+  bool keep_context = false;  // no step 3: a layout that needs a lower --ctx is refused (two-device split)
 };
 struct FitLayout {
   FitStep step = FitStep::kRequested;
@@ -295,7 +297,8 @@ inline FitLayout FitWithMargin(const AdmissionMemory& requested, const Admission
   // 3. A lower --ctx at the smallest slot count. A lower --ctx frees the difference of slot 0 (AdmissionAvailableAt).
   AdmissionMemory smallest = at_floor;
   smallest.streams = limits.min_streams;
-  if (const int context = LargestAdmissionContext(smallest, try_setting, limits.floor_context)) {
+  const int context = limits.keep_context ? 0 : LargestAdmissionContext(smallest, try_setting, limits.floor_context);
+  if (context) {
     const AdmissionCharge charge = try_setting(smallest.streams, context);
     const uint64_t at = AdmissionAvailableAt(available, memory.first_slot_bytes, charge.first_slot_bytes);
     layout.step = FitStep::kContext;
@@ -306,7 +309,11 @@ inline FitLayout FitWithMargin(const AdmissionMemory& requested, const Admission
   }
   layout.step = FitStep::kRefused;
   const std::string slots = std::to_string(smallest.streams) + (smallest.streams == 1 ? " slot" : " slots");
-  if (limits.floor_context && LargestAdmissionContext(smallest, try_setting))
+  if (limits.keep_context)
+    layout.reason = "The memory fit stopped: " + slots + " do not fit at the requested --ctx " +
+                    GroupDigits(uint64_t(memory.context)) + ", and the fit of the two-device split does not lower --ctx. "
+                    "Start with a lower --ctx, or free memory.";
+  else if (limits.floor_context && LargestAdmissionContext(smallest, try_setting))
     layout.reason = "The memory fit stopped: " + slots + " fit only at a --ctx of " +
                     GroupDigits(uint64_t(limits.floor_context)) + " or less, and that turns YaRN off. The fit does not "
                     "change a YaRN layout to a plain one. Start with --ctx " +

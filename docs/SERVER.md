@@ -331,7 +331,7 @@ The request body is an Anthropic Messages body. `rust/crucible-server/src/anthro
 | `output_config.format` `{"type":"json_schema","schema":...}` | `response_format` `json_schema` with that `schema` (no prompt text) |
 | `enable_thinking`, `reasoning_effort`, `chat_template_kwargs` | the Chat template settings, including those in `extra_body` |
 | no thinking switch and no effort | the server default (`--default-thinking`) |
-| `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, penalties, `stop_sequences`, `metadata`, `service_tier`, `cache_control` | validated (generation fields) or ignored (hints) without changing the prompt; unknown fields such as `container` and `context_management` get HTTP 400 |
+| `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, penalties, `stop_sequences`, `metadata`, `service_tier`, `cache_control` | validated (generation fields) or ignored (hints) without changing the prompt; `context_management` is accepted and drops nothing; unknown fields such as `container` get HTTP 400 |
 | `cache_control: {"type":"ephemeral"}` on `system`, `tools`, and `messages` blocks | maps each breakpoint to a 64-token grid offset on `/v1/messages` (up to 16 entries; ignored by token count and for other values) |
 | `citations` on blocks and tools | ignored |
 
@@ -1316,3 +1316,5 @@ bash rust/test_sanitized.sh
 - **Switches:** server flags. Engine switches that the server passes come
   from the registry.
 - **Lever ledger (closed):** none recorded yet.
+
+<!-- Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md. -->

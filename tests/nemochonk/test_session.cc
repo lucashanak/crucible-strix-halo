@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #include "../../engine/ffi/nemochonk_backend.h"
 #include "../../engine/model/nemochonk/trunk_pack.h"
 #include "../spill_test_helpers.h"
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -1879,6 +1881,285 @@ static std::vector<int> RunTurn(NemoSession& session, uint64_t id, const OpenReq
     }
   }
   return out;
+}
+
+// A model with a packed prompt pass. It runs the layer pauses once per pass, then reads every prompt for its own slot.
+struct PackMock : HotPathPagedMock {
+  std::vector<std::vector<int>> packs;  // rows of each packed pass
+  std::vector<int> spans;               // rows of each other prompt pass
+  int mid_row = 0, mid_end = 0, mid_extracts = 0, pauses = 0;
+  uint32_t mid_state = 0;
+  int PassRows() const override { return 16384; }
+  int PackRows() const override { return 16384; }
+  bool SupportsLayerInterleave() const override { return true; }
+  bool SupportsMidPassCheckpoint() const override { return true; }
+  void SetMidPassCheckpointRow(int row) override { mid_row = row; }
+  void ExtractMidPassCheckpoint(int slot, uint8_t* dst) override {
+    assert(slot == selected && mid_row > 0);
+    std::memcpy(dst, &mid_state, sizeof(mid_state));
+    std::memcpy(dst + 4, &mid_end, sizeof(mid_end));
+    ++mid_extracts;
+  }
+  void RunPauses() {
+    if (!Pause().run) return;
+    const int slot = selected, every = Pause().every;
+    for (int layer = 0; layer < int(kPattern.size()); ++layer) {
+      if (!NemoInterleaveAfterLayer(layer, every)) continue;
+      LayerPause saved = Pause();
+      ClearPause();
+      ++pauses;
+      saved.run();
+      assert(selected == slot);
+      RestorePause(std::move(saved));
+    }
+  }
+  void Read(std::span<const int> ids, int pos, int rows, bool mtp) {
+    auto& b = banks[selected];
+    if (mid_row > 0) {
+      b.Prefill(ids.first(size_t(mid_row)), pos, 0, mtp);
+      mid_state = b.state;
+      mid_end = b.end;
+    }
+    b.Prefill(ids.subspan(size_t(mid_row)), pos + mid_row, rows, mtp);
+  }
+  void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+    spans.push_back(int(ids.size()));
+    if (ids.size() >= 256) RunPauses();
+    Read(ids, pos, rows, mtp);
+  }
+  void PrefillPack(std::span<const PackedPrompt> prompts, const std::function<void(size_t)>& done) override {
+    std::vector<int> rows;
+    for (const auto& p : prompts) rows.push_back(int(p.ids.size()));
+    const PromptPack plan(rows, PackRows());
+    packs.push_back(rows);
+    Select(prompts[0].slot);
+    RunPauses();
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      Select(prompts[i].slot);
+      mid_row = prompts[i].cut;
+      Read(prompts[i].ids, prompts[i].pos, prompts[i].logits, prompts[i].mtp);
+      done(i);
+      mid_row = 0;
+    }
+  }
+};
+static OpenRequest PackPrompt(int rows, int seed, int max_tokens = 5) {
+  OpenRequest r;
+  r.ids.resize(size_t(rows));
+  for (int i = 0; i < rows; ++i) r.ids[size_t(i)] = 100 + (seed * 7919 + i * 31) % 50000;
+  r.max_tokens = max_tokens;
+  r.default_stop = false;
+  return r;
+}
+static std::vector<int> AloneTurn(const OpenRequest& r) {
+  PackMock model;
+  NemoSession session(model, 16384, true, 256, true, 1, {}, NemoPagedOptions{.kv_pool_pages = 512});
+  auto out = RunTurn(session, 1, r);
+  assert(model.packs.empty());
+  return out;
+}
+
+void CheckPackedPrompts() {
+  // The plan: prompts start at panels, a recurrent chunk never cuts one, and the limits hold.
+  {
+    const PromptPack plan({1025, 2509, 4095, 2904}, 16384);
+    assert((plan.at == std::vector<int>{0, 1152, 3712, 7808}) && plan.total == 7808 + 2904);
+    assert(plan.ChunkEnd(0, 8192) == 3 && plan.ChunkEnd(3, 8192) == 4);
+    assert(PromptPack({4095, 4095, 4095, 4095}, 16384).total == 16383);
+    for (const auto& bad : {std::vector<int>{}, {1024}, {4096}, {4095, 4095, 4095, 4095, 1025}}) {
+      bool refused = false;
+      try { PromptPack(bad, 16384); } catch (const std::invalid_argument&) { refused = true; }
+      assert(refused);
+    }
+  }
+  const auto collect = [](const Events& events, std::map<uint64_t, std::vector<int>>& out) {
+    for (const auto& e : events) {
+      assert(e.kind != CRUCIBLE_EVENT_ERROR);
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) out[e.request_id].push_back(e.token);
+    }
+  };
+  const NemoPagedOptions opts{.kv_pool_pages = 512};
+  // Prompts of unequal length in one pass, with and without decoders, give what each gives alone.
+  for (const bool contended : {false, true}) {
+    PackMock model;
+    NemoSession session(model, 16384, true, 256, true, 8, {}, opts);
+    assert(session.Info().pack_rows == 16384 && session.Info().pass_rows == 2048);
+    std::map<uint64_t, std::vector<int>> out;
+    const auto runner = PackPrompt(70, 99, 64);
+    if (contended) {
+      session.Open(9, runner);
+      collect(session.PrefillBatch({9}), out);
+      model.spans.clear();
+      model.mid_extracts = 0;
+    }
+    const std::vector<int> rows{1025, 2509, 4095, 2904};
+    std::vector<uint64_t> ids;
+    std::vector<OpenRequest> prompts;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      ids.push_back(i + 1);
+      prompts.push_back(PackPrompt(rows[i], int(i)));
+      session.Open(ids.back(), prompts.back());
+    }
+    int parts = 0;
+    const auto part = [&](const Events& events) {
+      ++parts;
+      for (const auto& e : events) assert(e.request_id == 9);
+      collect(events, out);
+    };
+    if (contended) {
+      Refused([&] { session.PrefillPacked(ids, {1}, 5, part); });
+      Refused([&] { session.PrefillPacked(ids, {9}, 0, part); });
+    }
+    collect(session.PrefillPacked(ids, contended ? std::vector<uint64_t>{9} : std::vector<uint64_t>{}, 5, part), out);
+    assert(parts == (contended ? NemoInterleavePasses(5) : 0) && model.pauses == parts);
+    assert((model.packs == std::vector<std::vector<int>>{rows}) && model.spans.empty());
+    assert(model.mid_extracts == 4);  // every length ends off the page grid
+    for (int step = 0; step < 4; ++step) collect(session.Step(ids), out);
+    for (size_t i = 0; i < ids.size(); ++i) assert(out[ids[i]] == AloneTurn(prompts[i]));
+    if (contended) {
+      while (out[9].size() < 64) collect(session.Step({9}), out);
+      assert(out[9] == AloneTurn(runner));
+    }
+    // The checkpoint of the last full page works as after a pass of its own.
+    auto branch = PackPrompt(2509, 1);
+    branch.ids[2496] = 7;
+    int cached = 0;
+    assert(RunTurn(session, 20, branch, &cached) == AloneTurn(branch) && cached == 2496);
+    session.PagePool()->CheckInvariants();
+  }
+  // A prompt that needs two passes gets a launch of its own. All launches of a command share the decode passes.
+  {
+    PackMock model;
+    NemoSession session(model, 16384, true, 256, true, 8, {}, opts);
+    std::map<uint64_t, std::vector<int>> out;
+    session.Open(9, PackPrompt(70, 99, 64));
+    collect(session.PrefillBatch({9}), out);
+    model.spans.clear();
+    auto split = PackPrompt(3000, 5);
+    split.cache_prefix_tokens = 1500;
+    std::vector<OpenRequest> prompts{PackPrompt(2000, 4), split, PackPrompt(2200, 6)};
+    for (size_t i = 0; i < prompts.size(); ++i) session.Open(i + 1, prompts[i]);
+    int parts = 0;
+    collect(session.PrefillPacked({1, 2, 3}, {9}, 5, [&](const Events& e) { ++parts; collect(e, out); }), out);
+    assert(model.packs.size() == 1 && (model.packs[0] == std::vector<int>{2000, 2200}));
+    assert(std::accumulate(model.spans.begin(), model.spans.end(), 0) == 3000);
+    assert(parts > 2 && parts <= NemoInterleavePasses(5));
+    for (int step = 0; step < 4; ++step) collect(session.Step({1, 2, 3}), out);
+    for (size_t i = 0; i < prompts.size(); ++i) assert(out[i + 1] == AloneTurn(prompts[i]));
+    // The interval of 47 layers has few passes. More launches than passes must not run more.
+    for (uint64_t id = 11; id <= 14; ++id) {
+      auto r = PackPrompt(1200 + int(id), int(id), 1);
+      r.cache_prefix_tokens = 600;
+      session.Open(id, r);
+    }
+    parts = 0;
+    session.PrefillPacked({11, 12, 13, 14}, {9}, 47, [&](const Events&) { ++parts; });
+    assert(parts >= 1 && parts <= NemoInterleavePasses(47));
+  }
+  // The decoders run out of pages inside the pass: they pause themselves, never a prompt of the pack.
+  {
+    PackMock model;
+    // 2 prompts of 32 pages, 2 decoders of 1 page, 6 free pages: just enough to decode between the layers.
+    NemoSession session(model, 4096, true, 0, true, 4, {}, NemoPagedOptions{.kv_pool_pages = 72});
+    std::map<uint64_t, std::vector<int>> out;
+    for (uint64_t id : {1, 2}) {
+      auto r = PackPrompt(62, int(id), 2000);
+      r.spec = 3;
+      session.Open(id, r);
+      collect(session.PrefillBatch({id}), out);
+    }
+    for (uint64_t id : {3, 4}) session.Open(id, PackPrompt(2048, int(id), 2));
+    std::set<uint64_t> paused;
+    const auto part = [&](const Events& events) {
+      for (const auto& e : events) if (e.kind == kEventPaused) paused.insert(e.request_id);
+    };
+    collect(session.PrefillPacked({3, 4}, {1, 2}, 5, part), out);
+    collect(session.Step({3, 4}), out);
+    for (uint64_t id : {3, 4}) assert(!paused.contains(id) && out[id] == AloneTurn(PackPrompt(2048, int(id), 2)));
+    session.PagePool()->CheckInvariants();
+  }
+  // Without the capability nothing changes.
+  HotPathPagedMock plain;
+  NemoSession session(plain, 4096, true, 0, true, 2, {}, NemoPagedOptions{.kv_pool_pages = 128});
+  assert(session.Info().pack_rows == 0);
+  session.Open(1, PackPrompt(1100, 1));
+  Refused([&] { session.PrefillPacked({1}, {}, 0, {}); });
+  std::puts("NemoChonk packed prompt pass test passed");
+}
+
+// The two-device split: all slots share one pool that cannot grow and is smaller than slots x context.
+void CheckSharedFixedPool() {
+  constexpr int kContext = 4096, kSlots = 8;  // a context is 64 pages; the pool holds two
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pages_per_segment = 32;
+  opts.kv_min_segments = opts.kv_max_segments = 4;
+  opts.reserve_bytes = 8ULL << 30;
+  NemoSession session(model, kContext, true, 256, true, kSlots, {}, opts);
+  // The memory of the host is not the memory of the pool: a full host must change nothing.
+  session.SetHostPressureOverrideForTest(HostPressureSample{1ULL << 30, 90.0, true});
+  auto* pool = session.PagePool();
+  assert(pool->MaxTotalPages() == 128 && !pool->CanExpandSegment());
+
+  std::map<uint64_t, OpenRequest> requests;
+  std::map<uint64_t, std::vector<int>> out;
+  std::set<uint64_t> live;
+  std::vector<uint64_t> waiting;
+  uint64_t next = 1;
+  for (int i = 0; i < 12; ++i) {  // twelve requests of up to 47 pages for 128 pages
+    requests[next] = PackPrompt(1700 + 97 * (i % 4), i, 1000);
+    waiting.push_back(next++);
+  }
+  const auto want = requests;
+  int refused = 0, pauses = 0;
+  const auto take = [&](const Events& events) {
+    for (const auto& e : events) {
+      assert(e.kind != CRUCIBLE_EVENT_ERROR);
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) out[e.request_id].push_back(e.token);
+      if (e.kind == CRUCIBLE_EVENT_DONE) {
+        assert(!e.pool_limit);
+        live.erase(e.request_id);
+      }
+      if (e.kind == kEventPaused) {  // the server opens it again with its tokens
+        ++pauses;
+        live.erase(e.request_id);
+        waiting.insert(waiting.begin(), e.request_id);
+      }
+    }
+  };
+  for (int round = 0; round < 20000 && (!live.empty() || !waiting.empty()); ++round) {
+    if (!waiting.empty() && live.size() < size_t(kSlots)) {
+      const uint64_t id = waiting.front();
+      auto r = want.at(id);
+      r.ids.insert(r.ids.end(), out[id].begin(), out[id].end());
+      r.max_tokens -= int(out[id].size());
+      try {
+        session.Open(id, r);
+        waiting.erase(waiting.begin());
+        live.insert(id);
+        for (size_t n = out[id].size(); live.contains(id) && out[id].size() == n;) take(session.Prefill(id, {}, 0, {}));
+      } catch (const Failure& e) {
+        assert(e.Status() == CRUCIBLE_E_REFUSED && std::string(e.what()).starts_with("kv_pool_busy"));
+        assert(!live.empty() && !session.Poisoned());
+        ++refused;
+      }
+    }
+    if (!live.empty()) take(session.Step({live.begin(), live.end()}));
+    if (round % 64 == 0) pool->CheckInvariants();
+  }
+  assert(live.empty() && waiting.empty() && refused > 0 && pauses > 0);
+  assert(pool->Stats().segment_expands == 0 && pool->Stats().cold_evictions > 0);
+  for (const auto& [id, r] : want) {
+    uint32_t state = 0;
+    int token = 0;
+    for (int t : r.ids) token = Fake::Next(state, t);
+    assert(out[id].size() == size_t(r.max_tokens));
+    for (int got : out[id]) {
+      assert(got == token);
+      token = Fake::Next(state, got);
+    }
+  }
+  std::printf("NemoChonk shared fixed pool test passed: %d refusals, %d pauses\n", refused, pauses);
 }
 
 // Live traffic grew by about 60 MiB per turn: each turn added 2 off-grid checkpoints (prompt end
@@ -4887,6 +5168,12 @@ int main(int argc,char** argv) {
   assert(!ExtendDraft(1,NAN));
   // Batched proposals are optional. A near tie must not buy a target
   // row merely to find out that the next draft token is uncertain.
+  const DraftPolicy other{{0,2,3,3,2,1,1,0,2},4.f,1.f};
+  assert(BatchDraftDepth(8,false,other)==2 && BatchDraftDepth(7,false,other)==0 && !UseBatchDraft(7,false,other));
+  assert(BatchDraftDepth(7,true,other)==3 && BatchDraftDepth(1,false)==3 && BatchDraftDepth(1,false,other)==2);
+  assert(BatchProposeDepth(3,4,false,other)==2 && BatchProposeDepth(1,4,false,other)==1);
+  assert(PlanDraft(0,3.99f,other)==DraftAction::Discard && PlanDraft(0,4.f,other)==DraftAction::Last);
+  assert(PlanDraft(0,5.f,other)==DraftAction::Continue && PlanDraft(1,4.99f,other)==DraftAction::Discard);
   assert(PlanDraft(0,1.99f)==DraftAction::Discard);
   assert(PlanDraft(0,2.f)==DraftAction::Last);
   assert(PlanDraft(0,3.f)==DraftAction::Continue);
@@ -4900,6 +5187,8 @@ int main(int argc,char** argv) {
   CheckInterleave();
   CheckLayerBoundaryInterleave();
   CheckPagedLayerInterleavePinning();
+  CheckPackedPrompts();
+  CheckSharedFixedPool();
   CheckUncontendedMultiSlotPrefill();
   CheckBoundedClose();
   CheckLiveChoice();

@@ -1,11 +1,15 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // BatchSession: the rows, joins and save points of one prefill launch.
 #pragma once
+#include "../runtime/prefill_lanes.h"
 #include "batch_session.h"
 
 namespace crucible {
-// The next launch of a prompt: its rows, its joins and the save points in it. alone: no decoder waits for it.
+// The next launch of a prompt: its rows, its joins and the save points in it. alone: no decoder waits for it. one_lane:
+// the launch is for a lane batch, where each prompt has one lane.
 template <class E>
-typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& state, bool alone) const {
+typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& state, bool alone,
+                                                                 bool one_lane) const {
   const int prefill = engine_.PrefillRows();
   const size_t left = state.options.ids.size() - state.cursor;
   LaunchPlan launch;
@@ -18,6 +22,7 @@ typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& 
   const bool head = state.replay || (state.from_tail && !state.append_bulk && state.cursor == state.cached &&
                                      !state.grid_point && !state.core_point);
   launch.bulk = prefill > 0 && !head;
+  launch.merges = !one_lane && (alone || EngineWideLaunches(engine_));
   launch.rows = int(std::min<size_t>(head ? std::min(launch.step, kMaxRows) : launch.step, left));
   if (launch.bulk && state.core_point) launch.rows = CorePointRows(state, launch.step, launch.rows);
   PlanSavePoints(state, alone, launch);
@@ -32,6 +37,10 @@ typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& 
                                  state.options.shared_prefix_tokens, state.options.images,
                                  state.options.cache_breakpoints, prefill_checkpoint_interval_,
                                  state.options.cache_control, NumericsExact(), kKvPageTokens));
+  // Two-device split: no lane may hold 8 rows or fewer. After all other limits, because each of them can leave such a
+  // launch. It ends one page earlier: the next launch then has the 64 rows that a pre-tail cut at the old end needs.
+  if (launch.bulk && PrefillLanes::ShortTail(launch.rows, EngineLaneRows(engine_)))
+    launch.Limit(launch.rows - int(kKvPageTokens));
   return launch;
 }
 
@@ -51,8 +60,10 @@ int BatchSession<E>::CorePointRows(const Request& state, int step, int rows) con
   // tail stays small-row here too: joining it would run it as bulk rows where cold runs the small-row kernels.
   const bool cold_small_tail = end == length && length % size_t(step) == rest;
   if (rest == 0 || rest > size_t(kMaxRows) || cold_small_tail) return rows;
-  if (size_t(rows) + rest <= size_t(std::max(step, EngineLaunchRows(engine_) + EngineJoinRows(engine_))))
-    return rows + int(rest);
+  // In the split the piece would be a lane of its own, so there only one lane counts.
+  const int lane = EngineLaneRows(engine_);
+  const int room = lane ? lane : std::max(step, EngineLaunchRows(engine_) + EngineJoinRows(engine_));
+  if (size_t(rows) + rest <= size_t(room)) return rows + int(rest);
   const int cut = kQsaUnionTileRows * int((size_t(kMaxRows) + 1 - rest + kQsaUnionTileRows - 1) / kQsaUnionTileRows);
   return rows - cut > kMaxRows ? rows - cut : rows;  // chunks of 16 rows or fewer (test engines) keep their plan
 }
@@ -61,7 +72,7 @@ int BatchSession<E>::CorePointRows(const Request& state, int step, int rows) con
 // capture_cut: false when the launch ends at its capture point (SplitAtCapture).
 template <class E>
 std::pair<int, std::optional<typename BatchSession<E>::JoinedLaunch>> BatchSession<E>::PlanRows(
-    const Request& state, const LaunchPlan& launch, bool alone, size_t point, bool capture_cut) const {
+    const Request& state, const LaunchPlan& launch, size_t point, bool capture_cut) const {
   const size_t length = state.options.ids.size();
   const int step = launch.step;
   int planned = launch.rows;
@@ -70,7 +81,8 @@ std::pair<int, std::optional<typename BatchSession<E>::JoinedLaunch>> BatchSessi
   // the MTP warm-up rows; a replayed turn keeps the grid (it saves a slot checkpoint at each chunk end). With
   // decoders waiting the grid stays: a merged layer is longer, so the decode gap grows (3 x 32K, interleave 10:
   // 0.75 s against 0.65 s) and the extra passes cancel the launch gain (TTFT 27.1 s against 27.0 s).
-  if (launch.bulk && (!state.from_tail || state.append_bulk) && alone && EngineLaunchRows(engine_) > step &&
+  // In the two-device split the lanes of one launch overlap, so wide=1 merges there too (EngineWideLaunches; no joins).
+  if (launch.bulk && (!state.from_tail || state.append_bulk) && launch.merges && EngineLaunchRows(engine_) > step &&
       (!cache_.capture || cache_.next_capture || state.append_bulk)) {
     size_t stop = (cache_.capture && !state.from_tail) ? cache_.next_capture(state.options, state.cursor) : SIZE_MAX;
     if (state.spec) {
@@ -109,13 +121,13 @@ void BatchSession<E>::PlanSavePoints(const Request& state, bool alone, LaunchPla
   // does not end there (no extra launch of 9 to 12 rows). The launch is the one without a Pre point: the default
   // path's rows, plus a cut (PrefillPreCutValid keeps their bits).
   if (std::max({launch.pre, margin, header}) > state.cursor && PreCutReady(state, alone)) {
-    auto [planned, join_plan] = PlanRows(state, launch, alone, 0, capture_cut);
+    auto [planned, join_plan] = PlanRows(state, launch, 0, capture_cut);
     // Row 6: the frontier cut of this launch would take the cut of the end Pre point after it. The launch ends at
     // the frontier instead (the plan without the capture cut), and the next launch cuts at the Pre point.
     if (join_plan && SplitAtCapture(join_plan->cut, state.cursor + size_t(planned),
                                     margin > state.cursor ? margin : launch.pre)) {
       capture_cut = false;
-      std::tie(planned, join_plan) = PlanRows(state, launch, alone, 0, capture_cut);
+      std::tie(planned, join_plan) = PlanRows(state, launch, 0, capture_cut);
     }
     size_t cut = 0;
     if (!(join_plan && join_plan->cut))  // a launch takes one cut
@@ -133,7 +145,7 @@ void BatchSession<E>::PlanSavePoints(const Request& state, bool alone, LaunchPla
     }
   }
   if (launch.pre && PreEndExact(state, step)) launch.pre = 0;
-  std::tie(launch.rows, launch.joined) = PlanRows(state, launch, alone, launch.pre, capture_cut);
+  std::tie(launch.rows, launch.joined) = PlanRows(state, launch, launch.pre, capture_cut);
 }
 
 // Save points: a launch takes one cut. The header point wins a launch that holds it, unless a later launch holds

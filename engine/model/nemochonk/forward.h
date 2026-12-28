@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 #include "ablation.h"
 #include "route_dump.h"
@@ -19,7 +20,9 @@
 #include "kernels/head_screen.h"
 #include "kernels/routed_grouped_decode.h"
 #include "kernels/native_wide.h"
+#include "split_experts.h"
 #endif
+#include "split_plan.h"
 
 namespace crucible::nemochonk {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
@@ -328,6 +331,7 @@ struct SlotState {
   std::vector<int32_t> host_page_ids;
   std::vector<int32_t> synced_page_ids;
 #ifdef __HIPCC__
+  bool sync_pages = false;  // Two devices: the card may still read the pageable source when the copy call returns.
   Buffer saved{gpu::kSnapshots}, prompt, prior;
   bool prior_valid = false;
   Buffer dev_page_ids{kMaxLogicalPages * sizeof(int32_t)};
@@ -372,6 +376,7 @@ struct SlotState {
       HIP_OK(hipMemcpyAsync(DevPageIds() + diff, synced_page_ids.data() + diff,
                             (synced_page_ids.size() - diff) * sizeof(int32_t),
                             hipMemcpyHostToDevice, nullptr));
+      if (sync_pages) HIP_OK(hipStreamSynchronize(nullptr));
 #endif
     }
   }
@@ -383,10 +388,10 @@ class Network final : public Model {
           const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {},
           bool raw_bf16 = false,
           std::optional<trunk::NativePrefill> native_prefill = std::nullopt,
-          bool load_native_head = false, bool load_native_lossless = false)
+          bool load_native_head = false, bool load_native_lossless = false, const SplitLoad& split = {})
       : checkpoint_root_(root),
         w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256,raw_bf16,native_prefill,
-           load_native_head,load_native_lossless),
+           load_native_head,load_native_lossless,split),
         plan_(w_), work_(sizeof(Workspace)),
         a_(reinterpret_cast<Workspace*>(work_.Data())), cap_(capacity) {
 #ifdef __HIPCC__
@@ -422,6 +427,7 @@ class Network final : public Model {
       screen_.Allocate(kernels::screen::kBytes);
       HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
     }
+    if (split) InitSplit(split);
 #else
     scratch_.Allocate(dsa_scratch_bytes(capacity));
 #endif
@@ -444,6 +450,7 @@ class Network final : public Model {
 #endif
 #ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
+      slots_[i]->sync_pages=split_!=nullptr;
       if (slots>1 && !exact_ && !slots_[i]->prior.Data()) slots_[i]->prior.Allocate(kVocab*sizeof(float));
       if (slots>1 && resume && NeedsRebase() && !slots_[i]->prompt.Data()) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
     }
@@ -467,6 +474,11 @@ class Network final : public Model {
     }
   }
 #ifdef __HIPCC__
+  DraftPolicy Drafts() const override { return drafts_; }
+  // Between two passes. The switch sets both once; the split test compares several in one process.
+  void SetSplitDecode(const DraftPolicy& drafts, int order) { drafts_=drafts; split_order_=order; }
+  void CheckDevice() const override { if (split_) split_->Runtime().Check(); }
+  void AbortDevice(const char* why) noexcept override { if (split_) split_->Runtime().Abort(why); }
   const std::string& TrunkDigest() const { return w_.TrunkDigest(); }
   std::string_view NativePrefillTag() const override { return trunk::NativePrefillTag(native_prefill_.mode); }
   trunk::NativePrefillState& NativePrefillConfig() noexcept { return native_prefill_; }
@@ -546,6 +558,7 @@ class Network final : public Model {
 #endif
     Buffer::Fetch(dst_host, s.live.Data(), kBank);
     Buffer::Fetch(dst_host + kBank, s.Anchor(), kWidth * sizeof(float));
+    CheckDevice();
   }
   bool ExtractPromptGdpCheckpoint(int slot, uint8_t* dst_host) override {
     Require(slot >= 0 && slot < configured_slots_ && slots_[slot] && dst_host, "invalid prompt GDP extract");
@@ -554,6 +567,7 @@ class Network final : public Model {
     static_assert(kBank + kWidth * sizeof(float) == 31666176ULL);
     pass_wait_.Sleep();
     Buffer::Fetch(dst_host, PromptBankFor(*slots_[slot]), kBank + kWidth * sizeof(float));
+    CheckDevice();
     return true;
 #else
     (void)slot;
@@ -575,6 +589,8 @@ class Network final : public Model {
   }
 #ifdef __HIPCC__
   bool SupportsMidPassCheckpoint() const override;
+  int PackRows() const override;
+  void PrefillPack(std::span<const PackedPrompt>, const std::function<void(size_t)>& done) override;
   void SetMidPassCheckpointRow(int row) override;
   void ExtractMidPassCheckpoint(int slot, uint8_t* dst_host) override;
 #endif
@@ -597,6 +613,7 @@ class Network final : public Model {
   void ExtractKvPage(int32_t page_id, uint8_t* dst_host) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");
     kv_slab_.ExtractPage(kv_slab_.EncodeGpuPageId(page_id), dst_host);
+    CheckDevice();
   }
   void RestoreKvPage(int32_t page_id, const uint8_t* src_host) override {
     Require(kv_slab_.Allocated(), "KV pool not configured");
@@ -628,6 +645,7 @@ class Network final : public Model {
       copy(static_cast<uint8_t*>(s.kv[i][seg]) + (size_t(loc) * 64 + size_t(start_slot)) * rb, size_t(cnt) * rb);
     }
 #endif
+    if (!restore) CheckDevice();
   }
   void Select(int i) override {
     Require(i>=0 && i<kMaxSlots && slots_[i],"invalid model slot");
@@ -645,6 +663,7 @@ class Network final : public Model {
     dflash_tree_ = tree;
     dflash_active_ = true;
 #ifdef __HIPCC__
+    Require(!split_, "NemoChonk: the two-device split does not support --dflash");
     dflash_gpu_ = std::make_unique<dflash2_gpu::GpuRuntime>();
     dflash_gpu_->Init(loaded, PassRows(), exact_, tree);
     for (int i = 0; i < kMaxSlots; ++i) {
@@ -806,8 +825,9 @@ class Network final : public Model {
 #endif
     }
     if (restore) logit_rows_ = 0;
+    else CheckDevice();
   }
-  void Readout() override { Head(slot_->Anchor(),1); }
+  void Readout() override { Head(slot_->Anchor(),1); CheckDevice(); }
   bool HasVision() const override { return plan_.vision.loaded; }
   std::vector<float> EncodeVisionImage(const uint8_t* rgb_hwc, int height, int width) override {
 #ifdef __HIPCC__
@@ -873,6 +893,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     pass_wait_.Sleep();
     HIP_OK(hipStreamSynchronize(0));
+    CheckDevice();
 #endif
   }
   void Target(std::span<const int> tokens, int pos, int rows) override {
@@ -889,7 +910,7 @@ class Network final : public Model {
     mid_ckpt_.copied_layers = 0;
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
     else
-    Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
+    Require(m > 0 && m <= PassRows() && pos >= 0 && (pack_ || pos <= cap_-m) && rows >= 0 &&
             rows <= std::min(m, (dflash_active_ || dflash_wide_verify_) ? dflash::kBlockRows : Workspace::kLogitRows),
             "invalid target span");
     pass_wait_.Begin(m > kernels::linear::kShortPass);
@@ -905,6 +926,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     Require(!verifying_ || pass_ || m <= (dflash_wide_verify_ ? dflash::kBlockRows : kLookupRows),
             "invalid verify span");
+    if (split_) CheckSplitTarget(m);
     gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_ && !dflash_wide_verify_;
     if ((!FuseDecode(m) || dflash_wide_verify_) && !pass_) MaterializeLive(*slot_);
     if (FuseDecode(m)) {
@@ -945,6 +967,7 @@ class Network final : public Model {
     static_assert(kPattern.ends_with("M-"));
     const int skipped=UnreadFinalRows(m);
     kernels::native_wide::HeldUpdate held{};  // Local: a layer pause can run another pass.
+    const OpenHopGuard hops{*this};
 #endif
     for (size_t i=0;i<kPattern.size();++i) {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
@@ -977,13 +1000,14 @@ class Network final : public Model {
           case '-':
             FinishDense(l.dense,m,i);
             break;
-          case 'E': DecodeMixture(l.experts,m,i); break;
+          case 'E': RemoteExperts(l.experts) ? SplitDecodeMixture(l.experts,m,i) : DecodeMixture(l.experts,m,i); break;
         }
         continue;
       }
       const bool allow_bf16 = !exact_ && !pass_ && m > gpu::kMaxVerify && LayerAblate(i).rank == 0;
       auto* fmt_out = allow_bf16 ? &update_fmt : nullptr;
       update_fmt = kernels::native_wide::BufFormat::kFp32;
+      if (split_ && l.shortcut.read && prefill_ && !pass_) SplitPromptRoute(plan_.layers[i+1].experts,m,shortcut_panel);
 #else
       Wide(a_->x,l.first,m);
       if (dflash_active_) {
@@ -1014,6 +1038,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
       if (!exact_ && !pass_ && !verifying_ && !fork_.Branched() && m > gpu::kMaxVerify &&
           Pause().run && NemoInterleaveAfterLayer(int(i), Pause().every)) {
+        RequireNoHop("a layer pause");
         RunLayerPause(m, kPattern[i] == 'E');
       }
 #else
@@ -1022,6 +1047,7 @@ class Network final : public Model {
 #endif
     }
 #ifdef __HIPCC__
+    RequireNoHop("the end of a target pass");
     if (!FuseDecode(m)) (void)Wide(a_->hidden,plan_.readout,{},m,kPattern.size(),false,update_fmt,pos,&held);
     if (skipped) {
       Buffer::Copy(a_->hidden+size_t(skipped)*kWidth,a_->hidden,size_t(m)*kWidth*sizeof(float));
@@ -1047,6 +1073,7 @@ class Network final : public Model {
 #endif
     if (rows) Head(a_->hidden + (m-rows)*kWidth,rows);
     CheckLaunch();
+    if (rows) CheckDevice();  // Head waited for the pass.
   }
   void Commit(std::span<const int> tokens, int pos, bool mtp) override {
     CommitPath(tokens,pos,mtp,int(tokens.size())-1);
@@ -1072,7 +1099,7 @@ class Network final : public Model {
     }
 #endif
     if (!mtp) {
-      Buffer::Copy(slot_->Anchor(),a_->hidden+(tokens.size()-1)*kWidth,(kWidth*sizeof(float)));
+      Buffer::Copy(slot_->Anchor(),a_->hidden+(hidden_row_+tokens.size()-1)*kWidth,(kWidth*sizeof(float)));
       return;
     }
     // Replace tentative feedback with true target states. The first prompt token has no predecessor.
@@ -1094,7 +1121,7 @@ class Network final : public Model {
       }
     }
 #endif
-    Buffer::Copy(slot_->Anchor(),a_->hidden+(tokens.size()-1)*kWidth,kWidth*sizeof(float));
+    Buffer::Copy(slot_->Anchor(),a_->hidden+(hidden_row_+tokens.size()-1)*kWidth,kWidth*sizeof(float));
     CheckLaunch();
   }
   std::vector<int> Propose(int token, int pos, int depth) override {
@@ -1139,6 +1166,7 @@ class Network final : public Model {
     }
 #ifdef __HIPCC__
     Buffer::Fetch(ids.data(),a_->gpu.tokens,ids.size()*sizeof(int));
+    CheckDevice();
 #endif
     return ids;
   }
@@ -1161,6 +1189,7 @@ class Network final : public Model {
         source=a_->x;
       }
       Buffer::Fetch(host_.data(),source,host_.size()*sizeof(float));
+      CheckDevice();
     }
 #endif
     return {host_.data()+row*kVocab,kVocab};
@@ -1279,6 +1308,8 @@ class Network final : public Model {
   bool UseNativeMx8(int m) const noexcept;
   bool UseNativeBf16(int m) const noexcept;
   void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool, bool = true, int = 0, bool = true);
+  void PackedGdpScan(const RecurrentWeights&, kernels::GdpRows, int layer, bool compact, size_t first, size_t end);
+  bool NeedsIndex(int pos, int m) const;
   void SaveMidPassAnchor(int m);
   kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int, kernels::native_wide::HeldUpdate*);
   void NativeRecurrentBrief(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat*);
@@ -1289,6 +1320,23 @@ class Network final : public Model {
   void FallbackRecurrentChunked(const RecurrentWeights&, int, int, bool);
   void FallbackAttentionChunked(const AttentionWeights&, int, int, int);
   void NativeHead(const float*, int, bool);
+  // Two-device split, only when split_ is set. Defined in split_decode.h, the prompt pair in split_prefill.h.
+  void InitSplit(const SplitLoad&), CheckSplitTarget(int m) const;
+  bool RemoteExperts(const ExpertWeights& w) const { return split_ && !w_.ExpertsOnCard(w.moe_index); }  // trunk layers only
+  bool HopOpen() const noexcept { return split_hop_.slot>=0 || split_prompt_.cuts.parts!=0; }
+  void RequireNoHop(const char* where) const;
+  struct OpenHopGuard { Network& net; ~OpenHopGuard(); };  // Aborts the devices when an exception leaves a hop open.
+  gpu::SplitRouting SplitOpenDecode(const ExpertWeights& next, int m);
+  void SplitSendDecode(const ExpertWeights& next, int m), SplitRunDecode(const ExpertWeights& next, int m);
+  void SplitRouteFirst(const ExpertWeights& next, int m);  // order 3 and 4
+  MixerLaunches SplitMixer(MixerKind, const ExpertWeights* next, int m) const;
+  void SplitProject(const LinJob*, const float* input, float* out, int m);  // a sidecar projection with nothing beside it
+  void SplitAttend(const AttentionWeights&, const ExpertWeights& next, gpu::CacheRows, int m, int context);
+  void SplitDecodeMixture(const ExpertWeights&, int m, size_t layer);
+  void SplitBatchMixture(const ExpertWeights&, int m);
+  void SplitPromptRoute(const ExpertWeights& next, int m, bool shortcut_panel);
+  const void* SplitPromptFinish(const ExpertWeights&, int m, bool* panel);
+  friend struct SplitPrefillOps;
   // A shorter pass cannot amortize expanding the weights. Both paths
   // use the same ordered FP16 WMMA chain and output transform.
   bool TrunkPanels(int m) const { return !exact_ && m>=768; }
@@ -1703,7 +1751,14 @@ class Network final : public Model {
         if (draft) gpu::ProjectInput<4,4>(grid,m);
         else gpu::ProjectInput<6,8>(grid,m);
       };
-      if (w.q.sidecar) {
+      // Not for the draft layer: its experts stay on the card and it has no number among the trunk layers.
+      const bool first=!draft && RemoteExperts(*next) &&
+                       SplitMixer(MixerKind::kDsa,next,m).input==InputAt::kAfter;
+      if (first) {
+        project();
+        SplitRouteFirst(*next,m);
+        trunk::Project(*w.q.sidecar,a_->gpu.prepared,a_->q,m,4096,a_->k,a_->v,true,nullptr);
+      } else if (w.q.sidecar) {
         // The attention scratch aliases prepared. Join before either attention path.
         sidecar_.Run([&](hipStream_t stream) {
           trunk::Project(*w.q.sidecar,a_->gpu.prepared,a_->q,m,4096,a_->k,a_->v,true,stream);
@@ -1728,6 +1783,7 @@ class Network final : public Model {
               });
               return;
             }
+            if (RemoteExperts(*next)) return SplitAttend(w,*next,cache,m,context);
           }
           const gpu::Routing route{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,Draft)},a_->down};
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
@@ -1742,12 +1798,15 @@ class Network final : public Model {
         return;
       }
       Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
-      if (routed) {
+      if (first) {
+        // The routes have left already.
+      } else if (routed) {
         const auto plan=MakeFusedPlan(m,next);
         kernels::routed::Route<<<m,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing,next->bias},
                                                RoutedScratch().slot_row,a_->down);
         HIP_OK(hipGetLastError());
       } else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,draft),a_->down,m);
+      if (!draft && !first && RemoteExperts(*next)) SplitSendDecode(*next,m);
     } else
 #endif
     {
@@ -1829,6 +1888,7 @@ class Network final : public Model {
                                   a_->down,a_->expert_mid,wo,input,m);
         });
       }
+      if (layer!=kDsa && RemoteExperts(*next)) return SplitProject(w.out.sidecar,input,a_->update,m);
       const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
       return sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
         if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
@@ -1910,6 +1970,8 @@ class Network final : public Model {
 #endif
   ) {
 #ifdef __HIPCC__
+    if (!draft && RemoteExperts(w))  // The experts of a prompt pass left before the mixer. NativeMixture joins their hop.
+      return split_prompt_.cuts.parts ? NativeMixture(w,m,shortcut_panel,input_panel,out_fmt) : SplitBatchMixture(w,m);
     if (!draft && (UseNativeBf16(m) || UseNativeMx8(m))) return NativeMixture(w, m, shortcut_panel, input_panel, out_fmt);
     if (!draft && UsePanels(m)) {
       auto* packed=reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
@@ -2182,12 +2244,21 @@ class Network final : public Model {
   std::array<std::unique_ptr<SlotState>,kMaxSlots> slots_;
   SlotState* slot_=nullptr;
   int selected_slot_ = 0;
+  size_t hidden_row_ = 0;  // first row of the selected prompt in a_->hidden, above 0 only after a packed pass
   int configured_slots_ = 1;
 #ifdef __HIPCC__
   gpu::UnifiedKvSlab kv_slab_;
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
   Buffer tiles_;
   std::array<kernels::WideFactors,kPattern.size()> wide_{};
+  // Null: integrated. Declared after w_ and work_, so its queued work ends before their memory goes.
+  std::unique_ptr<SplitExperts> split_;
+  DraftPolicy drafts_;
+  int split_order_=0;  // split_decode.h
+  SplitLaunches split_launches_;
+  split::Hop split_hop_{};              // the open decode hop
+  SplitExperts::Prompt split_prompt_{};  // the open prompt hop; closed at every layer pause
+  Buffer split_pause_stash_;             // RunLayerPause at the full pass width, allocated at load in split mode
   mutable Buffer packed_logits_;
   Buffer metadata_, screen_;
   bool screened_=false;
@@ -2203,6 +2274,8 @@ class Network final : public Model {
   bool compacted_=false;
   bool verifying_ = false, prefill_ = false, gdp_mapped_verify_ = false;
   struct MidCkptState { int row = 0; int copied_layers = 0; bool valid = false; } mid_ckpt_{};
+  struct PackState;  // packed_prefill.h
+  PackState* pack_ = nullptr;
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
   PassWait<StreamEvent> pass_wait_;
@@ -2383,5 +2456,8 @@ class Network final : public Model {
 #ifdef __HIPCC__
 #include "batch_forward.h"
 #include "decode_forward.h"
+#include "packed_prefill.h"
 #include "native_prefill_forward.h"
+#include "split_decode.h"
+#include "split_prefill.h"
 #endif

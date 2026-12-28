@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // SPDX-License-Identifier: Apache-2.0
 #include "../../engine/model/nemochonk/trunk_pack.h"
 #include <cassert>
@@ -62,7 +63,21 @@ static void CheckPayload() {
     File file(path);
     pack.ValidateFile(file);
     size_t total=0;
-    pack.Upload(file,digest,[&](const auto& field,const void*) { total+=field.bytes; });
+    std::vector<uint8_t> one(last.offset),many(last.offset);
+    std::exception_ptr error;
+    try {
+      pack.Upload(file,digest,[&](const auto& field,const void* data) {
+        total+=field.bytes;
+        std::memcpy(one.data()+field.offset,data,field.bytes);
+      });
+    } catch (...) { error=std::current_exception(); }
+    // Four threads: the same contents, and a refusal of the same files.
+    const auto parallel=[&] {
+      pack.Upload(file,digest,[&](const auto& field,const void* data) { std::memcpy(many.data()+field.offset,data,field.bytes); },4);
+    };
+    if (error) { Reject(parallel); std::rethrow_exception(error); }
+    parallel();
+    assert(one==many);
     assert(total==last.offset);
   };
   read();

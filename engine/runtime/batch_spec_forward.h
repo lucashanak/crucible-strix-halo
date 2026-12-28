@@ -1,7 +1,8 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Included inside Engine. Packed verification (G6d): one pass over independent spans.
  private:
   bool VerificationSpansActive() const { return !verify_spans_.empty(); }
-  struct ActiveVerifySpan { int stream,row,pos,rows,replay,commit; };
+  using ActiveVerifySpan = crucible::DecodeSpan;  // stream, row, pos, rows, replay, commit
   std::vector<ActiveVerifySpan> verify_spans_;
  public:
   std::vector<int> ForwardVerifySpans(const std::vector<VerifySpan>& spans,const std::string& dump="") {
@@ -75,8 +76,18 @@
     SettlePleSide();
     ClearPendingSideLists();
     SideListGuard side_guard{side_gdn_sli_, side_qsa_sli_};
+    std::vector<DecodeSpan> asked;
+    for (const auto& span:spans) {
+      const int at=asked.empty()?0:asked.back().row+asked.back().rows;
+      asked.push_back({span.stream,at,int(prefixes[span.stream].length),int(span.tokens.size()),span.replay,span.commit});
+    }
+    // Two decode lanes take the users in another order. Finish puts the rows back, so the head sees the caller's order.
+    const DecodeLanes lanes=PlanLanes(asked,!dump.empty());
+    std::vector<VerifySpan> dealt;
+    if (lanes.On()) for (const int i:lanes.order) dealt.push_back(spans[size_t(i)]);
+    const auto& run=lanes.On()?dealt:spans;
     std::vector<int> tokens;
-    for (const auto& span:spans) tokens.insert(tokens.end(),span.tokens.begin(),span.tokens.end());
+    for (const auto& span:run) tokens.insert(tokens.end(),span.tokens.begin(),span.tokens.end());
     const int rows=tokens.size();
     const Plans& P=PlansFor(rows);
     std::vector<int64_t> ple_rows(size_t(rows)*16);
@@ -84,7 +95,7 @@
     for (const auto& span:spans) sequences_[span.stream]->hist.reserve(prefixes[span.stream].length+span.tokens.size());
     struct Clear { std::vector<ActiveVerifySpan>& spans; ~Clear() { spans.clear(); } } clear{verify_spans_};
     for (const auto& span:spans) MaterializeGdn(*sequences_[span.stream]);
-    PrepareVerifySpans(spans,ple_rows);
+    PrepareVerifySpans(run,ple_rows);
     const BatchHostInputs input(tokens,std::move(ple_rows));
     lookahead_.Start(P.policy);
     host_tokens_.CopyTo(tok_,input.tokens().data(),input.tokens().size());
@@ -92,9 +103,11 @@
     PleRowsUploaded(host_rows_.data(),(int)input.rows().size());
     profile_scope_="batch_verify:";
     Mark("start");
+    DecodeLaneRows lane_rows(*this,lanes);
     EmbedKernel<<<dim3(kHidden/256,rows),256>>>(m_.embed,tok_,H_);
     Mark("embed"); Dump(dump,0,rows);
     LoopPassScope loop_scope(loop_active_passes_, loop_pass_, spans.empty() ? 0 : StreamLoop(spans[0].stream));
+    if (!lane_rows.Trunk(asked, [&](int) { Ple(rows,0); Mark("ple"); }))
     RunActiveTrunk(rows, H_, kWide,
                    [&](int) { Ple(rows,0); Mark("ple"); },
                    [&](int layer) { Block(layer,m_.L[layer],P.L[layer],rows,0,0,1); },
@@ -251,6 +264,7 @@
     Collect();
     std::vector<DraftChoice> choices(n);
     HIP_OK(hipMemcpy(choices.data(),choice_,sizeof(DraftChoice)*n,hipMemcpyDeviceToHost));
+    CheckSplit();
     for (int k=0;k<n;++k) out[size_t(scored[k])]=choices[size_t(k)];
     return out;
   }

@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Phase 1 integration tests for DeepSeek-V4.1-Flash (`deepseek_v41` / `DeepseekV41ForCausalLM`):
 //! fail-closed config validation, plugin discovery, 128 GiB UMA memory fit (with 188.833 GiB NVMe Engram
 //! table excluded from VRAM), zero-config startup, and live `dlopen` of `libcrucible_deepseekv41_host.so`
@@ -534,6 +535,10 @@ fn deepseekv41_live_dlopen_plugin_serve_line_link() {
         prefill_interleave: false,
         prefill_batch: false,
         prefill_batch_rows: None,
+        prefill_pack: None,
+        prefill_lane_batch: 0,
+        prefill_lane_gather: false,
+        prefill_short_pass: 0,
         requested_layout: (2, 128, 0),
         short_streams: 0,
         short_ctx: 0,

@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 #include <chrono>
 #include <cstdio>
@@ -32,7 +33,8 @@ inline bool ReadMigrationCounter(uint64_t& result) {
 
 // Repeated page migration can evict all queues of a GPU process. Wait only at
 // startup, and keep the wait bounded if other processes keep memory active.
-inline void WarmDeviceBuffers(const std::vector<DeviceSpan>& spans) {
+// settle = false: the caller warms another device next, and that call waits for both.
+inline void WarmDeviceBuffers(const std::vector<DeviceSpan>& spans, bool settle = true) {
   using Clock = std::chrono::steady_clock;
   const auto begin = Clock::now();
   unsigned* sink;
@@ -43,6 +45,11 @@ inline void WarmDeviceBuffers(const std::vector<DeviceSpan>& spans) {
     bytes += span.bytes;
   }
   HIP_OK(hipDeviceSynchronize()); HIP_OK(hipFree(sink));
+  if (!settle) {
+    std::fprintf(stderr,"warmup touched=%zu bytes buffers=%zu elapsed=%.3f s, one wait for both devices follows\n",
+                 bytes,spans.size(),std::chrono::duration<double>(Clock::now()-begin).count());
+    return;
+  }
   const auto result = WaitForMigration(ReadMigrationCounter,[] {
     std::this_thread::sleep_for(std::chrono::seconds(1));
   });

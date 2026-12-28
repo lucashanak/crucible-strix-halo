@@ -1,12 +1,12 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Stream-grid decode expert stage (moe-b128). One launch does the gate/up,
 // the mid and the down of all expert jobs of a verify step or a packed verify pass (1 to kPackedRows rows, jobs of
 // at most kMaxRows rows), bitwise equal to MoeFusedKernel.
 //
 // Grid: G persistent blocks of 8 waves. Every wave claims one unit at a time from a global counter: a unit is CBG
 // (gate/up) or CBD (down) consecutive column blocks (16 output columns each, the whole K span) of one matrix of
-// one job. This is the grid of the b128 stream
-// bench (MoeStreamKernel SHAPE 0, G120), which streams at 88 to 95% of the byte floor. No block barrier, no
-// per-item x stage.
+// one job. This is the grid of the b128 stream bench (MoeStreamKernel SHAPE 0, G120), which streams at 88 to 95% of
+// the byte floor. No block barrier, no per-item x stage.
 //
 // Unit order: all gate/up units first (shared job first, then routed jobs 0..n-1; per job the kSgMidBlocks 128-column
 // blocks in order, per block 8 gate then 8 up column blocks), then all down units in the same job order. OPT bit 0
@@ -37,6 +37,7 @@
 #include "moe_b128.h"
 #include "moe_b128_switch.h"
 #include "moe_chunk_map.h"
+#include "../split/split.h"  // PerDeviceInt
 
 namespace crucible {
 
@@ -1433,7 +1434,8 @@ template <int R, int MUT = 0, int D = kSgDepth, int WPE = kSgWaves, int NP = kSg
           int CB = 0, int CBD_ = 0, int KR = 4, int KS = 6>
 int MoeSgGrid() {
   static_assert(NP >= 0 && NP < 16);
-  static const int grid = [] {
+  static split::PerDeviceInt grid;  // the two-device split launches this instance on both devices
+  return grid.Get([] {
     constexpr int kCbg = CB ? CB : kSgCbg;
     constexpr int kCbd = CBD_ ? CBD_ : (CB ? CB : kSgCbd);
     const auto kernel = MoeSgKernel<R, D, DS, 4, MUT, WPE, kCbg, kCbd, NP | OPT << 4, KR, KS>;
@@ -1448,8 +1450,7 @@ int MoeSgGrid() {
       std::exit(1);
     }
     return blocks;
-  }();
-  return grid;
+  });
 }
 
 template <int R, int MUT = 0, int D = kSgDepth, int WPE = kSgWaves, int NP = kSgNp, int DS = kSgDepthK6, int OPT = 0,

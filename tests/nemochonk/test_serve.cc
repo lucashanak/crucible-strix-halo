@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // CPU-only batch-v1 contract test. Link the bridge with this mock, not the model backend.
 #include "../../engine/ffi/backend.h"
 #include "../../engine/exl3/safetensors.h"
@@ -43,6 +44,7 @@ Object Fields(std::string_view line) {
 }
 
 struct Mock {
+  int pack_rows = 0, packs = 0;
   LoadConfig load;
   SessionConfig config;
   struct Lease {
@@ -65,7 +67,7 @@ struct Mock {
   int append_failure = 0, appends = 0, lifts = 0;
   bool fork = true, fork_eligible = true;
   uint64_t fork_from = 0;  // the donor of the last fork; 0: an ordinary open
-  bool router_bias = false, route_dump = false;
+  bool router_bias = false, route_dump = false, native_routes = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
 thread_local Mock mock;
@@ -76,7 +78,7 @@ class Session final : public SessionBackend {
     const int rows=mock.config.slots==1 && mock.load.context==(1<<20) ? 4096 : 256;
     const int pass = mock.pass_rows_override ? mock.pass_rows_override : (mock.load.context > 256 ? rows : 16);
     const int full = mock.full_pass_rows ? mock.full_pass_rows : pass;
-    return {mock.config.slots, mock.load.context, pass, full};
+    return {mock.config.slots, mock.load.context, pass, full, mock.pack_rows};
   }
   bool Poisoned() const override { return mock.poisoned; }
   Events Open(uint64_t id, const OpenRequest& request) override {
@@ -119,6 +121,22 @@ class Session final : public SessionBackend {
   Events PrefillBatch(const std::vector<uint64_t>& ids) override {
     ++mock.batches;
     return SessionBackend::PrefillBatch(ids);
+  }
+  Events PrefillPacked(const std::vector<uint64_t>& ids, const std::vector<uint64_t>& decoders, int every,
+                       const PartCallback& part) override {
+    ++mock.packs;
+    CHECK(decoders.empty() ? !part : every == 5 && part);
+    std::vector<uint64_t> live = decoders;
+    for (int pass = 0; pass < 2 && !live.empty(); ++pass) {
+      part(VerifyStep(live));
+      std::erase_if(live, [](uint64_t id) { return !mock.active.contains(id); });
+    }
+    Events all;
+    for (const uint64_t id : ids) {
+      mock.active.at(id).cursor = mock.active.at(id).request.ids.size();
+      for (auto& e : Generate(id, {1})) all.push_back(std::move(e));
+    }
+    return all;
   }
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) override {
     auto& slot = mock.active.at(id);
@@ -263,7 +281,7 @@ class Engine final : public EngineBackend {
   EngineInfo Info() const override {
     const bool df = !mock.load.dflash_dir.empty();
     return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision,
-            mock.router_bias, mock.route_dump, df, df ? 15 : 0};
+            mock.router_bias, mock.route_dump, df, df ? 15 : 0, mock.native_routes};
   }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     mock.config = config;
@@ -279,12 +297,15 @@ struct Test {
   std::vector<Object> lines;
   std::unique_ptr<ServeBackend> serve;
   explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}, bool ablate_req = false,
-                bool paged = true, bool router_bias = false, bool route_dump = false) {
+                bool paged = true, bool router_bias = false, bool route_dump = false,
+                bool native_routes = false, int pack_rows = 0) {
     mock = {};
+    mock.pack_rows = pack_rows;
     mock.ablate_request = ablate_req;
     mock.paged = paged;
     mock.router_bias = router_bias;
     mock.route_dump = route_dump;
+    mock.native_routes = native_routes;
     serve = StartServeBackend({"model", std::move(args)}, [&](auto line) {
       if (lines.empty()) first = line;
       lines.push_back(Fields(line));
@@ -487,6 +508,51 @@ void ChunksAndCancellation() {
   CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"done\"" && t.lines[0].at("completion_tokens") == "0");
   t.Open();
   CHECK(t.serve->Finish() == 0 && mock.closes == 2 && mock.settles == 1);
+}
+
+// Packed prompt passes: offered only by a session that has them, with decoders in a field of their own.
+void PackedPrompts() {
+  const auto open = [](int id, int rows, int max_tokens) {
+    std::string ids = "7";
+    for (int i = 1; i < rows; ++i) ids += ",7";
+    return R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[)" + ids + R"(],"spec":3,"max_tokens":)" +
+           std::to_string(max_tokens) + "}}";
+  };
+  {
+    Test t({"--streams", "4", "--ctx", "4096", "--prefill", "16"});
+    for (const char* field : {"prefill_pack_rows", "prefill_pack_contended", "prefill_pack_prompt"})
+      CHECK(!t.lines.front().contains(field));
+    t.Send(open(1, 2, 8), "open");
+    t.Send(open(2, 2, 8), "open");
+    t.Send(R"({"op":"prefill_batch","request_ids":[1]})", "prefill_batch");
+    t.Bad(R"({"op":"prefill_batch","request_ids":[2],"decoders":[1],"every":5})", "prefill_batch", false);
+  }
+  Test t({"--streams", "4", "--ctx", "8192", "--prefill", "16"}, false, true, false, false, false, 16384);
+  CHECK(t.lines.front().at("prefill_pack_rows") == "16384" && t.lines.front().at("prefill_pack_contended") == "12288");
+  CHECK(t.lines.front().at("prefill_pack_prompt") == "4095");
+  t.Send(open(1, 2, 3), "open");
+  t.Send(open(2, 1100, 8), "open");
+  t.Send(open(3, 2000, 8), "open");
+  t.Send(R"({"op":"prefill_batch","request_ids":[1]})", "prefill_batch");
+  CHECK(mock.batches == 1 && !mock.packs);  // short prompts keep their path
+  for (const char* bad : {R"({"op":"prefill_batch","request_ids":[2,3],"decoders":[1]})",
+                          R"({"op":"prefill_batch","request_ids":[2,3],"every":5})",
+                          R"({"op":"prefill_batch","request_ids":[2,3],"decoders":[],"every":5})",
+                          R"({"op":"prefill_batch","request_ids":[2,3],"decoders":[1],"every":48})",
+                          R"({"op":"prefill_batch","request_ids":[2,3],"decoders":[3],"every":5})",
+                          R"({"op":"prefill_batch","request_ids":[2],"decoders":[3],"every":5})",
+                          R"({"op":"step","request_ids":[1],"decoders":[2]})"})
+    t.Bad(bad, std::string(bad).find("step") == std::string::npos ? "prefill_batch" : "step", false);
+  CHECK(!mock.packs);
+  t.Send(R"({"op":"prefill_batch","request_ids":[2,3],"decoders":[1],"every":5})", "prefill_batch");
+  CHECK(mock.packs == 1);
+  size_t parts = 0, last_part = 0, first_prompt = 0;
+  for (size_t i = 0; i < t.lines.size(); ++i) {
+    if (t.lines[i].at("event") == "\"batch_part\"") ++parts, last_part = i;
+    if (!first_prompt && t.lines[i].contains("request_id") && t.lines[i].at("request_id") == "2") first_prompt = i;
+  }
+  CHECK(parts >= 1 && first_prompt > last_part);
+  mock = {};
 }
 
 void MultiSlot() {
@@ -1013,6 +1079,7 @@ int main() {
   StartupErrors();
   RustRequest();
   ChunksAndCancellation();
+  PackedPrompts();
   MultiSlot();
   UncontendedMultiSlotPrefill();
   AllSlots();
@@ -1182,6 +1249,12 @@ int main() {
            /*router_bias=*/false, /*route_dump=*/true);
     CHECK(!t.lines[0].contains("router_bias") && t.lines[0].at("route_dump") == "1");
     t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[1,3,4,34],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3}})", "open", true);
+  }
+  {
+    // The two-device split runs only the checkpoint's own expert count: the frontend must not offer another one.
+    Test t({"--ctx", "64", "--streams", "1"}, /*ablate_req=*/false, /*paged=*/true, /*router_bias=*/false,
+           /*route_dump=*/false, /*native_routes=*/true);
+    CHECK(t.lines[0].at("think_moe_top_k_max") == "0");
   }
   // H5: DFlash2 serve flags, ready advertisement, and wide spec=15 verification keep emitting pass_rows.
   {

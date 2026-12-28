@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! server/anthropic.py: an Anthropic Messages request -> the server's chat request body, for POST
 //! /v1/messages/count_tokens (and the request side of POST /v1/messages, server/messages_api.py).
 //!
@@ -10,8 +11,12 @@ use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 
 /// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
-/// send its generation body as it is. Aligned with /v1/messages (container and context_management are refused).
-pub const IGNORED: [&str; 17] = [
+/// send its generation body as it is. Aligned with /v1/messages (container is refused).
+/// context_management asks to drop old tool results or thoughts. This server drops nothing, so the reply has no
+/// applied edits and the model sees the whole conversation. That fits only the edits that clear something: see
+/// check_context_edits.
+pub const IGNORED: [&str; 18] = [
+    "context_management",
     "seed",
     "speed",
     "inference_geo",
@@ -308,6 +313,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
                         "cache_control",
                         "strict",
                         "eager_input_streaming",
+                        "defer_loading",
                     ],
                 ) && given(tool, "type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
             {
@@ -322,6 +328,10 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         };
         if !matches!(tool.get("eager_input_streaming"), None | Some(Value::Null | Value::Bool(_))) {
             return fail_at("eager_input_streaming must be true or false.", "tools");
+        }
+        // This server has no tool search: a deferred tool is in the prompt from the start, so the model can call it.
+        if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(_))) {
+            return fail_at("defer_loading must be true or false.", "tools");
         }
         // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
         // parameters.
@@ -655,10 +665,42 @@ pub fn chat_body(body: &Value) -> R<Value> {
     Ok(Value::Dict(result))
 }
 
+const EDITS_IGNORED: &str = "context_management: this server does not clear old tool results or thoughts, the model sees \
+                             the whole conversation (said once)";
+
+/// True when the client asks for edits that this server leaves out: the clear_* types. A client that asks for another
+/// edit, such as a summary of the conversation, depends on it, so that is refused.
+fn check_context_edits(value: Option<&Value>) -> R<bool> {
+    const FIELD: &str = "context_management";
+    let settings = match value {
+        None | Some(Value::Null) => return Ok(false),
+        Some(Value::Dict(settings)) => settings,
+        Some(_) => return fail_at("context_management must be an object.", FIELD),
+    };
+    let edits = match settings.get("edits") {
+        None | Some(Value::Null) => return Ok(false),
+        Some(Value::List(edits)) => edits,
+        Some(_) => return fail_at("context_management.edits must be a list.", FIELD),
+    };
+    for edit in edits {
+        let kind = if let Value::Dict(edit) = edit { edit.get("type").and_then(Value::as_str) } else { None };
+        match kind {
+            Some(kind) if kind.starts_with("clear_") => {}
+            Some(_) => return fail_at("context_management supports edits of the clear_ types only.", FIELD),
+            None => return fail_at("Each context_management edit needs a type.", FIELD),
+        }
+    }
+    Ok(!edits.is_empty())
+}
+
 /// chat_body(body) after its JSON object check: the chat body as a dict, for server/messages_api.py chat_body.
 pub fn chat_dict(body: &Dict) -> R<Dict> {
     if let Some(first) = unknown_fields(body, is_field).first() {
         return fail_at(format!("{first} is not supported by count_tokens."), first);
+    }
+    if check_context_edits(body.get("context_management"))? {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("{EDITS_IGNORED}"));
     }
     let mut result = dict! {"messages" => chat_messages(body)?};
     if let Some(model) = body.get("model") {
@@ -871,7 +913,7 @@ mod tests {
     #[test]
     fn effort_and_ignored_fields() {
         // ANTHROPIC-06: metadata/service hints are ignored; generation controls are forwarded for validation;
-        // container and context_management are refused to match /v1/messages.
+        // container is refused to match /v1/messages.
         let body = convert(&format!(
             r#"{{"messages": {USER}, "output_config": {{"effort": "max"}}, "max_tokens": 4096, "stream": false, "temperature": 0.7, "top_p": 0.9, "metadata": {{"user_id": "u"}}}}"#
         ));
@@ -879,10 +921,61 @@ mod tests {
         assert_eq!(body.k("reasoning_effort").as_str(), Some("max"));
         assert!(matches!(body.k("max_tokens"), Value::Int(4096)));
         assert!(matches!(body.k("stream"), Value::Bool(false)));
-        for field in ["container", "context_management"] {
-            let (_, param) = refused(&format!(r#"{{"messages": {USER}, "{field}": {{}}}}"#));
-            assert_eq!(param.as_deref(), Some(field));
+        let (_, param) = refused(&format!(r#"{{"messages": {USER}, "container": {{}}}}"#));
+        assert_eq!(param.as_deref(), Some("container"));
+    }
+
+    #[test]
+    fn only_edits_that_clear_something_are_ignored() {
+        let check = |text: &str| check_context_edits(Some(&j(text))).map_err(|error| error.message);
+        // What Claude Code sends: with thoughts, with tool results, both, and nothing.
+        for edits in [
+            r#"{"type": "clear_thinking_20251015", "keep": "all"}"#,
+            r#"{"type": "clear_tool_uses_20250919", "trigger": {"type": "input_tokens", "value": 180000}, "clear_tool_inputs": ["Bash"]}"#,
+            r#"{"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 1}}, {"type": "clear_tool_uses_20250919"}"#,
+        ] {
+            assert_eq!(check(&format!(r#"{{"edits": [{edits}]}}"#)), Ok(true));
         }
+        for nothing in ["null", "{}", r#"{"edits": null}"#, r#"{"edits": []}"#] {
+            assert_eq!(check(nothing), Ok(false));
+        }
+        for (text, why) in [
+            (
+                r#"{"edits": [{"type": "clear_tool_uses_20250919"}, {"type": "compact_20260112"}]}"#,
+                "context_management supports edits of the clear_ types only.",
+            ),
+            (
+                r#"{"edits": [{"type": "claer_tool_uses"}]}"#,
+                "context_management supports edits of the clear_ types only.",
+            ),
+            (r#"{"edits": [{}]}"#, "Each context_management edit needs a type."),
+            (r#"{"edits": ["clear_x"]}"#, "Each context_management edit needs a type."),
+            (r#"{"edits": {}}"#, "context_management.edits must be a list."),
+            ("[]", "context_management must be an object."),
+        ] {
+            assert_eq!(check(text), Err(why.to_string()));
+        }
+        let (_, param) = refused(&format!(
+            r#"{{"messages": {USER}, "context_management": {{"edits": [{{"type": "compact_20260112"}}]}}}}"#
+        ));
+        assert_eq!(param.as_deref(), Some("context_management"));
+    }
+
+    #[test]
+    fn context_edits_and_deferred_tools_leave_the_prompt_as_it_is() {
+        let plain = convert(&format!(r#"{{"messages": {USER}, "tools": [{{"name": "add"}}]}}"#));
+        for deferred in ["true", "false", "null"] {
+            let body = convert(&format!(
+                r#"{{"messages": {USER}, "tools": [{{"name": "add", "defer_loading": {deferred}}}],
+                    "context_management": {{"edits": [{{"type": "clear_tool_uses_20250919"}}]}}}}"#
+            ));
+            assert!(py_eq(&body, &plain), "{deferred}");
+        }
+        let (_, param) = refused(&format!(r#"{{"messages": {USER}, "context_management": []}}"#));
+        assert_eq!(param.as_deref(), Some("context_management"));
+        let (message, _) =
+            refused(&format!(r#"{{"messages": {USER}, "tools": [{{"name": "add", "defer_loading": 1}}]}}"#));
+        assert_eq!(message, "defer_loading must be true or false.");
     }
 
     #[test]

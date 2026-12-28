@@ -351,6 +351,22 @@ void BatchSession<E>::CheckRows(const std::vector<uint64_t>& ids, const std::vec
   }
 }
 
+// The same rows of a solo step: row 0 reads the last token, row k the k-th token of this step. The arg max of each row
+// is compared with the token taken, so that rows of another pass cannot pass for these (greedy requests only).
+template <class E>
+void BatchSession<E>::CheckSoloRows(uint64_t id, const std::vector<int>& tokens) {
+  const Request& state = *active_.at(id);
+  const uint64_t prompt = Fnv1a(std::span<const int>(state.options.ids));
+  const uint64_t position = state.options.ids.size() + state.count;
+  for (size_t k = 0; k < tokens.size(); ++k) {
+    const std::vector<float> row = engine_.CopyLogits(1, int(k));
+    const int best = int(std::max_element(row.begin(), row.end()) - row.begin());
+    if (best != tokens[k])
+      std::fprintf(stderr, "interleave check: solo row %zu has arg max %d, token %d\n", k, best, tokens[k]);
+    check_.Row(prompt, position + k, k ? tokens[k - 1] : state.last, Fnv1a(row.data(), row.size() * sizeof(float)));
+  }
+}
+
 template <class E>
 std::vector<BatchEvent> BatchSession<E>::SpecStep(uint64_t id) {
   SettlePrompt();
@@ -369,6 +385,7 @@ std::vector<BatchEvent> BatchSession<E>::SpecStep(uint64_t id) {
     // A solo step verifies at most kSpecSpanMax rows (CRUCIBLE_SPEC_SPAN; kMaxRows on the trunk path).
     if (tokens.empty() || tokens.size() > size_t(kSpecSpanMax))
       throw std::runtime_error("spec step returned no tokens");
+    if (check_) CheckSoloRows(id, tokens);
     std::vector<BatchEvent> events;
     PublishOutputs({StepOutput{id, tokens, Clock() - start, true}}, events);
     return events;

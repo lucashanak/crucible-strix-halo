@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // The batch-v1 command loop of batched serve (engine/serve/batched_serve.h), apart from the engine setup: one command
 // line in, its event lines out. The lines go to a BatchServeOutput in place of stdout, so the same loop serves the CLI
 // (crucible serve CKPT --streams N, StdoutServeOutput) and an in-process host (the serve-line functions of the C ABI,
@@ -123,6 +124,9 @@ struct BatchReadyFields {
   bool fork_route_jitter = false, confidence = false;
   bool fork = false;    // an open may name a donor (fork_from) whose prompt state it shares
   int prefill_batch_rows = 0;
+  int prefill_lane_batch = 0;  // conversations of one lane batch; 0: the field is absent
+  bool prefill_lane_gather = false;  // sched bit 1: wait a moment for more prompts of a lane batch
+  int prefill_short_pass = 0;  // sched bit 2: rows of a prompt that may pass an overdue one; 0: the field is absent
   std::string loop;           // the loop request fields, or empty
   std::string constraint;     // BatchReadyConstraintField()
   std::string output_sampling;  // BatchReadyOutputSamplingField()
@@ -130,6 +134,10 @@ struct BatchReadyFields {
 };
 
 inline std::string BatchReadyLine(const BatchReadyFields& f) {
+  std::string lane_batch =
+      f.prefill_lane_batch > 0 ? ",\"prefill_lane_batch\":" + std::to_string(f.prefill_lane_batch) : std::string();
+  if (f.prefill_lane_gather) lane_batch += ",\"prefill_lane_gather\":true";
+  if (f.prefill_short_pass > 0) lane_batch += ",\"prefill_short_pass\":" + std::to_string(f.prefill_short_pass);
   const std::string prefill_batch_fields = f.prefill_batch
       ? (f.prefill_batch_rows > 0
              ? (",\"prefill_batch\":true,\"prefill_batch_rows\":" + std::to_string(f.prefill_batch_rows))
@@ -140,7 +148,7 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
                    f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.append ? "\"append\":true," : "",
                    f.fork ? "\"fork\":true," : "", f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
-                   prefill_batch_fields.c_str(),
+                   (prefill_batch_fields + lane_batch).c_str(),
                    f.kv_pool ? ",\"kv_pool\":true,\"kv_pool_release\":true,\"cache_breakpoints\":true" : "",
                    f.loop.c_str(), f.constraint.c_str(),
                    (f.output_sampling + (f.fork && f.fork_route_jitter ? R"(,"fork_route_jitter":true)" : "") +
@@ -199,6 +207,13 @@ class BatchCommandLoop {
       std::vector<BatchEvent> events;
       // W1: a bad tenant field refuses only this open (recoverable, the fixed message). A stage reads nothing.
       if (command.refusal && (op == "open" || op == "append")) throw RecoverableOpenError(*command.refusal);
+      // Each verify pass inside a prefill chunk publishes at once, then marks its end, so tokens reach clients during
+      // the chunk. The command's own events follow the last part.
+      const auto part = [this](std::vector<BatchEvent> pass) {
+        for (const auto& event : pass) out_.Line(BatchEventLine(event));
+        out_.Line("{\"event\":\"batch_part\",\"op\":\"verify_step\"}");
+        out_.Flush();
+      };
       if (command.refusal && op == "stage") out_.Line("{\"event\":\"staged\",\"state\":\"none\",\"tokens\":0}");
       else if (op == "open") events = session_.Open(command.request_id, *command.request, true, command.fork);
       else if (op == "append") {
@@ -206,14 +221,7 @@ class BatchCommandLoop {
         else session_.ReleaseHold(command.request_id);
       }
       else if (op == "prefill" && !command.request_ids.empty()) {
-        // Each verify pass inside the chunk publishes at once, then marks its end, so tokens reach clients during
-        // the chunk. The command's own events follow the last part.
-        events = session_.Prefill(command.request_id, command.request_ids, command.every,
-                                  [this](std::vector<BatchEvent> part) {
-                                    for (const auto& event : part) out_.Line(BatchEventLine(event));
-                                    out_.Line("{\"event\":\"batch_part\",\"op\":\"verify_step\"}");
-                                    out_.Flush();
-                                  });
+        events = session_.Prefill(command.request_id, command.request_ids, command.every, part);
         cursor = session_.PrefillCursor();
         restored = session_.PrefillRestored();
       }
@@ -223,7 +231,7 @@ class BatchCommandLoop {
         restored = session_.PrefillRestored();
       }
       else if (op == "prefill_batch") {
-        events = session_.PrefillBatch(command.request_ids);
+        events = session_.PrefillBatch(command.request_ids, command.decoders, command.every, part);
       }
       else if (op == "step") events = session_.Step(command.request_ids);
       else if (op == "spec_step") events = session_.SpecStep(command.request_id);

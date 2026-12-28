@@ -449,9 +449,10 @@ prompt bytes and the engine request are equal. The message, tool and thinking ma
   JSON. It gets the grammar of the chat field `response_format` (see "Structured output on the adapters").
   `output_config.effort` sets the thinking level. The deprecated top-level `output_format` returns HTTP 400.
 - Ignored hints: `metadata`, `service_tier`, `cache_control`, `inference_geo`, `speed`, `user_profile_id` and
-  `workspace_id`.
-- Refused with HTTP 400 that names the field: any other top-level field (for example `container`, `mcp_servers`
-  or `context_management`), server tools, and content blocks other than text, image, `tool_use`, `tool_result`,
+  `workspace_id`. `context_management` is accepted when all its edits are `clear_*` types, but this server drops
+  nothing from the conversation. Other edits return HTTP 400.
+- Refused with HTTP 400 that names the field: any other top-level field (for example `container` or
+  `mcp_servers`), server tools, and content blocks other than text, image, `tool_use`, `tool_result`,
   thinking and `redacted_thinking` (for example `document` or `search_result`). The message names the block place,
   for example `messages[0].content[0].type`, and the supported types, never the type that the client sent.
   An image requires active vision on the server (enabled by default for multimodal checkpoints).
@@ -569,3 +570,5 @@ bash rust/test_sanitized.sh
 
 The tests cover text, streams, multiple calls, tool policies, tool results, token limits, stops, usage, models, errors, and cancellation.
 They also check Unicode, repeated stop prefixes, Responses and Anthropic Messages adapters, and cross-request native protocol draining.
+
+<!-- Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md. -->

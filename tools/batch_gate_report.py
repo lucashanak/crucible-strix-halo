@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 """Fail-closed batch supplement. The shared gate runner invokes this after primary gates."""
 import hashlib
 import json
@@ -24,7 +25,7 @@ BUILD_FLAGS = ["-O3", "-std=c++20", "--offload-arch=gfx1151", "--rocm-path=/opt/
 # Prefix-based collection could publish a future credential variable.
 # The CRUCIBLE_* names are the kRecord switches of engine/switches.h (tests/test_switch_lists.py).
 RUNTIME_KNOBS = (
-    "HSA_USERPTR_FOR_PAGED_MEM", "HSA_USE_SVM", "GPU_PINNED_MIN_XFER_SIZE",
+    "DEBUG_HIP_IGNORE_STREAM_PRIORITY", "HSA_USERPTR_FOR_PAGED_MEM", "HSA_USE_SVM", "GPU_PINNED_MIN_XFER_SIZE",
     "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CRUCIBLE_WARMUP", "CRUCIBLE_PROFILE",
     "CRUCIBLE_TUNE_ROWS", "CRUCIBLE_FUSE", "CRUCIBLE_LOOKAHEAD",
     "CRUCIBLE_LOOKAHEAD_MIB", "CRUCIBLE_STATE_CACHE", "CRUCIBLE_STATIC_CACHE",
@@ -46,6 +47,7 @@ RUNTIME_KNOBS = (
     "CRUCIBLE_ROPE_MODE",
     "CRUCIBLE_ROUTER_BIAS",
     "CRUCIBLE_SPEC_SPAN",
+    "CRUCIBLE_SPLIT",
 
 )
 
@@ -72,6 +74,8 @@ def runtime_environment(env):
         out["CRUCIBLE_MTP_SIDECAR"] = "set (see mtp_sidecar)"
     if out.get("CRUCIBLE_PLE_BF16"):
         out["CRUCIBLE_PLE_BF16"] = ple_bf16_public(out["CRUCIBLE_PLE_BF16"])
+    if out.get("CRUCIBLE_SPLIT"):
+        out["CRUCIBLE_SPLIT"] = out["CRUCIBLE_SPLIT"].split(",trace=")[0]   # the trace file is a path
     return out
 
 

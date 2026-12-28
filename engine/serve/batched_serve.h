@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Opt-in protocol. Each command completes before the frontend sends another command.
 #pragma once
 #include "../runtime/constraint_vocab.h"
@@ -311,13 +312,19 @@ class BatchedServeLoop {
   void ConfigureCache(const std::string& checkpoint, const crucible::BatchedServeSettings& settings,
                       const Layout& layout) {
     std::optional<crucible::StateDiskOptions> disk;
+    // The two-device split: slot checkpoints would take the card's memory out of a budget for host memory, so they are
+    // off unless the caller asks. The state disk is not supported (the paged pool refuses it in ConfigurePagedKvPool).
+    const bool split = engine_->SplitOn();
+    if (split && !settings.state_dir.empty())
+      crucible::SwitchFatal("CRUCIBLE_SPLIT does not support a state disk (--state-dir)");
+    const bool checkpoints = settings.slot_checkpoints && (!split || settings.slot_checkpoints_set);
     if (!settings.state_dir.empty())
       disk = BatchStateDiskOptions(checkpoint, settings.state_dir, settings.state_disk_gib, engine_->PrefillRows(),
                                    settings.vision, settings.state_write_gib_per_day, settings.state_disk_max_temp_c,
                                    layout.mtp_rows, settings.state_write_delay_ms, settings.state_disk_ladder,
                                    engine_->LmHeadLoraSha256());
     cache_ = std::make_unique<BatchPrefixCache>(*engine_, layout.cache_budget, settings.session_replay, layout.streams,
-                                                settings.slot_resume, settings.slot_checkpoints,
+                                                settings.slot_resume, checkpoints,
                                                 uint64_t(settings.host_reserve_mib) << 20, std::move(disk),
                                                 settings.cache_probation, settings.cache_idle_minutes, settings.pd);
     cache_->SetForkPoints(settings.state_disk_fork && cache_->DiskOn());
@@ -386,7 +393,13 @@ class BatchedServeLoop {
     ready.state_disk = cache_ && cache_->DiskOn();
     ready.ablate_request = engine.AblateRequests();
     ready.prefill_batch = engine.CanPrefillBatch();
-    ready.prefill_batch_rows = ready.prefill_batch ? engine.PrefillLaunchRows() : 0;
+    ready.prefill_batch_rows = ready.prefill_batch ? engine.PrefillBatchRows() : 0;
+    ready.prefill_lane_batch = crucible::EngineLaneBatchLanes(engine);
+    const int schedule = crucible::EngineSplitSchedule(engine);
+    if (const std::string why = crucible::SplitScheduleRefusal(schedule, ready.prefill_lane_batch); !why.empty())
+      crucible::SwitchFatal(why);
+    ready.prefill_lane_gather = schedule & 1;
+    ready.prefill_short_pass = schedule & 2 ? crucible::kSplitShortPassRows : 0;
     ready.kv_pool = session_->UnifiedKvPoolOn();
     // An append goes on from decode-written rows. Exact mode promises the bits of a cold prefill, so it starts a new job.
     ready.append = settings.pd.role.empty() && !crucible::NumericsExact();

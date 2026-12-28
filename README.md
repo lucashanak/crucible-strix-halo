@@ -1,3 +1,28 @@
+# Crucible, two-GPU split fork
+
+> **This is a fork.** It adds a two-GPU split to [Crucible](https://github.com/jaedync/crucible-strix-halo) `v0.61.0`: the integrated GPU of a Ryzen AI Max and a Radeon RX 7900 XTX over USB4 work on one model. I made it for Mistral 5 Nano and Swift 1.5 Flash-Next. It is unofficial, and the Crucible authors do not support it. I changed many files; [docs/SPLIT.md](docs/SPLIT.md#changes-to-crucible) says which. Everything below this block is the original README.
+
+**Limits:** text only, tested on one machine. The install and update commands below fetch the original Crucible, without the split.
+
+| Measured on Dec 28, 2026 (Ryzen AI Max+ 395, 128 GB, RX 7900 XTX over USB4) | Mistral 5 Nano | Swift 1.5 Flash-Next |
+|---|---:|---:|
+| One user, code, decode | 226 tok/s | 134 tok/s |
+| Eight users, all together, with their prompts | 280 to 283 tok/s | 119 to 121 tok/s |
+| Eight users, median first token | 2.6 to 2.7 s | 8.1 to 8.4 s |
+| Server ready, weights not in the page cache | 8.9 s | 24.6 s |
+
+The numbers come from my own prompts, so do not compare them with the tables below. [Details](docs/SPLIT.md#measured).
+
+**Settings:** `CRUCIBLE_SPLIT` turns the split on. I use `1,order=4,hot=FILE` for Mistral and `1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1` for Swift. `CRUCIBLE_NEMO_LOAD` and `CRUCIBLE_FN_LOAD` turn on a faster load. [All settings](docs/SPLIT.md#crucible_split).
+
+**Build and start** (short form, [complete commands](docs/SPLIT.md#build)):
+
+```sh
+cmake -G Ninja -S . -B build/split -DCMAKE_BUILD_TYPE=Release -DROCM_PATH=/opt/rocm -DHIPCC=/opt/rocm/bin/hipcc -DGPU_ARCH=gfx1151,gfx1100
+ninja -C build/split lib/libcrucible_flashnext.so lib/libcrucible_nemochonk.so
+cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible
+```
+
 # Crucible
 
 Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.61.0` stops [tool call loops](docs/SERVER.md#tool-calls) and speeds up [GLM-5.3-Flash](docs/GLM5.md) prefill.

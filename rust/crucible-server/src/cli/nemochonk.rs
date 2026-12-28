@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Nano Preview admission for uniform slots. The four header hashes bind the memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
@@ -435,6 +436,12 @@ struct Admission<'a> {
 }
 
 impl Admission<'_> {
+    fn available(&self) -> Result<u64, String> {
+        self.host.mem_available_kb
+            .and_then(|_| budget_for_family(self.host, FamilyId::NemoChonk))
+            .ok_or_else(|| "NemoChonk: cannot determine available UMA memory".into())
+    }
+
     fn check(&self, streams: i64, mode: AdmissionMode) -> Result<(UmaBudget, u64), String> {
         check_streams(streams)?;
         if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&self.cache_mib) {
@@ -474,9 +481,7 @@ impl Admission<'_> {
             cache: super::memory_fit::checkpoint_peak(self.cache_mib as u64 * MIB, GDP_CHECKPOINT)
                 + self.dflash.map_or(0, |df| df.snapshot_bytes()), reserve,
         };
-        let available = self.host.mem_available_kb
-            .and_then(|_| budget_for_family(self.host, FamilyId::NemoChonk))
-            .ok_or("NemoChonk: cannot determine available UMA memory")?;
+        let available = self.available()?;
         // LoadDFlash releases the FP32 host weights before CreateSession allocates the remaining slots.
         if let Some(df) = self.dflash {
             let load = base.saturating_add(df.load_bytes).saturating_add(reserve);
@@ -492,11 +497,8 @@ impl Admission<'_> {
         Ok((need, available))
     }
 
-    fn select(&self, explicit: Option<i64>, mode: VisionMode) -> Result<(i64, u64, bool, bool), String> {
-        // The backend allocates whole segments even when the requested floor is smaller than one context.
-        let context_segments = (self.ctx.max(0) as u64).div_ceil(PAGE_TOKENS * PAGES_PER_SEGMENT);
-        let floor = if self.min_segments == 0 { 1 } else { self.min_segments };
-        let startup = Admission { min_segments: floor.max(context_segments), ..*self };
+    /// The stream counts to try, best first.
+    fn candidates(&self, explicit: Option<i64>) -> Vec<i64> {
         let target = default_streams_for_class(self.host.class);
         let mut candidates = Vec::with_capacity(4);
         if let Some(streams) = explicit {
@@ -508,6 +510,15 @@ impl Admission<'_> {
                 }
             }
         }
+        candidates
+    }
+
+    fn select(&self, explicit: Option<i64>, mode: VisionMode) -> Result<(i64, u64, bool, bool), String> {
+        // The backend allocates whole segments even when the requested floor is smaller than one context.
+        let context_segments = (self.ctx.max(0) as u64).div_ceil(PAGE_TOKENS * PAGES_PER_SEGMENT);
+        let floor = if self.min_segments == 0 { 1 } else { self.min_segments };
+        let startup = Admission { min_segments: floor.max(context_segments), ..*self };
+        let candidates = self.candidates(explicit);
         // Prefer one stream with vision over more streams without it.
         let attempts: &[bool] = match mode {
             VisionMode::On => &[true],
@@ -526,6 +537,184 @@ impl Admission<'_> {
         }
         Err(last_err)
     }
+
+    /// The memory plan of the two-device split: (card, host). Mirrors SplitWeightNeeds (weights.h) and SessionNeeds
+    /// (nemochonk_backend.cc), rounded up. The engine makes the exact check. `hot`: experts that the card holds as well.
+    fn split_budgets(&self, streams: i64, hot: u64) -> Result<(UmaBudget, UmaBudget), String> {
+        check_streams(streams)?;
+        if !(1..=MAX_CONTEXT).contains(&self.ctx) {
+            return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
+        }
+        if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&self.cache_mib) {
+            return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
+        }
+        let reserve = u64::try_from(self.reserve_mib).ok().and_then(|m| m.checked_mul(MIB))
+            .ok_or("NemoChonk: invalid admission reserve")?;
+        let (n, ctx) = (streams as u64, self.ctx as u64);
+        // The streams share the pool. One whole context must fit; the engine adds what the card has left (PlanSession).
+        let segments = ctx.div_ceil(PAGE_TOKENS * PAGES_PER_SEGMENT).max(self.min_segments);
+        let mut slots = 64 * MIB + (n - 1) * 272 * MIB + (n + 1) * PAGE_BUDGET_BYTES;
+        if n > 1 && self.resume {
+            slots += n * 32 * MIB;
+        }
+        let card = UmaBudget {
+            weights: SPLIT_CARD_WEIGHTS + if hot > 0 { hot * SPLIT_HOT_EXPERT + SPLIT_HOT_SCRATCH } else { 0 },
+            state_and_scratch: SPLIT_CARD_SCRATCH + slots,
+            kv: segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES,
+            kv_label: "shared KV pool (1x ctx)",
+            cache: 0,
+            reserve: SPLIT_CARD_RESERVE,
+        };
+        let host = UmaBudget {
+            weights: SPLIT_EXPERT_WEIGHTS,
+            state_and_scratch: SPLIT_EXPERT_SCRATCH + n * (64 * ctx + MIB),
+            kv: 0,
+            kv_label: "KV pool",
+            cache: super::memory_fit::checkpoint_peak(self.cache_mib as u64 * MIB, GDP_CHECKPOINT),
+            reserve: reserve.max(SPLIT_EXPERT_RESERVE),
+        };
+        Ok((card, host))
+    }
+
+    /// The highest stream count that fits on both devices, and its device bytes. Without a reading of the card
+    /// (`card_free` is None) only the host is checked here.
+    fn select_split(&self, explicit: Option<i64>, card_free: Option<u64>, hot: u64) -> Result<(i64, u64), String> {
+        let host_free = self.available()?;
+        let mut last_err = String::new();
+        for streams in self.candidates(explicit) {
+            let (card, host) = self.split_budgets(streams, hot)?;
+            let layout = |device| format!("NemoChonk split memory fit refused on the {device}: --streams {streams}, --ctx {}", self.ctx);
+            if card_free.is_some_and(|free| card.total() > free) {
+                last_err = card.refusal(&layout("card"), card_free.unwrap_or(0));
+            } else if host.total() > host_free {
+                last_err = host.refusal(&layout("host"), host_free);
+            } else {
+                return Ok((streams, card.device() + host.device()));
+            }
+        }
+        Err(last_err)
+    }
+}
+
+// Two-device split (CRUCIBLE_SPLIT): the trunk experts are in host memory for the iGPU, everything else is on a card.
+// Card: packed projections, heads, embedding and prompt weights (6,664 MiB) and the MTP experts (1,588 MiB).
+const SPLIT_CARD_WEIGHTS: u64 = 8256 * MIB;
+// Workspace and slot 0 (2,048), head screen and tiles (520), prompt stage (104) and the stash of a layer pause (672).
+const SPLIT_CARD_SCRATCH: u64 = 3344 * MIB;
+// A hot expert: two matrices of 1,536 KiB and their packed scales with a quarter more for escapes (nemochonk weights.h).
+const SPLIT_HOT_EXPERT: u64 = 2 * 1536 * 1024 + 71_680;
+// The last slab of scales (16) and the scratch of the hot experts (4).
+const SPLIT_HOT_SCRATCH: u64 = 20 * MIB;
+const SPLIT_CARD_RESERVE: u64 = 1536 * MIB;
+// 28 groups of 1,536 MiB, and their packed scales with a quarter more for escapes.
+const SPLIT_EXPERT_WEIGHTS: u64 = (28 * 1536 + 1008) * MIB;
+const SPLIT_EXPERT_SCRATCH: u64 = 576 * MIB; // on the iGPU and pinned
+const SPLIT_EXPERT_RESERVE: u64 = 4096 * MIB;
+const STRIX_HALO_GPU: &str = "0x1586";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SplitMode {
+    #[default]
+    Off,
+    TwoGpu,
+    Loopback,
+}
+
+/// The first word of CRUCIBLE_SPLIT. The engine checks the keys after it (engine/split/plan.h).
+fn parse_split_env(value: Option<&std::ffi::OsStr>) -> Result<SplitMode, String> {
+    let text = value.map_or(Some(""), std::ffi::OsStr::to_str).unwrap_or("?");
+    match (text, text.split(',').next()) {
+        ("" | "0", _) => Ok(SplitMode::Off),
+        (_, Some("1")) => Ok(SplitMode::TwoGpu),
+        (_, Some("loopback")) => Ok(SplitMode::Loopback),
+        _ => Err("CRUCIBLE_SPLIT needs 0, 1 or loopback; keys follow after a comma.".into()),
+    }
+}
+
+/// The number of experts in the list that hot=FILE of CRUCIBLE_SPLIT names, 0 without the key. The engine reads the whole
+/// file and checks it (HotExperts in split_plan.h); this reads what the memory plan needs.
+fn hot_experts(value: Option<&std::ffi::OsStr>) -> Result<u64, String> {
+    let text = value.and_then(std::ffi::OsStr::to_str).unwrap_or("");
+    // trace= is the last key and its path may hold commas.
+    let keys = text.split(",trace=").next().unwrap_or("");
+    let Some(path) = keys.split(',').find_map(|key| key.strip_prefix("hot=")) else { return Ok(0) };
+    let list = std::fs::read_to_string(path).map_err(|e| format!("CRUCIBLE_SPLIT: cannot read hot={path}: {e}"))?;
+    let mut lines = list.lines().filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let count = lines.next().filter(|line| line.starts_with("crucible-hot-experts "))
+        .and_then(|_| lines.find_map(|line| line.strip_prefix("experts ")))
+        .and_then(|count| count.trim().parse::<u64>().ok())
+        .filter(|count| (1..=28 * 512).contains(count));
+    count.ok_or_else(|| format!("CRUCIBLE_SPLIT: hot={path} is not a list of hot experts (tools/nemo_hot_experts.py list writes one)"))
+}
+
+/// True when this process runs its engine on two devices.
+pub(super) fn split_active() -> bool {
+    !matches!(parse_split_env(std::env::var_os("CRUCIBLE_SPLIT").as_deref()), Ok(SplitMode::Off))
+}
+
+/// What the split needs from the environment.
+#[derive(Clone, Copy, Debug, Default)]
+struct SplitStart {
+    mode: SplitMode,
+    card_free: Option<u64>,
+    hot: u64, // experts that the card holds as well
+    ablate: bool,
+    router_bias: bool,
+}
+
+impl SplitStart {
+    fn from_env() -> Result<Self, String> {
+        let mode = parse_split_env(std::env::var_os("CRUCIBLE_SPLIT").as_deref())?;
+        Ok(Self {
+            mode,
+            hot: if mode == SplitMode::TwoGpu { hot_experts(std::env::var_os("CRUCIBLE_SPLIT").as_deref())? } else { 0 },
+            card_free: if mode == SplitMode::TwoGpu { card_free(Path::new("/sys")) } else { None },
+            ablate: std::env::var_os("CRUCIBLE_ABLATE").is_some(),
+            router_bias: std::env::var_os("CRUCIBLE_ROUTER_BIAS").is_some(),
+        })
+    }
+
+    /// One message with every setting that the split does not support.
+    fn check(&self, args: &Args, trunk: Option<&std::ffi::OsStr>, exact: bool, vision: VisionMode) -> Result<(), String> {
+        let spec = trunk.and_then(std::ffi::OsStr::to_str).unwrap_or("");
+        let is_option = |s: &str| s == "native_prefill" || s.starts_with("native_prefill=");
+        let (dir, option) = match spec.rsplit_once(',') {
+            Some((dir, option)) if is_option(option) => (dir, option),
+            _ if is_option(spec) => ("", spec),
+            _ => (spec, ""),
+        };
+        let refused: Vec<&str> = [
+            (exact, "CRUCIBLE_EXACT=1"),
+            (dir.is_empty(), "a start without the full-k54 trunk (--trunk DIR)"),
+            (!matches!(option, "" | "native_prefill" | "native_prefill=all"), "native_prefill other than all"),
+            (vision == VisionMode::On, "--vision"),
+            (args.str("dflash").is_some(), "--dflash"),
+            (args.str("draft_overlay").is_some(), "--draft-overlay"),
+            (args.str("state_dir").is_some(), "--state-dir"),
+            (self.ablate || args.str("ablate").is_some(), "ablation"),
+            (self.router_bias, "CRUCIBLE_ROUTER_BIAS"),
+        ]
+        .into_iter().filter_map(|(on, what)| on.then_some(what)).collect();
+        if refused.is_empty() {
+            return Ok(());
+        }
+        Err(format!("NemoChonk: the two-device split (CRUCIBLE_SPLIT) does not support: {}", refused.join("; ")))
+    }
+}
+
+/// Free VRAM of the discrete card: of several, the one with the most. The iGPU never counts.
+fn card_free(sysfs: &Path) -> Option<u64> {
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok().map(|text| text.trim().to_string());
+    std::fs::read_dir(sysfs.join("class/drm")).ok()?.filter_map(|entry| {
+        let card = entry.ok()?;
+        card.file_name().to_str()?.strip_prefix("card")?.parse::<u32>().ok()?;
+        let dev = card.path().join("device");
+        let bytes = |name: &str| read(dev.join(name))?.parse::<u64>().ok();
+        if read(dev.join("device"))? == STRIX_HALO_GPU {
+            return None;
+        }
+        Some(bytes("mem_info_vram_total")?.saturating_sub(bytes("mem_info_vram_used")?))
+    }).max()
 }
 
 /// Mirror HostMemoryFromMeminfo in engine/runtime/batch_admission.h. Linux includes free CMA
@@ -595,14 +784,15 @@ pub fn auto_fit_streams(
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
 pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
-    preflight_with_trunk_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref())
+    preflight_with_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref(), SplitStart::from_env()?)
 }
 
-fn preflight_with_trunk_env(
+fn preflight_with_env(
     root: &Path,
     args: &Args,
     host: &HostMemory,
     trunk_env: Option<&std::ffi::OsStr>,
+    split: SplitStart,
 ) -> Result<Layout, String> {
     let explicit_streams = args.int("streams");
     if let Some(s) = explicit_streams {
@@ -681,11 +871,23 @@ fn preflight_with_trunk_env(
     let (_, _, min_segments) = args.kv_pool_controls()?;
     let cli_trunk = args.str("trunk");
     let effective_trunk = cli_trunk.as_deref().map(std::ffi::OsStr::new).or(trunk_env);
+    let mode = if split.mode == SplitMode::Off {
+        mode
+    } else {
+        split.check(args, effective_trunk, exact_mode()?, mode)?;
+        VisionMode::Off
+    };
     let native_overlay = Some(parse_native_prefill_overlay(effective_trunk, exact_mode()?)?);
     let fit = Admission {
         host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash, native_overlay,
     };
-    let (streams, device, vision, vision_degraded) = fit.select(explicit_streams, mode)?;
+    let (streams, device, vision, vision_degraded) = if split.mode == SplitMode::TwoGpu {
+        let (streams, device) = fit.select_split(explicit_streams, split.card_free, split.hot)?;
+        (streams, device, false, false)
+    } else {
+        // In loopback one device holds everything, as in the integrated run.
+        fit.select(explicit_streams, mode)?
+    };
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
 }
@@ -709,6 +911,149 @@ mod tests {
     use super::*;
     use crate::cli::options::VisionMode;
     use crate::cli::uma_fit::classify_mem_kb;
+
+    fn preflight_with_trunk_env(
+        root: &Path,
+        args: &Args,
+        host: &HostMemory,
+        trunk: Option<&std::ffi::OsStr>,
+    ) -> Result<Layout, String> {
+        preflight_with_env(root, args, host, trunk, SplitStart::default())
+    }
+
+    // Every start below ends in an error: the memory plan refuses, or the check of the missing checkpoint does.
+    fn split_start(argv: &[&str], split: SplitStart, host_free: u64) -> String {
+        let parser = crate::cli::options::parser("crucible", "", 80);
+        let argv: Vec<String> = std::iter::once("nano").chain(argv.iter().copied()).map(String::from).collect();
+        let args = Args(parser.parse_args(&argv).unwrap());
+        preflight_with_env(Path::new("missing-nano"), &args, &host_gib(128, host_free), None, split).unwrap_err()
+    }
+
+    const GIB: u64 = 1 << 30;
+    fn two_gpus(card_free: u64) -> SplitStart {
+        SplitStart { mode: SplitMode::TwoGpu, card_free: Some(card_free), ..SplitStart::default() }
+    }
+
+    #[test]
+    fn split_word_selects_the_mode() {
+        use std::ffi::OsStr;
+        let parse = |text: &str| parse_split_env(Some(OsStr::new(text)));
+        assert_eq!(parse_split_env(None), Ok(SplitMode::Off));
+        for (text, mode) in [("", SplitMode::Off), ("0", SplitMode::Off), ("1", SplitMode::TwoGpu),
+                             ("1,serial,trace=/a,b", SplitMode::TwoGpu), ("loopback,chunks=2", SplitMode::Loopback)] {
+            assert_eq!(parse(text), Ok(mode), "{text}");
+        }
+        for text in ["2", "yes", "0,serial", ",1", "10"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn split_charges_the_card_and_the_host_separately() {
+        let start = |argv: &[&str], card: u64, host: u64| {
+            let argv: Vec<&str> = ["--trunk=/models/k54"].iter().chain(argv).copied().collect();
+            split_start(&argv, two_gpus(card), host)
+        };
+        let four = ["--ctx=262144", "--streams=4"];
+        assert!(start(&four, 23 * GIB, 100).contains("params.json"));
+        // The integrated run of the same layout needs more host memory than the 70 GiB of this one.
+        assert!(start(&four, 23 * GIB, 70).contains("params.json"));
+        // Eight streams share one pool, so they need room for one context, not for eight.
+        assert!(start(&["--ctx=262144", "--streams=8"], 23 * GIB, 100).contains("params.json"));
+        let full = start(&["--ctx=262144", "--streams=8"], 14 * GIB, 100);
+        assert!(full.contains("refused on the card: --streams 8, --ctx 262144"), "{full}");
+        let host = start(&four, 23 * GIB, 40);
+        assert!(host.contains("refused on the host: --streams 4"), "{host}");
+        // A card without a reading passes here. The engine checks it.
+        let blind = SplitStart { card_free: None, ..two_gpus(0) };
+        assert!(split_start(&["--trunk=/models/k54", "--ctx=262144", "--streams=8"], blind, 100).contains("params.json"));
+    }
+
+    #[test]
+    fn split_plan_matches_the_contract_table() {
+        let host = host_gib(128, 100);
+        let fit = |min_segments| Admission { host: &host, ctx: 262_144, resume: false, reserve_mib: 1024, cache_mib: 2048,
+            min_segments, dflash: None, native_overlay: None };
+        // The contract sums 18.15 GiB for the measured parts with four whole contexts. This plan rounds up, by less than
+        // 0.6 GiB, and holds one context.
+        let (card, experts) = fit(0).split_budgets(4, 0).unwrap();
+        let gib = (card.device() + 12 * 1024 * PAGE_BUDGET_BYTES) as f64 / GIB as f64;
+        assert!((18.15..18.75).contains(&gib), "{gib}");
+        assert_eq!(card.kv, 4 * 1024 * PAGE_BUDGET_BYTES);
+        assert_eq!(fit(0).split_budgets(8, 0).unwrap().0.kv, card.kv);
+        assert_eq!(experts.reserve, SPLIT_EXPERT_RESERVE);
+        assert_eq!(fit(20).split_budgets(4, 0).unwrap().0.kv, 20 * 1024 * PAGE_BUDGET_BYTES);
+        // Without --streams the largest count that fits wins.
+        assert_eq!(fit(0).select_split(None, Some(24 * GIB), 0).unwrap().0, 8);
+        assert_eq!(fit(0).select_split(None, Some(16 * GIB), 0).unwrap().0, 4);
+        assert!(fit(0).select_split(None, Some(10 * GIB), 0).is_err());
+        // 1,284 hot experts (4 GiB of the route tool) come off the card and off nothing else.
+        let (hot, same) = fit(0).split_budgets(8, 1284).unwrap();
+        let plain = fit(0).split_budgets(8, 0).unwrap();
+        assert_eq!(hot.device() - plain.0.device(), 1284 * SPLIT_HOT_EXPERT + SPLIT_HOT_SCRATCH);
+        assert_eq!((hot.kv, same.total()), (card.kv, plain.1.total()));
+        // Eight slots, one full context and the hot set of 5 GiB fit on a card of 24 GB.
+        assert_eq!(fit(0).select_split(Some(8), Some(23 * GIB + 800 * MIB), 1606).unwrap().0, 8);
+        let refused = fit(0).select_split(Some(8), Some(23 * GIB + 800 * MIB), 2600).unwrap_err();
+        assert!(refused.contains("refused on the card: --streams 8, --ctx 262144"), "{refused}");
+    }
+
+    #[test]
+    fn split_counts_the_hot_experts_of_its_list() {
+        use std::ffi::OsString;
+        let path = std::env::temp_dir().join(format!("crucible-hot-{}", std::process::id()));
+        let parse = |value: String| hot_experts(Some(&OsString::from(value)));
+        let key = format!("1,order=2,hot={},hotrows=4,trace=/tmp/a,hot=/none", path.display());
+        std::fs::write(&path, "# made by a tool\ncrucible-hot-experts 1\nrouters aa\nexperts 1284\n0: 1 2\n").unwrap();
+        assert_eq!(parse(key.clone()), Ok(1284));
+        assert_eq!(hot_experts(None), Ok(0));
+        assert_eq!(parse("1,order=2,trace=/tmp/a,hot=/none".into()), Ok(0));
+        for bad in ["", "{}", "crucible-hot-experts 1\n", "experts 5\n", "crucible-hot-experts 1\nexperts x\n",
+                    "crucible-hot-experts 1\nexperts 99999\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(parse(key.clone()).unwrap_err().contains("is not a list of hot experts"), "{bad}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(parse(key).unwrap_err().contains("cannot read hot="));
+    }
+
+    #[test]
+    fn split_names_every_unsupported_setting_at_once() {
+        let split = SplitStart { ablate: true, router_bias: true, ..two_gpus(24 * GIB) };
+        let all = split_start(&["--vision", "--state-dir=/tmp/x", "--draft-overlay=d"], split, 120);
+        for what in ["--trunk DIR", "--vision", "--state-dir", "--draft-overlay", "ablation", "CRUCIBLE_ROUTER_BIAS"] {
+            assert!(all.contains(what), "{what}: {all}");
+        }
+        for (trunk, refused) in [("/k54", false), ("/k54,native_prefill=all", false), ("/k54,native_prefill=off", true),
+                                 ("/k54,native_prefill=fp32_gdp", true), ("native_prefill=all", true)] {
+            for mode in [SplitMode::TwoGpu, SplitMode::Loopback] {
+                let split = SplitStart { mode, ..two_gpus(24 * GIB) };
+                let text = split_start(&[&format!("--trunk={trunk}"), "--ctx=65536", "--streams=1"], split, 120);
+                assert_eq!(text.contains("does not support"), refused, "{trunk}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_reads_the_vram_of_the_discrete_card() {
+        let root = std::env::temp_dir().join(format!("crucible-nano-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let add = |name: &str, files: &[(&str, &str)]| {
+            let dev = root.join("class/drm").join(name).join("device");
+            std::fs::create_dir_all(&dev).unwrap();
+            for (file, text) in files {
+                std::fs::write(dev.join(file), format!("{text}\n")).unwrap();
+            }
+        };
+        assert_eq!(card_free(&root), None);
+        add("card0", &[("device", "0x1586"), ("mem_info_vram_total", "99000"), ("mem_info_vram_used", "0")]);
+        assert_eq!(card_free(&root), None);
+        add("card1", &[("device", "0x744c"), ("mem_info_vram_total", "25000"), ("mem_info_vram_used", "400")]);
+        add("card1-DP-1", &[("device", "0x744c"), ("mem_info_vram_total", "90000"), ("mem_info_vram_used", "0")]);
+        add("card2", &[("device", "0x744c"), ("mem_info_vram_total", "90000")]);
+        assert_eq!(card_free(&root), Some(24600));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn preflight_uses_only_the_injected_memory_snapshot() {

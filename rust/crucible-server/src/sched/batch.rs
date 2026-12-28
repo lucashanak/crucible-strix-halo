@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! server/batch_backend.py: one command worker controls prefill, packed decode, cancellation, and output
 //! backpressure over the batch-v1 protocol. Batch is the worker's own state (the attributes that only _work
 //! touches); BatchedEngineBackend (batch_backend.rs) is the object that the HTTP threads see.
@@ -6,6 +7,7 @@ mod command;
 mod dispatch;
 mod events;
 mod stage;
+pub use dispatch::PrefillPack;
 
 use super::backend::{ActiveSlotDiag, InFlightSnapshot, Shared};
 use super::error::{SchedError, SchedResult};
@@ -43,6 +45,9 @@ pub const WIDE_DECODERS: i64 = 4;
 pub const AR_DECODERS: i64 = 8;
 /// server/batch_backend.py: KEEP_SECONDS
 pub const KEEP_SECONDS: f64 = 2.0;
+/// The lane launches of one prefill_batch command that can run decode passes (kLaneBatchLaunches in
+/// engine/serve/prefill_batch_plan.h). The decoders keep output room for all of them.
+pub(in crate::sched) const LANE_BATCH_LAUNCHES: usize = 2;
 /// server/batch_backend.py: CAP_HOLD_SECONDS
 pub const CAP_HOLD_SECONDS: f64 = 0.25;
 /// server/batch_backend.py: WAITING_LIMIT
@@ -150,6 +155,8 @@ pub struct LiveRequest {
     pub vision_slices: i64,
     pub last_step: Option<f64>,
     pub stepped: bool,
+    /// This new stream sat out a lane batch. The next command is a decode step.
+    pub sat_out: bool,
     pub capped_at: Option<f64>,
     /// The engine output count at which this lease pauses.
     pub(super) pause_at: Option<i64>,
@@ -212,6 +219,7 @@ impl LiveRequest {
             vision_slices: 0,
             last_step: None,
             stepped: false,
+            sat_out: false,
             capped_at: None,
         }
     }
@@ -337,6 +345,18 @@ pub struct Batch {
     pub(super) prefix_waits: HashMap<usize, u64>,
     pub prefill_batch_op: bool,
     pub prefill_batch_rows: Option<i64>,
+    /// Nano: several prompts in one pass. An engine announces this or `prefill_lane_batch`, not both.
+    pub prefill_pack: Option<PrefillPack>,
+    /// Flash-Next: the prompt lanes of one launch, 0 without them.
+    pub prefill_lane_batch: usize,
+    /// Gather a burst for the lanes, and let its new streams sit out one launch (`sched=1` of the split).
+    pub prefill_lane_gather: bool,
+    /// The most rows of a prompt that may pass an overdue long one (`sched=2` of the split); 0: none may.
+    pub prefill_short_pass: i64,
+    /// The last prefill command was a launch of an overdue long prompt, so one short prompt may pass the next one.
+    pub(super) overdue_launch: bool,
+    /// The short prompt that passes now, until its first token.
+    pub(super) short_pass: Option<u64>,
     pub prefill_rate: f64,
     pub prefill_cursor: Option<i64>,
     pub prefill_copied: i64,
@@ -429,6 +449,12 @@ impl Batch {
             prefix_waits: HashMap::new(),
             prefill_batch_op: false,
             prefill_batch_rows: None,
+            prefill_pack: None,
+            prefill_lane_batch: 0,
+            prefill_lane_gather: false,
+            prefill_short_pass: 0,
+            overdue_launch: false,
+            short_pass: None,
             prefill_rate: 1000.0,
             prefill_cursor: None,
             prefill_copied: 0,

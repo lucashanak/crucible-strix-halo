@@ -1,4 +1,16 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Engine members stay separate from decode plan construction.
+// PF_LANE_ROWS: the rows that one pass over the row scratch holds. It equals pf_room_rows_ (one launch) except in the
+// two-device split, where a launch runs as lanes of pf_lane_rows_ rows. Buffers whose rows live for the whole launch
+// (pf_H_, post_, tok_, rows_) use pf_room_rows_.
+// PF_SPLIT(code): code of the two-device split; Qwen4 has none. Its functions are in split_prefill_members.inc.
+#ifdef QWEN4_MODEL_TARGET
+#define PF_LANE_ROWS pf_room_rows_
+#define PF_SPLIT(...)
+#else
+#define PF_LANE_ROWS pf_lane_rows_
+#define PF_SPLIT(...) __VA_ARGS__
+#endif
 // The prefill GEMMs decode EXL3 K3..8 (PrefillWidthSupported; K2 is a decode-path width).
 // Returns the unsupported tensors, or an empty string. The constructor checks
 // right after the weights load, before any row-sized allocation.
@@ -91,10 +103,10 @@ void Engine::InitPrefill() {
   // The persistent scan needs full-row q/k/v/ut/y and g/beta for one core part.
   const size_t core=(size_t)(std::min(prefill_rows_,kPrefillCoreRows)+63)/64*64;
   constexpr size_t vectors=(size_t)kGdnHeads*64*128, matrices=(size_t)kGdnHeads*64*64;
-  // The vscan path keeps q and k of the whole launch ([part][16][rows][128]): the input GEMM's
+  // The vscan path keeps q and k of the whole launch or lane ([part][16][rows][128]): the input GEMM's
   // GdnPrepEpi writes them before the first part.
   static_assert(kPrefillCoreRows==2048,"GdnPrepEpi takes 2,048-row parts");
-  const size_t gdn_parts=(size_t)(std::max(pf_room_rows_,1)+kPrefillCoreRows-1)/kPrefillCoreRows;
+  const size_t gdn_parts=(size_t)(std::max(PF_LANE_ROWS,1)+kPrefillCoreRows-1)/kPrefillCoreRows;
   const size_t qk=std::max((size_t)kGdnHeads*core*128,gdn_parts*prefill::kGdnPrepPartFloats);
   pf_gdn_.q=Scratch<float>(qk); pf_gdn_.k=Scratch<float>(qk);
   pf_gdn_.v=Scratch<float>((size_t)kGdnHeads*core*128); pf_gdn_.w=Scratch<float>(vectors);
@@ -112,7 +124,7 @@ void Engine::InitPrefill() {
   if (!prefill::GdnEager() && prefill::GdnScanGateFits()) pf_gdn_prog_=Zeros<unsigned long long>(kGdnHeads*4);
   else std::fprintf(stderr,"prefill GDN: separate scan and gate (the fused kernel does not fit)\n");
   pf_gdn_.lower=Scratch<float>(matrices); pf_gdn_.qk=Scratch<float>(matrices);
-  pf_ab_=Scratch<float>((size_t)pf_room_rows_*(2*kGdnHeads));
+  pf_ab_=Scratch<float>((size_t)PF_LANE_ROWS*(2*kGdnHeads));
   pf_prompt_stacks_=Scratch<float>((size_t)prefill_rows_*kWide);
   if (pf_pad_h_) {
     pf_hstride_=kWide+64;
@@ -141,8 +153,8 @@ void Engine::InitPrefill() {
       std::fprintf(stderr,"prefill HC: fragment-order fn and up copies (%zu sites)\n",need.size());
     }
   }
-  pf_thi_=Scratch<__half>((size_t)pf_room_rows_*kRank);
-  pf_tlo_=Scratch<__half>((size_t)pf_room_rows_*kRank);
+  pf_thi_=Scratch<__half>((size_t)PF_LANE_ROWS*kRank);
+  pf_tlo_=Scratch<__half>((size_t)PF_LANE_ROWS*kRank);
   pf_context_=Scratch<float>((size_t)prefill_rows_*kQsaOutWidth);
   pf_qhi_=Scratch<__half>((size_t)prefill_rows_*kQsaOutWidth);
   // Two-pass top-k scratch, only for contexts past kQsaCandidates blocks.
@@ -154,15 +166,27 @@ void Engine::InitPrefill() {
   pf_qlo_=pf_split_ ? Scratch<__half>((size_t)prefill_rows_*kQsaOutWidth) : nullptr;
   std::fprintf(stderr,"prefill numerics: %s\n",pf_split_ ? "exact split (CRUCIBLE_PF_EXACT_SPLIT)"
                : "fp16 HC dots and QSA operands, fp16 pd");
-  auto& a=pf_moe_;
-  const size_t routes=(size_t)pf_room_rows_*moe_capacity_, rows=(size_t)pf_room_rows_*(moe_capacity_+1);
-  a.dispatch.selected=sel_moe_;
-  a.dispatch.top_k=moe_top_k_;
-  a.top_k=moe_top_k_;
-  a.dispatch.tile_counts=Zeros<int>(kExperts*((routes+255)/256));
-  a.dispatch.counts=Zeros<int>(kExperts); a.dispatch.offsets=Zeros<int>(kExperts+1);
-  a.dispatch.pairs=Zeros<int>(routes); a.dispatch.row_ids=Zeros<int>(routes);
-  a.inverse=Zeros<int>(routes); a.item_counts=Zeros<int>(2);
+  // The MoE view (pf_moe_) exists on each device that runs trunk experts. The split bakes the experts' one inside
+  // ExpertScope, which swaps pf_moe_, sel_moe_ and x_, and the card keeps its own only for layers with local experts.
+  const auto each_moe=[&](const auto& init) {
+    PF_SPLIT(if (split_) {
+      if (!split_experts_->Remote(kLayers-1)) init(pf_moe_);
+      ExpertScope experts(*this);
+      init(pf_moe_);
+      return;
+    })
+    init(pf_moe_);
+  };
+  const size_t routes=(size_t)PF_LANE_ROWS*moe_capacity_, rows=(size_t)PF_LANE_ROWS*(moe_capacity_+1);
+  each_moe([&](PrefillMoe& a) {
+    a.dispatch.selected=sel_moe_;
+    a.dispatch.top_k=moe_top_k_;
+    a.top_k=moe_top_k_;
+    a.dispatch.tile_counts=Zeros<int>(kExperts*((routes+255)/256));
+    a.dispatch.counts=Zeros<int>(kExperts); a.dispatch.offsets=Zeros<int>(kExperts+1);
+    a.dispatch.pairs=Zeros<int>(routes); a.dispatch.row_ids=Zeros<int>(routes);
+    a.inverse=Zeros<int>(routes); a.item_counts=Zeros<int>(2);
+  });
   pf_tiles_=PrefillTilesFromEnv(pf_tiles_);
   {
     const bool hc_fused = NumericsOn("CRUCIBLE_PF_HC_FUSED");
@@ -175,23 +199,25 @@ void Engine::InitPrefill() {
         ;
     if (pf_h_fp16_) std::fprintf(stderr, "prefill residual stream: fp16 pf_H_ (stride %d)\n", pf_hstride_);
   }
-  pf_x_=Scratch<__half>((size_t)pf_room_rows_*kHidden);
+  pf_x_=Scratch<__half>((size_t)PF_LANE_ROWS*kHidden);
   // Without the union list the flash runs per row: another key order.
   if (!NumericsOn("CRUCIBLE_PF_QSA_ROWS")) {
     const int part=std::min(prefill_rows_,kPrefillCoreRows);
     pf_qsa_union_={Zeros<int>(prefill::QsaUnionListInts(part)),
                    Zeros<int>((part+prefill::kUnionRows-1)/prefill::kUnionRows)};
   }
-  pf_plegate_=Scratch<float>((size_t)pf_room_rows_*kStreams);
-  a.gu=Zeros<LinJob>((kExperts+1)*2); a.down=Zeros<LinJob>(kExperts+1);
-  a.g_gu=Zeros<Exl3GemmJob>((kExperts+1)*2); a.g_down=Zeros<Exl3GemmJob>(kExperts+1);
-  const size_t items=((rows+31)/32+kExperts+1)*40;
-  a.i_gu=Zeros<Exl3GemmItem>(items); a.i_down=Zeros<Exl3GemmItem>(items);
-  // pg, pu, pd, xg, xu and xd live in the stage arena (AllocateStageArena).
-  a.x=x_;
-  a.fx_items=Zeros<int>(2*((rows+15)/16+kExperts+1));
-  a.fx_uoff=Zeros<int>(kExperts+1); a.fx_xoff=Zeros<int>(kExperts+1);
-  a.fx_ready=Zeros<int>((rows+15)/16+kExperts+1); a.fx_count=Zeros<int>(3);
+  pf_plegate_=Scratch<float>((size_t)PF_LANE_ROWS*kStreams);
+  each_moe([&](PrefillMoe& a) {
+    a.gu=Zeros<LinJob>((kExperts+1)*2); a.down=Zeros<LinJob>(kExperts+1);
+    a.g_gu=Zeros<Exl3GemmJob>((kExperts+1)*2); a.g_down=Zeros<Exl3GemmJob>(kExperts+1);
+    const size_t items=((rows+31)/32+kExperts+1)*40;
+    a.i_gu=Zeros<Exl3GemmItem>(items); a.i_down=Zeros<Exl3GemmItem>(items);
+    // pg, pu, pd, xg, xu and xd live in the stage arena (AllocateStageArena), or in SplitExperts.
+    a.x=x_;
+    a.fx_items=Zeros<int>(2*((rows+15)/16+kExperts+1));
+    a.fx_uoff=Zeros<int>(kExperts+1); a.fx_xoff=Zeros<int>(kExperts+1);
+    a.fx_ready=Zeros<int>((rows+15)/16+kExperts+1); a.fx_count=Zeros<int>(3);
+  });
   const char* prune=crucible::SwitchText("CRUCIBLE_PF_PRUNE");
   pf_prune_=!(prune && std::string(prune)=="0");
 #ifdef QWEN4_MODEL_TARGET
@@ -207,7 +233,10 @@ void Engine::InitPrefill() {
 }
 
 const Engine::PrefillPlans& Engine::PrefillPlansFor(int R, bool h_fp16) {
-  const std::pair<int, bool> key{R, h_fp16};
+  PrefillPlanKey key{R, h_fp16};
+#ifndef QWEN4_MODEL_TARGET
+  key.lane = pf_lane_;
+#endif
   const auto it=prefill_plans_.find(key);
   if (it!=prefill_plans_.end()) { it->second.first=++plan_tick_; return *it->second.second; }
   // A server sees many prompt lengths: keep the most recently used plan sets.
@@ -271,8 +300,11 @@ const Engine::PrefillPlans& Engine::PrefillPlansFor(int R, bool h_fp16) {
   if (bytes>kPrefillPlanBytes)
     std::fprintf(stderr,"prefill plan exceeds 1 GiB; retain only this custom plan\n");
   // One new plan can temporarily exceed the retained budget during its build.
-  while (PrefillPlanBudgetExceeded(prefill_plans_.size(),prefill_plan_bytes_,bytes))
+  while (PrefillPlanBudgetExceeded(prefill_plans_.size(),prefill_plan_bytes_,bytes)) {
+    const size_t cached=prefill_plans_.size();
     FreePrefillPlans(true);
+    if (prefill_plans_.size()==cached) break;  // the rest belongs to other lanes of this launch
+  }
   prefill_plan_bytes_+=bytes;
   auto& slot=prefill_plans_[key];
   slot={++plan_tick_,std::move(p)};
@@ -285,19 +317,25 @@ const Engine::PrefillPlans& Engine::PrefillPlansFor(int R, bool h_fp16) {
 
 // Frees the least recently used plan set, or all of them. Plans own device
 // arrays that queued kernels may still read, so the device drains first.
+// oldest_only keeps the plans of the lanes of the current launch, and frees nothing when no other plan is left.
 void Engine::FreePrefillPlans(bool oldest_only) {
   if (prefill_plans_.empty()) return;
+  const auto in_use=[&]([[maybe_unused]] const PrefillPlans* plans) {
+    PF_SPLIT(if (oldest_only) return std::find(pf_lane_plans_.begin(),pf_lane_plans_.end(),plans)!=pf_lane_plans_.end();)
+    return false;
+  };
   pass_wait_.Sleep();
   HIP_OK(hipDeviceSynchronize());
-  auto old=prefill_plans_.begin();
+  auto old=prefill_plans_.end();
   for (auto i=prefill_plans_.begin(); i!=prefill_plans_.end(); ++i)
-    if (i->second.first<old->second.first) old=i;
+    if (!in_use(i->second.second.get()) && (old==prefill_plans_.end() || i->second.first<old->second.first)) old=i;
+  if (old==prefill_plans_.end()) return;
   for (auto i=prefill_plans_.begin(); i!=prefill_plans_.end();) {
     if (oldest_only && i!=old) { ++i; continue; }
     const size_t bytes=i->second.second->DeviceBytes();
     prefill_plan_bytes_-=bytes;
     if (oldest_only)
-      std::fprintf(stderr,"prefill plan for %d rows evicted (%.1f MiB)\n",i->first.first,bytes/1048576.0);
+      std::fprintf(stderr,"prefill plan for %d rows evicted (%.1f MiB)\n",i->first.rows,bytes/1048576.0);
     for (auto& layer : i->second.second->layers) {
       layer.input.Free(); layer.output.Free(); layer.output_abl.Free(); layer.sh_gu.Free(); layer.sh_dn.Free();
     }
@@ -420,7 +458,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     }
 #endif
     if (!window.k && R >= 2 * kPrefillCoreRows && sequence_->qc.at(sli).page_ids && !pf_split_) {
-      const size_t parts = (size_t(pf_room_rows_) + kPrefillCoreRows - 1) / kPrefillCoreRows;
+      const size_t parts = (size_t(PF_LANE_ROWS) + kPrefillCoreRows - 1) / kPrefillCoreRows;
       const size_t bytes = parts * prefill::kGdnPrepPartFloats * sizeof(float);
       window = {reinterpret_cast<__half*>(pf_gdn_.q), reinterpret_cast<__half*>(pf_gdn_.k),
                 int(bytes / (kQsaKvWidth * sizeof(__half)))};
@@ -543,10 +581,24 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   PrefillMoeHalf(li, L, P, R, first, half_x);
 }
 
+// The MoE half is one function for Qwen4 and two (front, back) here, so that the split can run the back on the experts'
+// device. PrefillMoeHalf runs both: the same launches in the same order. For a remote layer it leaves the hop open, and
+// the caller owes a SplitPromptInject.
+#ifdef QWEN4_MODEL_TARGET
+void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x)
+#else
 void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x) {
+  if (split_ && split_experts_->Remote(li)) { SplitPromptOut(li,L,P,R,first,half_x); return; }
+  PrefillMoeFront(li,L,P,R,first,half_x);
+  PrefillMoeBack(li,L,P,R,first,half_x,false);
+}
+
+void Engine::PrefillMoeFront(int li, const Layer& L, const PrefillLayer&, int R, int first, bool half_x)
+#endif
+{
+  [[maybe_unused]] constexpr bool store_y=false;  // for the back half when it is in this function (Qwen4)
   // The MoE half keeps the shapes and numerics of all R rows; it runs on rows [first, R) only.
   const PrefillGemmShape moe=pf_tiles_.Moe(R);
-  const bool half_pd=!pf_split_ && PrefillMoeHalfOut(moe);
   const int shape_rows=R;
   const bool h_fp16=UseFp16PrefillH(shape_rows);
   float* const H=PrefillHAt(shape_rows,first);
@@ -633,6 +685,24 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     return;
   }
 #endif
+  // Above 8 rows HcRead(hcm) left the fp16 copy of x_ in xh_ for the router and the packed input transform.
+  if (R<=8) LaunchPrefillPack(x_,xh_,nullptr,R*kHidden);
+#ifndef QWEN4_MODEL_TARGET
+}
+
+void Engine::PrefillMoeBack(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool, bool store_y) {
+  const PrefillGemmShape moe=pf_tiles_.Moe(R);
+  const int shape_rows=R;
+  const bool h_fp16=UseFp16PrefillH(shape_rows);
+  // store_y runs inside ExpertScope and has no residual: the engine's H and post_ are on the card.
+  float* const H=store_y ? nullptr : PrefillHAt(shape_rows,first);
+  const int ldh=PrefillHStride(shape_rows);
+  R-=first;
+  const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
+  // The wire carries only the fp16 input, and only the packed input transform reads it (the other one reads a.x).
+  if (store_y && (!moe.packed || sh_lora)) throw std::logic_error("split prefill needs packed MoE shapes and no LoRA");
+#endif
+  const bool half_pd=!pf_split_ && PrefillMoeHalfOut(moe);
   const bool moe_override = MoeOverrideActive();
   // K6 projections (4.05 shared expert) select the K6 kernel instantiations, K7 and K8 (h6_ng8
   // shared experts) the wide ones, K3.5 with K7/K8 the kPrefillMoeK7Half/kPrefillMoeK8Half ones, and
@@ -643,11 +713,8 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   // tile kernels (gate/up with the mid step, then down), bitwise equal to the pair or FX + Mid path and the RM6
   // down kernel. All four fast paths (PC, Tile, Pair, FxK) read precomputed dispatch.row_ids and dynamic a.top_k.
   const bool tile=PrefillMoeTileLaunch(R) && PrefillMoeTileShape(moe,half_pd,kmax);
-  // Above 8 rows HcRead(hcm) leaves the fp16 copy of x_ in xh_ for the router
-  // and the packed input transform.
   auto a=pf_moe_; a.dispatch.rows=R; a.dispatch.top_k=moe_top_k_; a.top_k=moe_top_k_;
   a.tile_rows=tile ? kTileRows : 16*moe.rm; a.packed=moe.packed; a.xh=xh_;
-  if (R<=8) LaunchPrefillPack(x_,xh_,nullptr,R*kHidden);
   // Packed inputs: one queue kernel runs the input transform and gate/up.
   const bool fused=a.packed;
   const bool tested=PrefillMoePairKSet(k6,L.moe.sg.K,L.moe.su.K,L.moe.sd.K,L.moe.experts);
@@ -709,7 +776,8 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   else if (tile) LaunchPrefillMoeTileDown(kmax,a.g_down,a.i_down,a.item_counts+1);
   else LaunchPrefillMoeGemmK(moe,a.g_down,a.i_down,a.item_counts+1,kmax,half_pd);
   Mark("moe_down");
-  if (const float* ab=AblMlp(li)) {
+  const float* const ab=store_y ? nullptr : AblMlp(li);
+  if (store_y || ab) {
 #ifdef MODULAR_BUILD
     LaunchPrefillMoeCombineModular(half_pd,true,R,a,wts_,nullptr,abl_y_,kHidden);
 #else
@@ -721,6 +789,7 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
       else PrefillMoeCombineDynKernel<false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
     }
 #endif
+    if (store_y) return;
     if (sh_lora) LoopRunSharedExpertPrefill(loop_pass_, li, P, R, abl_y_, kHidden, false, first == 0);
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblMoeExt(li)) LaunchPrefillMoeSharedY(half_pd,a,abl_ys_,R);
@@ -860,7 +929,9 @@ void Engine::PrefillCutPle(int pos0) {
 std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& dump, bool predict,
                                  const PrefillBetween* between, int keep) {
   const bool pass_ablated = abl_y_ != nullptr && (!abl_request_ || StreamAblated(ActiveStream()));
-  const bool h_fp16 = CanUseFp16PrefillH(R, pass_ablated);
+  PF_SPLIT(const LanePlanPins plan_pins(*this);)
+  // The cut comes first: it must run for every launch, also when the residual stays fp32.
+  const bool h_fp16 = PF_SPLIT((!split_ || CutPrefillLanes(R, pass_ablated)) &&) CanUseFp16PrefillH(R, pass_ablated);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
   SettlePleSide();
   EnsureGdnFp32(*sequence_);
@@ -877,14 +948,17 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   LoopPassScope loop_scope(loop_active_passes_, loop_pass_, ActivePassLoop());
   BeginPrefillJoin(R,pos0);
   sequence_->hist.insert(sequence_->hist.end(),tokens,tokens+R);
-  const auto& plans=PrefillPlansFor(R,h_fp16);
+  const PrefillPlans* plans=nullptr;
+  int ple_rows=R;  // rows of the first host gather
+  PF_SPLIT(if (split_) { PlanPrefillLanes(h_fp16); ClaimPromptCopies(); ple_rows=pf_lanes_.Rows(0); } else)
+  plans=&PrefillPlansFor(R,h_fp16);
   // Arm PassWait after PrefillPlansFor so plan-cache eviction (FreePrefillPlans -> Sleep) cannot clear pending_.
   pass_wait_.Begin(R >= crucible::runtime::kLongPassMinRows);
   if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
   if (!pf_host_rows_) pf_host_rows_=std::make_unique<PinnedInputBuffer<int64_t,kMaxPrefillLaunchRows*16>>();
   pf_host_tokens_->CopyTo(tok_,tokens,R);
   pf_host_rows_->FillTo(rows_,R*16,[&](int64_t* rows) { PleRows(pos0,R,rows); });
-  PleRowsUploaded(pf_host_rows_->data(),R*16);
+  PleRowsUploaded(pf_host_rows_->data(),ple_rows*16);
   float* const bulk_H=PrefillH(R);
   const int ldh=PrefillHStride(R);
   if (between && (!InterleaveAllowed(R,kMaxRows,bulk_H!=H_) || loop_active_passes_ > 0)) between=nullptr;
@@ -903,16 +977,25 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   prefill_draft_skip_ = draft_skip;
 #endif
   RunActiveTrunk(R, bulk_H, ldh,
-                 [&](int) { Ple(R,pos0,bulk_H,ldh,h_fp16); PrefillCutPle(pos0); Mark("ple"); },
-                 [&](int l) {
-                   if (between && between->abort && *between->abort) return;
-                   const bool last=l==kLayers-1 && loop_pass_==0;
-                   PrefillBlock(l,m_.L[l],plans.layers[l],R,pos0,prune && last,last ? first : 0);
+                 [&](int) {
+                   PF_SPLIT(if (split_) { SplitPromptPle(pos0,h_fp16); Mark("ple"); return; })
+                   Ple(R,pos0,bulk_H,ldh,h_fp16); PrefillCutPle(pos0); Mark("ple");
                  },
                  [&](int l) {
                    if (between && between->abort && *between->abort) return;
+                   const bool last=l==kLayers-1 && loop_pass_==0;
+                   PF_SPLIT(if (split_) { SplitPromptLayer(l,pos0,!last ? 0 : prune ? R : first); return; })
+                   PrefillBlock(l,m_.L[l],plans->layers[l],R,pos0,prune && last,last ? first : 0);
+                 },
+                 [&](int l) {
+                   if (between && between->abort && *between->abort) return;
+                   const bool pass=between && InterleaveAfterLayer(l,between->every,kLayers);
+                   // Readers of the residual, and a decode pass (it writes post_ and the experts' scratch), need every
+                   // lane finished. Between other layers the injects stay open: that is the overlap.
+                   PF_SPLIT(if (split_ && (pass || l==kLayers-1 || kDebugReadsRows || !dump.empty()))
+                              RunPrefillSteps(pf_lanes_.Flush(),pos0);)
                    Dump(dump,l+1,R,bulk_H,ldh,h_fp16);
-                   if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
+                   if (pass) {
                      // Sleep until the queued prefill layers finish, run decode without sleep, then restore.
                      const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(pass_wait_);
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
@@ -920,6 +1003,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                      const std::string scope=profile_scope_;
                      const int saved_active = loop_active_passes_, saved_pass = loop_pass_;
                      between->run();
+                     PF_SPLIT(if (split_ && l<kLayers-1) ClaimPromptCopies();)
                      sequence_=prefilling; profile_scope_=scope;
                      loop_active_passes_ = saved_active; loop_pass_ = saved_pass;
                    }
@@ -930,6 +1014,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   if (between && between->abort && *between->abort) {
     pf_cut_={}; pf_cut_done_.clear();
     SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather();
+    PF_SPLIT(CheckSplit();)
     return {};
   }
   // x4-tail: every cut copy ran once (a source that no part reached is a plan fault).
@@ -941,14 +1026,30 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
 #ifdef QWEN4_MODEL_TARGET
   if (draft_skip < R) dflash2_->CommitContext(draft_slot, pos0 + draft_skip, R - draft_skip, 0, true);
 #endif
-  if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather(); CheckChunk(pos0,R,false); return {}; }
-  float* last_row_ptr = bulk_H + (size_t)(R - 1) * ldh;
+  if (!predict) {
+    SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather();
+    PF_SPLIT(CheckSplit();)
+    CheckChunk(pos0,R,false);
+    return {};
+  }
+  int head_rows=R;  // the head reads the last of these rows; x_, dots_ and ss_ hold one lane
+#ifndef QWEN4_MODEL_TARGET
+  std::optional<LaneScope> head_lane;
+  if (split_) {
+    const int lane=pf_lanes_.Lanes()-1;
+    head_rows=pf_lanes_.Rows(lane);
+    head_lane.emplace(*this,lane,pf_lanes_.Offset(lane),head_rows);
+  }
+#endif
+  const int head_row=head_rows-1;
+  float* last_row_ptr = PrefillH(head_rows) + (size_t)head_row * ldh;
   if (h_fp16) {
-    Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, 1), 256>>>(PrefillHFp16(R, R - 1), ldh, H_, kWide, 1);
+    Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, 1), 256>>>(PrefillHFp16(head_rows, head_row), ldh, H_, kWide, 1);
     last_row_ptr = H_;
   }
-  HcReadR<1>(m_.final_hc,false,R-1,last_row_ptr);
-  if (R>1) HIP_OK(hipMemcpyAsync(x_,x_+(size_t)(R-1)*kHidden,kHidden*sizeof(float),hipMemcpyDeviceToDevice,0));
+  HcReadR<1>(m_.final_hc,false,head_row,last_row_ptr);
+  PF_SPLIT(head_lane.reset();)  // CheckChunk reads the rows of the whole launch
+  if (head_row>0) HIP_OK(hipMemcpyAsync(x_,x_+(size_t)head_row*kHidden,kHidden*sizeof(float),hipMemcpyDeviceToDevice,0));
   Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
   if (m_.head.IsBf16())
@@ -963,6 +1064,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   CheckChunk(pos0,R,true);
   int result; HIP_OK(hipMemcpy(&result,ids_,sizeof(int),hipMemcpyDeviceToHost));
   FinishPleGather();
+  PF_SPLIT(CheckSplit();)
 #if CRUCIBLE_DEBUG_NONFINITE & 1
   RequireNoNonfiniteSites();
 #endif
@@ -1099,6 +1201,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   if (abl_attn) AblateWriteAttn(li, abl_attn, P.output.jobs[0].xh, PrefillH(R), PrefillHStride(R), R);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, 0, half_x);
+  PF_SPLIT(if (split_ && split_experts_->Remote(li)) SplitPromptInject(R);)  // one lane: the next layer needs this y
 }
 
 std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
@@ -1112,7 +1215,8 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
     R += spans[i].rows;
   }
   // Allow packing up to min(pf_launch_rows_, PhaseMoePrefillRows(moe_top_k_)) so both stock and -prime stay in-bounds.
-  const int max_rows = std::min(pf_launch_rows_, PhaseMoePrefillRows(moe_top_k_));
+  // In the split a batch is one lane.
+  const int max_rows = std::min({pf_launch_rows_, PF_LANE_ROWS, PhaseMoePrefillRows(moe_top_k_)});
   if (R > max_rows) std::abort();
   const bool all_ablated = abl_y_ != nullptr && (!abl_request_ || StreamAblated(spans[0].stream));
   for (size_t i = 0; i < spans.size(); ++i) {
@@ -1200,6 +1304,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   SleepForDevice();
   Collect();
   HIP_OK(hipDeviceSynchronize());
+  PF_SPLIT(CheckSplit();)
   std::vector<int> results(spans.size(), -1);
   if (any_predict) {
     std::vector<int> dev_ids(spans.size(), -1);
@@ -1285,7 +1390,8 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   // PrefillBlock clears abl_now_ at li >= kLayers, so MTP warm-up never writes ablation outputs.
   const bool h_fp16 = CanUseFp16PrefillH(count, false);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
-  if (prefill_rows_<=0 || VerificationSpansActive() || !crucible::MtpBulkFits(count,pf_launch_rows_))
+  if (prefill_rows_<=0 || VerificationSpansActive() || !crucible::MtpBulkFits(count,pf_launch_rows_) ||
+      count>PF_LANE_ROWS)  // one pass over the row scratch
     return false;
   if (!ContextRowsFit(mpos,count,sequence_->mtp_capacity,pf_launch_rows_)) {
     std::fprintf(stderr,"MTP context full or invalid row count\n"); std::exit(1);
@@ -1335,7 +1441,7 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
 }
 
 // Check mode: the chunk's trunk stacks (tight rows) and its final logits row, keyed by the full prefix.
-void Engine::CheckChunk(int pos0, int R, bool predict) {
+void Engine::CheckChunk(int pos0, int R, bool predict, int logits_row) {
   if (!interleave_check_) return;
   std::vector<float> host((size_t)R*kWide);
   HIP_OK(hipMemcpy(host.data(),TightRows(PrefillH(R),PrefillHStride(R),R,UseFp16PrefillH(R)),host.size()*sizeof(float),
@@ -1343,7 +1449,7 @@ void Engine::CheckChunk(int pos0, int R, bool predict) {
   uint64_t logits=0;
   if (predict) {
     std::vector<float> row(kVocab);
-    HIP_OK(hipMemcpy(row.data(),logits_,row.size()*sizeof(float),hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(row.data(),logits_+(size_t)logits_row*kVocab,row.size()*sizeof(float),hipMemcpyDeviceToHost));
     logits=Fnv1a(row.data(),row.size()*sizeof(float));
   }
   interleave_check_.Chunk(Fnv1a(std::span<const int>(sequence_->hist.data(),sequence_->hist.size())),pos0,R,
@@ -1373,3 +1479,5 @@ void Engine::DumpState(const std::string& dir, int mtp_rows, const float* stk, c
   if (stk) QsaWriteCapture(dir+"/mtp.stk.f32",stk,(size_t)(kMaxRows+1)*kWide);
   if (carry) QsaWriteCapture(dir+"/mtp.carry.f32",carry,kWide);
 }
+#undef PF_LANE_ROWS
+#undef PF_SPLIT

@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Phase 1A integration tests for GLM-5.3-Flash (`glm5_next` / `Glm5NextForConditionalGeneration`):
 //! config parsing & fail-closed validation, plugin discovery, 128 GB UMA tight-headroom slot fit
 //! (101.3 GiB weights + 1..4 slots at 256K..524K), zero-config startup, and live `dlopen` of
@@ -810,6 +811,10 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
         prefill_interleave: false,
         prefill_batch: false,
         prefill_batch_rows: None,
+        prefill_pack: None,
+        prefill_lane_batch: 0,
+        prefill_lane_gather: false,
+        prefill_short_pass: 0,
         requested_layout: (2, 262_144, 0),
         short_streams: 0,
         short_ctx: 0,

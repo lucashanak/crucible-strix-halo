@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // The CRUCIBLE_* switch registry: the only list of engine switches and
 // the only reader of the environment. A read goes through SwitchText (or a
 // parser that takes a SwitchName): a name that is not in kSwitches or
@@ -54,6 +55,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_EXACT", K::kNumerics, "0", "runtime", 0, 0, SR, "master switch: 1 is option A, bitwise to the baseline"},
   {"CRUCIBLE_EXACT_RESUME", K::kExactSpeed, "0", "serve", 562, 20, SR, "1: a longer prompt resumes a slot checkpoint only where its prefill is the cold one: at a multiple of 4 rows with more than 8 new rows (costs at most 20 extra prefill rows, one small launch and one Pre save per prompt)"},
   {"CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF", K::kDiagnostic, "off", "serve", 0, 0, S, "positive calibrated DeepConf threshold: opt in to experimental Qwen4 pro synthesis outside exact mode"},
+  {"CRUCIBLE_FN_LOAD", K::kDiagnostic, "unset", "model", 0, 0, S, "how the Flash-Next weights are read, never what is loaded (exl3/fast_load.h): a comma list of fast, threads=N, receipt=FILE (block checksums, written by a start that hashes the shards), mirror=DIR (shard copies on a second disk), trace (times) and sums (checksums of the weights in device memory); with a split, fast also waits once for both devices after the warm-up; unset: the stock load"},
   {"CRUCIBLE_FUSE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy fuse level 0..3"},
   {"CRUCIBLE_GDN_STATE_BF16", K::kNumerics, "auto", "layers", 0, 0, SR, "GDN recurrent state storage in DRAM (100% FP32 arithmetic in registers; layers/gdn_state_bf16.h): unset enables BF16 on Qwen4 and keeps FP32 on Flash-Next; 1 forces BF16; 0 forces FP32; CRUCIBLE_EXACT=1 forces FP32"},
   {"CRUCIBLE_GDN_VERIFY", K::kExactSpeed, "1", "layers", 0, 20, SR, "GDN verify core in one launch (gdn_verify.h): N = 1..8 runs GdnVerifyKernel for forwards and packed passes of N or more rows (default 1), 0 GdnKernel; bitwise equal"},
@@ -71,6 +73,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_MOE_TOP_K", K::kProfile, "unset", "layers", 0, 0, SR, "runtime MoE active experts per token override (moe_routing_config.h; default: checkpoint native top_k); valid range 1..min(num_experts, kernel_max)"},
   {"CRUCIBLE_MOE_WINDOW_PROBE", K::kBuild, "1", "exl3", 0, 0, N, "compile-time macro (moe_window_policy.h)"},
   {"CRUCIBLE_MTP_SIDECAR", K::kExactSpeed, "unset", "model", 0, 20, SR, "tuned MTP draft head file (read only; drafts only)"},
+  {"CRUCIBLE_NEMO_LOAD", K::kDiagnostic, "unset", "model", 0, 0, S, "how the Nano weights are read, never what is loaded (model/nemochonk/fast_load.h): a comma list of fast, threads=N, receipt=FILE (block checksums that replace the SHA-256 of the shards after the first start), mirror=DIR (shard copies on a second disk), trace (times) and sums (checksums of the weights in device memory); unset: the stock load"},
   {"CRUCIBLE_NEMO_REUSE_REPLY", K::kNumerics, "1", "model", 268, 0, SR, "1 (default): reuse committed Nano decode state directly across turns (skips FinishTail rebase, 512-token multi-slot cap, and per-slot prompt rebase banks; separate spill identity |reply=decode); 0: rollback to FinishTail prompt-reduction rebase (512-token multi-slot cap); CRUCIBLE_EXACT=1 ignores it and reuses exact state directly"},
   {"CRUCIBLE_NEMO_TRUNK", K::kProfile, "unset", "model", 0, 0, SR, "Nano full-k54 EXL3 trunk directory (read only; non-exact inference); lossless native_prefill=all is ON by default in non-exact mode, override with ,native_prefill[=all|mx8|bf16|fp32_gdp|off]"},
   {"CRUCIBLE_PACKED_ROWS", K::kExactSpeed, "auto", "serve", 0, 20, SR, "packed verify rows: unset auto (up to 32 from 4 decoders), else 8; 8..32 fixed"},
@@ -107,8 +110,10 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_SERVE_PROFILE", K::kDiagnostic, "0", "serve", 0, 0, S, "packed-pass timings on stderr every N passes"},
   {"CRUCIBLE_SPEC_SPAN", K::kExactSpeed, "16", "serve", 0, 20, SR, "most rows of one single-session verify span, 8..16 (default 16): a request at lookup 7 copies up to N - 1 tokens while its copies are accepted, and at most 7 after a miss; 8 is the rollback; a named span above 8 also lets a DFlash2 draft block grow to it; bitwise equal"},
   {"CRUCIBLE_SPEC_STATS", K::kDiagnostic, "off", "serve", 0, 0, S, "draft counts on stderr"},
+  {"CRUCIBLE_SPLIT", K::kProfile, "unset", "split", 0, 0, SR, "two-device split (split/plan.h): 1 runs the MoE experts on the integrated GPU and all else on the card, which must be HIP device 0; loopback runs both sides on device 0 (test); then any of ,serial ,local=N ,chunks=N ,timeout=MS ,order=N ,sched=N ,hot=FILE ,hotrows=N ,queues=own ,copies=own ,wide=N ,dlanes=N ,dlaneusers=N ,dlanetest=FILE ,wake=N ,draft=POLICY ,trace=PATH"},
   {"CRUCIBLE_STATE_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy state cache 0..6"},
   {"CRUCIBLE_STATIC_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy static cache 0..4"},
+  {"CRUCIBLE_TEST_LAYERS", K::kBuild, "unset", "model", 0, 0, N, "compile-time macro (geometry.h): a truncated Flash-Next for transport tests of the split"},
   {"CRUCIBLE_TUNE_ROWS", K::kExactSpeed, "1", "runtime", 0, 20, SR, "0: untuned row policy"},
   {"CRUCIBLE_TWIN", K::kExactSpeed, "0", "serve", 0, 20, SR, "1 (needs CRUCIBLE_EXACT_RESUME=1): twin prompts: the first prefill command of a cold request copies the End or Pre point of another slot's prompt that it resumes exactly (a cold state, PointFits), device to device, and prefills only the rest; 4 identical new prompts then prefill once"},
   {"CRUCIBLE_UMA_OVERLAP", K::kExactSpeed, "off", "gfx1151", 0, 20, SR, "1: UMA zero-copy coherent CPU/GPU ring for host PLE gather (gfx1151/uma_ring.h); bitwise equal"},
@@ -121,7 +126,7 @@ using switch_table::kSwitches;
 // Variables that the engine reads but does not own (the ROCm runtime and the
 // state disk root). Sorted by name.
 inline constexpr const char* kExternalVariables[] = {
-    "GPU_PINNED_MIN_XFER_SIZE", "HOME", "HSA_USERPTR_FOR_PAGED_MEM", "HSA_USE_SVM",
+    "DEBUG_HIP_IGNORE_STREAM_PRIORITY", "GPU_PINNED_MIN_XFER_SIZE", "HOME", "HSA_USERPTR_FOR_PAGED_MEM", "HSA_USE_SVM",
 };
 
 namespace switch_detail {

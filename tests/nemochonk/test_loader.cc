@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #include "../../engine/model/nemochonk/weights.h"
 #include "../../engine/model/nemochonk/kernels/expert_scales.h"
 #include "../../engine/model/nemochonk/kernels/huffman.h"
@@ -288,7 +289,289 @@ static void ExactPlan(const Layout& schema) {
   assert(resident<=kResident);
 }
 
+// The fast load on four small shards: receipt, damage, copies on a second disk, read order.
+static void FastLoadFixture() {
+  namespace fs = std::filesystem;
+  namespace fast = crucible::nemochonk::fast;
+  const auto bad_options = [](const char* text) {
+    try { fast::ParseOptions(text); } catch (const std::invalid_argument&) { return; }
+    assert(false && "accepted a bad CRUCIBLE_NEMO_LOAD");
+  };
+  for (const char* text : {"fas", "threads=", "threads=0", "threads=33", "threads=4x", "fast,", "receipt=x", "mirror=/a", "fast,mirror="}) bad_options(text);
+  for (const char* text : {(const char*)nullptr, "", "0"}) assert(!fast::ParseOptions(text).fast);
+  const auto o = fast::ParseOptions("threads=8,receipt=/a/b,mirror=/c,trace,sums");
+  assert(o.fast && o.threads == 8 && o.receipt == "/a/b" && o.mirror == "/c" && o.trace && o.sums);
+
+  char pattern[] = "nemo-fast-XXXXXX";
+  assert(mkdtemp(pattern));
+  const std::string root = fs::absolute(pattern).string(), copy = root + "/copy";
+  fs::create_directory(copy);
+  struct Cleanup { std::string dir; ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); } } cleanup{root};
+  // Each shard: a header of 40 bytes, small tensors, and in shard 2 one tensor of two blocks and a bit.
+  fast::Catalog catalog;
+  std::array<std::string,4> hashes;
+  std::array<std::vector<uint8_t>,4> data;
+  uint32_t seed = 1;
+  for (int i=0;i<4;++i) {
+    std::vector<Entry> entries;
+    uint64_t at = 0;
+    for (int t=0;t<9;++t) {
+      const uint64_t bytes = i==2 && t==4 ? 2*fast::kBlock + 77 : 6 + 4000000ull*(t%3);
+      entries.push_back({"s"+std::to_string(i)+"t"+std::to_string(t),at,at+bytes});
+      at += bytes;
+    }
+    data[i].resize(40+at);
+    for (auto& b : data[i]) b = uint8_t((seed = seed*1664525u + 1013904223u) >> 24);
+    const uint64_t header = 32;
+    std::memcpy(data[i].data(),&header,8);
+    crucible::Sha256 hash;
+    hash.Update(data[i].data(),data[i].size());
+    hashes[i] = hash.HexDigest();
+    catalog.Add(Shard(i),std::string(data[i].begin()+8,data[i].begin()+40),entries);
+  }
+  const auto store = [&](const std::string& dir, int i, size_t flip = 0, size_t length = ~size_t(0)) {
+    auto bytes = data[i];
+    if (flip) bytes[flip] ^= 1;
+    bytes.resize(std::min(length,bytes.size()));
+    std::ofstream(dir+"/"+Shard(i),std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
+  };
+  for (int i=0;i<4;++i) store(root,i);
+  const std::array<const char*,4> wanted{hashes[0].c_str(),hashes[1].c_str(),hashes[2].c_str(),hashes[3].c_str()};
+  const auto receipt = root + "/receipt";
+
+  // Reads all but one tensor and compares; returns the batches that the copies delivered.
+  const auto run = [&](const std::string& mirror) {
+    fast::Source source(root,mirror,catalog,"NemoChonk");
+    source.Verify(receipt,wanted);
+    fast::Queue queue(fast::PlanBatches(catalog,[](const std::string& name) { return name != "s1t5"; }),source);
+    std::vector<std::vector<uint8_t>> memory(7,std::vector<uint8_t>(fast::kBatchBytes)), got;
+    for (const auto& item : catalog.items) got.emplace_back(item.extent.bytes);
+    std::vector<std::atomic<int>> seen(catalog.items.size());
+    std::atomic<int> copied{0};
+    fast::Crew crew;
+    const int copies = source.HasMirror() ? 3 : 0;
+    fast::ReadAll(source,queue,4,copies,crew,[&](int w, size_t bytes) { assert(bytes<=fast::kBatchBytes); return memory[size_t(w)].data(); },
+      [&](int w, const fast::Batch& b, const uint8_t* p) {
+        copied += w>=4;
+        assert(b.bytes <= fast::kBatchBytes);
+        for (uint32_t i=b.first;i<b.first+b.count;++i) {
+          const auto& e = catalog.items[i].extent;
+          const size_t n = b.count==1 ? b.bytes : e.bytes;
+          std::memcpy(got[i].data()+b.start,p+(e.at+b.start-b.at),n);
+          ++seen[i];
+        }
+      });
+    crew.Join();
+    for (size_t i=0;i<got.size();++i) {
+      const auto& item = catalog.items[i];
+      const int parts = int((item.extent.bytes+fast::kBlock-1)/fast::kBlock);
+      assert(seen[i] == (item.name=="s1t5" ? 0 : parts));
+      if (seen[i]) assert(!std::memcmp(got[i].data(),data[item.extent.shard].data()+item.extent.at,got[i].size()));
+    }
+    return copied.load();
+  };
+  assert(!fs::exists(receipt));
+  assert(run("") == 0 && fs::exists(receipt));       // hashes the shards
+  const auto written = fs::last_write_time(receipt);
+  assert(run("") == 0 && fs::last_write_time(receipt) == written);
+  run(copy);                                         // an empty directory
+  store(copy,2);
+  store(copy,3);
+  int copied = 0;
+  for (int i=0;i<20;++i) copied += run(copy);
+  assert(copied > 0);
+  store(copy,2,40+12000100);                         // damaged copies: everything comes from the first disk
+  store(copy,3,45);
+  for (int i=0;i<20;++i) run(copy);
+  store(copy,3,0,1000);                              // short copy
+  run(copy);
+
+  // A damaged shard, although the receipt is good.
+  for (auto [shard,flip] : {std::pair{0,size_t(40)},{2,data[2].size()-1},{2,size_t(40+4*6+16000000+fast::kBlock)}}) {
+    store(root,shard,flip);
+    rejects([&] { run(""); });
+    store(root,shard);
+    run("");
+  }
+  // A damaged receipt is hashed and written again. With a damaged shard as well, the hash refuses.
+  const auto spoil = [&] { std::fstream f(receipt,std::ios::in|std::ios::out|std::ios::binary); f.seekp(-70,std::ios::end); f.put('!'); };
+  spoil();
+  run("");
+  const auto why = [&](const fast::Catalog& c, std::array<std::string,4> ids) {
+    fast::Receipt receipt_now;
+    return receipt_now.Load(receipt,fast::Receipt::Head(c,ids),c.blocks);
+  };
+  assert(why(catalog,hashes).empty());
+  { auto h = hashes; std::swap(h[0],h[1]); assert(why(catalog,h).find("not one of these shards")!=std::string::npos); }
+
+  // Two tensors of the same size swap names in the header. The sums of all blocks still match, so only the header hash can
+  // tell. The receipt must be refused, and then the hash of the shard refuses the file.
+  {
+    auto swapped = catalog;
+    swapped.shards[2].head_hash = catalog.shards[1].head_hash;
+    std::swap(swapped.items[swapped.index.at("s2t1")].name,swapped.items[swapped.index.at("s2t7")].name);
+    std::swap(swapped.index.at("s2t1"),swapped.index.at("s2t7"));
+    assert(!why(swapped,hashes).empty());
+    const auto refused = [&](const fast::Catalog& c) {
+      fast::Source source(root,"",c,"NemoChonk");
+      try { source.Verify(receipt,wanted); } catch (const std::runtime_error& e) { return std::string(e.what()); }
+      return std::string();
+    };
+    assert(refused(swapped).find("changed during the load")!=std::string::npos);  // the file has another header than the catalog
+    auto header = data[2];
+    header[20] ^= 1;
+    std::ofstream(root+"/"+Shard(2),std::ios::binary).write(reinterpret_cast<const char*>(header.data()),std::streamsize(header.size()));
+    crucible::Sha256 of_header;
+    of_header.Update(header.data(),40);
+    swapped.shards[2].head_hash = of_header.HexDigest();
+    assert(refused(swapped).find("not the pinned file")!=std::string::npos);
+    store(root,2);
+    assert(refused(catalog).empty());
+  }
+  // Without pinned hashes (Flash-Next) the receipt is bound to size and time. A shard with both unchanged and another header is
+  // refused. With another time it is a new file and is hashed.
+  {
+    const std::string own = root+"/receipt-free", shard = root+"/"+Shard(2);
+    const auto verify = [&](const fast::Catalog& c) {
+      try { fast::Source(root,"",c,"Flash-Next").Verify(own); } catch (const std::runtime_error& e) { return std::string(e.what()); }
+      return std::string();
+    };
+    assert(verify(catalog).empty() && verify(catalog).empty());
+    const auto before = fs::last_write_time(shard);
+    auto bytes = data[2];
+    bytes[20] ^= 1;
+    std::ofstream(shard,std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
+    crucible::Sha256 of_header;
+    of_header.Update(bytes.data(),40);
+    auto other = catalog;
+    other.shards[2].head_hash = of_header.HexDigest();
+    fs::last_write_time(shard,before);
+    const auto kept = fs::last_write_time(own);
+    const auto message = verify(other);
+    assert(message.find(Shard(2))!=std::string::npos && message.find("another header")!=std::string::npos && fs::last_write_time(own)==kept);
+    fs::last_write_time(shard,before+std::chrono::seconds(5));
+    assert(verify(other).empty() && fs::last_write_time(own)!=kept);
+    store(root,2);
+  }
+  // Another set of tensors of the same shards, with the same number of blocks: the receipt is made again, and no good file is
+  // called damaged. Without the hash of the list the sums of the old tensor would be used for the new one.
+  {
+    const std::string own = root+"/receipt-set";
+    const auto set = [&](const char* left_out) {
+      fast::Catalog c;
+      for (int i=0;i<4;++i) {
+        std::vector<Entry> entries;
+        for (const auto& item : catalog.items)
+          if (item.extent.shard==i && item.name!=left_out) entries.push_back({item.name,item.extent.at-40,item.extent.at-40+item.extent.bytes});
+        c.Add(Shard(i),std::string(data[i].begin()+8,data[i].begin()+40),entries,false);
+      }
+      return c;
+    };
+    const auto start = [&](const fast::Catalog& c) {
+      fast::Source source(root,"",c,"Flash-Next");
+      source.Verify(own);
+      std::vector<uint8_t> bytes;
+      for (const auto& item : c.items) { bytes.resize(item.extent.bytes); source.Read(item.name,0,bytes.data(),bytes.size()); }
+    };
+    const auto a = set("s0t1"), b = set("s0t4");
+    assert(a.blocks==b.blocks);
+    start(a);
+    const auto first = fs::last_write_time(own);
+    start(a);
+    assert(fs::last_write_time(own)==first);
+    std::vector<std::string> ids;
+    for (int i=0;i<4;++i) { const fast::File f(root+"/"+Shard(i)); ids.push_back(std::to_string(f.size)+"@"+f.changed); }
+    const auto reason = [&](const fast::Catalog& c) { fast::Receipt now; return now.Load(own,fast::Receipt::Head(c,ids),c.blocks); };
+    assert(reason(a).empty() && reason(b).find("another set of tensors")!=std::string::npos);
+    assert(reason(catalog).find("another set of tensors")!=std::string::npos);  // another number of blocks
+    start(b);
+    assert(reason(b).empty());
+    start(a);
+  }
+  // Receipts of the older formats are refused and replaced.
+  for (const char* text : {"crucible-nemo-receipt 1 block 12582912 count 9 x\n","crucible-load-receipt 2 block 12582912 count 9 x\n"}) {
+    { std::ofstream old(receipt,std::ios::binary); old << text << std::string(400,'x'); }
+    assert(why(catalog,hashes).find("old format")!=std::string::npos);
+    run("");
+    assert(why(catalog,hashes).empty());
+  }
+  // Leftovers of killed starts block nothing. Old ones go: exactly six characters of mkostemp. New ones may belong to another
+  // start, and all other names belong to somebody else.
+  {
+    const auto mine = receipt+".tmpAbCd9f", fresh = receipt+".tmpFrEsH1";
+    std::vector<std::string> kept{fresh};
+    for (const char* end : {"_backup","-old-notes","old.txt","AbCdE","AbCdEfG","AbC_Ef","AbC.Ef",""}) kept.push_back(receipt+".tmp"+end);
+    for (const auto& f : kept) std::ofstream(f) << "x";
+    std::ofstream(mine) << "x";
+    for (const auto& e : fs::directory_iterator(root))
+      if (e.path().filename().string().starts_with("receipt.tmp") && e.path()!=fresh)
+        fs::last_write_time(e.path(),fs::file_time_type::clock::now()-std::chrono::hours(2));
+    fs::remove(receipt);
+    run("");
+    assert(why(catalog,hashes).empty() && !fs::exists(mine));
+    for (const auto& f : kept) assert(fs::remove(f));
+    for (const auto& e : fs::directory_iterator(root)) assert(!e.path().filename().string().starts_with("receipt.tmp"));
+  }
+  // The disk of the copies stops answering: the first disk delivers everything, and a message names the copies.
+  {
+    store(copy,2);
+    std::mutex m;
+    std::condition_variable changed;
+    bool warned = false;
+    const auto hang = [&] { std::unique_lock<std::mutex> lock(m); assert(changed.wait_for(lock,std::chrono::seconds(30),[&] { return warned; })); };
+    const auto stall = [&](int) { const std::lock_guard<std::mutex> lock(m); warned = true; changed.notify_all(); };
+    { fast::Source late(root,copy,catalog,"NemoChonk",{std::chrono::milliseconds(50),hang,stall}); assert(warned && !late.HasMirror()); }  // hangs while the copies are opened
+    warned = false;
+    fast::Source source(root,copy,catalog,"NemoChonk");
+    assert(source.HasMirror());
+    source.Verify(receipt,wanted);
+    source.hooks = {std::chrono::milliseconds(50),hang,stall};
+    fast::Queue queue(fast::PlanBatches(catalog,[](const std::string&) { return true; }),source);
+    std::vector<std::vector<uint8_t>> memory(6,std::vector<uint8_t>(fast::kBatchBytes));
+    std::vector<std::atomic<int>> seen(queue.Size());
+    fast::Crew crew;
+    fast::ReadAll(source,queue,4,2,crew,[&](int w, size_t) { return memory[size_t(w)].data(); },
+                  [&](int, const fast::Batch& b, const uint8_t*) { ++seen[size_t(&b-&queue[0])]; });
+    crew.Join();
+    assert(warned && !source.HasMirror());
+    for (const auto& n : seen) assert(n==1);
+  }
+  spoil();
+  store(root,1,50);
+  rejects([&] { run(""); });
+  store(root,1);
+  run("");
+  { fast::Source s(root,"",catalog,"NemoChonk"); s.Verify(root+"/no/such/dir",wanted); }  // cannot write: only a message
+
+  // Read-ahead: the planned order, whole contents, and a refusal of another order.
+  struct Memory {
+    std::vector<uint8_t> bytes;
+    explicit Memory(size_t n) : bytes(n) {}
+    uint8_t* Data() { return bytes.data(); }
+    void Settle() {}
+  };
+  fast::Source source(root,"",catalog,"NemoChonk");
+  source.Verify(receipt,wanted);
+  std::vector<fast::Slice> plan;
+  for (int round=0;round<5;++round) for (const auto& item : catalog.items) plan.push_back({item.name,0,item.extent.bytes});
+  plan.push_back({"s2t4",fast::kBlock,fast::kBlock+77});
+  {
+    fast::Feed<Memory> feed(source,plan,4,6);
+    for (const auto& s : plan) {
+      const auto& e = catalog.At(s.name);
+      assert(!std::memcmp(feed.Take(s.name,s.start,s.bytes).Data(),data[e.shard].data()+e.at+s.start,s.bytes));
+    }
+    feed.Finish();
+  }
+  { fast::Feed<Memory> feed(source,plan,4,6); feed.Take(plan[0].name,0,plan[0].bytes); }  // left early: no hang
+  rejects([&] { fast::Feed<Memory> feed(source,plan,4,6); feed.Take(plan[1].name,0,plan[1].bytes); });
+  rejects([&] { fast::Feed<Memory> feed(source,plan,4,6); feed.Finish(); });
+  store(root,3,45);
+  rejects([&] { fast::Feed<Memory> feed(source,plan,4,6); for (const auto& s : plan) feed.Take(s.name,s.start,s.bytes); });
+}
+
 int main(int argc, char** argv) {
+  FastLoadFixture();
   StreamFixture();
   ScalePacking<false>();
   ScalePacking<true>();

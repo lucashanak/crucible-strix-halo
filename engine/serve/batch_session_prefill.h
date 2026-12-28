@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // BatchSession: prefill commands and the prompt end.
 #pragma once
 #include "batch_session.h"
@@ -10,24 +11,13 @@ std::vector<BatchEvent> BatchSession<E>::Prefill(uint64_t id, const std::vector<
   RequireHealthy();
   if (!active_.contains(id) || active_.at(id)->last >= 0)
     throw std::invalid_argument("request is not waiting for prefill");
-  if (!decoders.empty()) {
-    if (every <= 0 || !part) throw std::invalid_argument("interleaved prefill needs a layer interval and a sink");
-    if (std::find(decoders.begin(), decoders.end(), id) != decoders.end())
-      throw std::invalid_argument("interleaved prefill cannot decode its own request");
-    CheckVerify(decoders);
-  }
+  CheckInterleave({id}, decoders, every, part);
   prefill_cursor_.reset();  // a command that ends early (below) names no cursor
   prefill_restored_ = 0;
   if (auto failed = PrepareNextImage(id)) return std::move(*failed);
   bool prefill_aborted = false;
   PrefillBetween between{every, [&] {
-    std::vector<uint64_t> live;
-    for (const uint64_t decoder : decoders)
-      if (active_.contains(decoder) && !active_.at(decoder)->held) live.push_back(decoder);
-    if (live.empty()) return;
-    auto events = VerifyEvents(live, CheckVerify(live));
-    SaveTails(&events);
-    part(std::move(events));
+    if (!InterleavePass(decoders, part)) return;
     if (!active_.contains(id)) {
       prefill_aborted = true;
       return;
@@ -49,6 +39,30 @@ std::vector<BatchEvent> BatchSession<E>::Prefill(uint64_t id, const std::vector<
     }
   }
   return events;
+}
+
+template <class E>
+void BatchSession<E>::CheckInterleave(const std::vector<uint64_t>& ids, const std::vector<uint64_t>& decoders, int every,
+                                      const PartSink& part) const {
+  if (decoders.empty()) return;
+  if (every <= 0 || !part) throw std::invalid_argument("interleaved prefill needs a layer interval and a sink");
+  for (const uint64_t id : ids)
+    if (std::find(decoders.begin(), decoders.end(), id) != decoders.end())
+      throw std::invalid_argument("interleaved prefill cannot decode its own request");
+  CheckVerify(decoders);
+}
+
+// One verify pass between the layers of a prefill launch, for the decoders that still run. False: none does.
+template <class E>
+bool BatchSession<E>::InterleavePass(const std::vector<uint64_t>& decoders, const PartSink& part) {
+  std::vector<uint64_t> live;
+  for (const uint64_t decoder : decoders)
+    if (active_.contains(decoder) && !active_.at(decoder)->held) live.push_back(decoder);
+  if (live.empty()) return false;
+  auto events = VerifyEvents(live, CheckVerify(live));
+  SaveTails(&events);
+  part(std::move(events));
+  return true;
 }
 
 // The next image's pixels are read and checked on the host before any device work, outside DeviceUpdate: a file
@@ -262,7 +276,9 @@ void BatchSession<E>::SaveChunkEnd(Request& state, const LaunchPlan& launch, dou
 }
 
 template <class E>
-std::vector<BatchEvent> BatchSession<E>::PrefillBatch(const std::vector<uint64_t>& ids) {
+std::vector<BatchEvent> BatchSession<E>::PrefillBatch(const std::vector<uint64_t>& ids,
+                                                      const std::vector<uint64_t>& decoders, int every,
+                                                      const PartSink& part) {
   SettlePrompt();
   RequireHealthy();
   if (cache_.pd_export) throw std::invalid_argument("PD export requires single-request prefill");
@@ -273,10 +289,12 @@ std::vector<BatchEvent> BatchSession<E>::PrefillBatch(const std::vector<uint64_t
     if (!unique.insert(id).second || !active_.contains(id) || active_.at(id)->last >= 0)
       throw std::invalid_argument("prefill_batch contains a duplicate or non-prefilling request");
   }
+  CheckInterleave(ids, decoders, every, part);
   std::vector<BatchEvent> all_events;
+  if (EngineLaneBatchLanes(engine_) > 1) PrefillLanePrompts(ids, decoders, every, part, all_events);
   std::vector<PrefillBatchBucket> buckets;
   std::vector<uint64_t> fallback;
-  const int prefill_budget = EngineLaunchRows(engine_);
+  const int prefill_budget = EngineBatchRows(engine_);
   const bool engine_can_batch = [&]() -> bool {
     if constexpr (requires { engine_.CanPrefillBatch(); }) return engine_.CanPrefillBatch();
     else return false;
@@ -285,6 +303,7 @@ std::vector<BatchEvent> BatchSession<E>::PrefillBatch(const std::vector<uint64_t
   auto phase1_events = DeviceUpdate([&]() -> std::vector<BatchEvent> {
     std::vector<BatchEvent> phase1;
     for (uint64_t id : ids) {
+      if (!active_.contains(id) || active_.at(id)->last >= 0) continue;  // a lane batch ran its prompt end
       Request& state = *active_.at(id);
       engine_.SelectStream(state.slot);
       if (!state.end_outputs) CopyFromPeers(state);
@@ -324,6 +343,160 @@ std::vector<BatchEvent> BatchSession<E>::PrefillBatch(const std::vector<uint64_t
     AppendEvents(all_events, PrefillToFirstEvent(id));
   }
   return all_events;
+}
+
+// Whether the rest of this prompt may run in lanes beside other prompts: a plain bulk prompt of the stock model. The
+// other limits of its launches are in PlanLaunch.
+template <class E>
+bool BatchSession<E>::LaneBatchReady(const Request& state) {
+  if (state.end_outputs || state.last >= 0 || state.replay || state.from_tail || state.core_point ||
+      state.options.think_moe_top_k || !PrefillBatchStock(state.options, RequestAddons(state.options)) ||
+      (state.spec && !spec_.chunk_stacks))
+    return false;
+  const int route = state.Route(state.PromptPhase(state.cursor)).first;
+  if (route != 0 && route != kTopK) return false;
+  if constexpr (requires { engine_.VisionSlicesBefore(engine_.ActiveSequence(), size_t{0}); }) {
+    engine_.SelectStream(state.slot);
+    if (engine_.VisionSlicesBefore(engine_.ActiveSequence(), state.options.ids.size()) > 0) return false;
+  }
+  return true;
+}
+
+// The next lane batch of these prompts: the launch that each one would run alone.
+template <class E>
+std::vector<typename BatchSession<E>::LaneEntry> BatchSession<E>::PlanLaneBatch(const std::vector<uint64_t>& ids,
+                                                                                int lanes) {
+  std::vector<LaneEntry> entries;
+  for (const uint64_t id : ids) {
+    if (int(entries.size()) == lanes) break;
+    if (!active_.contains(id) || !LaneBatchReady(*active_.at(id))) continue;
+    LaunchPlan launch = PlanLaunch(*active_.at(id), false, true);
+    if (launch.bulk && !launch.joined && launch.rows > kLaneBatchTailRows && launch.rows <= EngineLaneRows(engine_))
+      entries.push_back({id, std::move(launch)});
+  }
+  return entries;
+}
+
+// Runs the prompts with more than kPrefillBatchShortPromptRows rows left in lane batches until none of them has a long
+// launch left, or one does: that launch runs alone. What is left of each prompt goes through the rest of PrefillBatch.
+template <class E>
+void BatchSession<E>::PrefillLanePrompts(const std::vector<uint64_t>& ids, const std::vector<uint64_t>& decoders,
+                                         int every, const PartSink& part, std::vector<BatchEvent>& all_events) {
+  std::vector<uint64_t> prompts;
+  DeviceUpdate([&] {
+    for (const uint64_t id : ids) {
+      Request& state = *active_.at(id);
+      engine_.SelectStream(state.slot);
+      if (!state.end_outputs) CopyFromPeers(state);
+      if (state.options.ids.size() - state.cursor > kPrefillBatchShortPromptRows) prompts.push_back(id);
+    }
+  });
+  const int lanes = EngineLaneBatchLanes(engine_);
+  for (int launch = 0;; ++launch) {
+    auto entries = PlanLaneBatch(prompts, lanes);
+    if (entries.empty()) return;
+    // The scheduler kept output room for the passes of this many launches.
+    std::vector<uint64_t> live;
+    if (launch < kLaneBatchLaunches)
+      for (const uint64_t decoder : decoders)
+        if (active_.contains(decoder) && !active_.at(decoder)->held) live.push_back(decoder);
+    if (entries.size() == 1) {
+      if (!live.empty()) AppendEvents(all_events, Prefill(entries.front().id, live, every, part));
+      return;
+    }
+    if (!prompt_ends_.empty()) SettlePrompt();  // the launch overwrites the stacks that a prompt end reads
+    AppendEvents(all_events, DeviceUpdate([&] { return RunLaneBatch(entries, live, every, part); }));
+  }
+}
+
+template <class E>
+std::vector<BatchEvent> BatchSession<E>::RunLaneBatch(std::vector<LaneEntry>& entries,
+                                                      const std::vector<uint64_t>& decoders, int every,
+                                                      const PartSink& part) {
+  std::vector<BatchEvent> events;
+  if constexpr (requires { typename E::PrefillLaneSpan; }) {
+    const double start = Clock();
+    const auto final = [](const Request& state, const LaunchPlan& launch) {
+      return state.cursor + size_t(launch.rows) == state.options.ids.size();
+    };
+    std::vector<typename E::PrefillLaneSpan> spans;
+    for (LaneEntry& entry : entries) {
+      const Request& state = *active_.at(entry.id);
+      const int rows = entry.launch.rows;
+      typename E::PrefillLaneSpan span;
+      span.stream = state.slot;
+      span.tokens = state.options.ids.data() + state.cursor;
+      span.rows = rows;
+      span.predict = final(state, entry.launch);
+      span.keep = !state.spec ? rows : spec_.stacks ? spec_.stacks(entry.id, state.cursor, rows) : 0;
+      spans.push_back(span);
+      PrepareLaunch(state, entry.launch);
+    }
+    // The prompts have the same route (LaneBatchReady), so any of them binds it.
+    const auto bind = [&] {
+      std::vector<uint64_t> live;
+      for (size_t i = 0; i < entries.size(); ++i)
+        if (!spans[i].ended) live.push_back(entries[i].id);
+      if (live.empty()) return;
+      const Request& state = *active_.at(live.front());
+      BindRoute(state, state.PromptPhase(state.cursor));
+      BindScores(live, [](uint64_t id) { return id; });
+    };
+    bind();
+    PrefillBetween between{every, [&] {
+      if (!InterleavePass(decoders, part)) return;
+      // The pass can pause a prompt for K/V pages. Only its own lane stops.
+      for (size_t i = 0; i < entries.size(); ++i) spans[i].ended = !active_.contains(entries[i].id);
+      bind();
+    }};
+    const auto greedy = engine_.PrefillLaneBatch(spans, decoders.empty() ? nullptr : &between);
+    if (greedy.size() != entries.size()) throw std::runtime_error("engine returned wrong prefill_batch width");
+    // Every first token before any MTP pairing, which reuses the logits buffer.
+    std::vector<int> tokens(entries.size(), -1);
+    int running = 0;
+    for (const auto& [id, request] : active_) running += request->last >= 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (spans[i].ended || !spans[i].predict) continue;
+      Request& state = *active_.at(entries[i].id);
+      engine_.SelectStream(state.slot);
+      KeepForkOutputs(state, greedy[i], int(i));
+      KeepPromptOutputs(state, greedy[i], int(i));
+      tokens[i] = Sample(state, greedy[i], int(i), state.SavedLogits());
+      running += !Ends(state, tokens[i]);
+    }
+    for (size_t i = 0; i < entries.size(); ++i)
+      if (!spans[i].ended)
+        AppendEvents(events, FinishLane(entries[i], int(i) * EngineLaneRows(engine_), tokens[i], start, running));
+  }
+  return events;
+}
+
+// What PrefillOnDevice does after the launch of one prompt. offset: the lane's first row in the launch; token: the first
+// token of a prompt that ended (else -1); decoders: as in SettlePromptInsideDevice.
+template <class E>
+std::vector<BatchEvent> BatchSession<E>::FinishLane(const LaneEntry& entry, int offset, int token, double start,
+                                                    int decoders) {
+  Request& state = *active_.at(entry.id);
+  const int rows = entry.launch.rows;
+  const bool final = token >= 0, ends = final && Ends(state, token);
+  if (final && !ends) {
+    prompt_ends_.push_back(PromptEnd{state.id, state.cursor, rows, true, token, offset});
+  } else if (state.spec) {
+    // The warm-up writes the first rows of the launch: the prompt ends of earlier lanes read theirs before it.
+    SettlePromptInsideDevice(decoders);
+    engine_.SelectStream(state.slot);
+    spec_.chunk_stacks(state.id, state.cursor, rows, offset, false);
+  }
+  engine_.SelectStream(state.slot);
+  AdvancePrompt(state, rows, final || !NumericsExact());
+  ReleaseReadImages(state);
+  if (!final) {
+    SaveChunkEnd(state, entry.launch, start);
+    return {};
+  }
+  if (ends) FinishPrompt(state, token);
+  state.prefill += Clock() - start;
+  return Publish(state.id, token);
 }
 
 template <class E>
@@ -425,7 +598,9 @@ void BatchSession<E>::SettlePromptInsideDevice(int min_decoders) {
     engine_.SelectStream(state.slot);
     if (state.spec) {
       BindRoute(state, state.PromptPhase(end.start));
-      if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip_batch_warm);
+      // A long prompt from a lane batch, and its tail, warm up as they do alone.
+      const bool skip = skip_batch_warm && end.start == state.cached && size_t(end.rows) <= kPrefillBatchShortPromptRows;
+      if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip);
       else spec_.chunk(end.id, end.start, end.rows, end.bulk);
     }
     FinishPrompt(state, end.token);

@@ -66,6 +66,7 @@ rank  module                 holds
   3   model/flashnext        config, weights, tensor names, state layout
   2   layers + layers/kernels  GDN, QSA, HC, MoE route, PLE operators
   1   exl3 + exl3/kernels    the format: linear op, plans, decode kernels
+  1   split                  two-device split: runtime, memory, hops
   0   gfx1151                device helpers, WMMA, sync, pinned memory
 
 leaves (any module may include them; they include only the standard library):
@@ -95,6 +96,7 @@ Each module has one row in the table.
 | `engine/gfx1151/` | gfx1151 | 0 | `engine/gfx1151/README.md` | Device helpers, WMMA, sync, pinned memory |
 | `engine/exl3/` | exl3 | 1 | `engine/exl3/README.md` | EXL3 linear op, plans, load support |
 | `engine/exl3/kernels/` | exl3/kernels | 1 | `engine/exl3/kernels/README.md` | EXL3 GEMV and GEMM device code |
+| `engine/split/` | split | 1 | `engine/split/README.md` | Two-device split: runtime, memory, hops |
 | `engine/runtime/` | runtime/device | 1 | `engine/runtime/README.md` | Shared HIP confidence reduction and row format |
 | `engine/layers/` | layers | 2 | `engine/layers/README.md` | GDN, QSA, HC, MoE route, PLE operators |
 | `engine/layers/kernels/` | layers/kernels | 2 | `engine/layers/kernels/README.md` | Prefill GDN, QSA, HC, MoE, vision device code |
@@ -140,6 +142,17 @@ GEMV and the WMMA prefill GEMM bodies.
 - The input scale comes before the 128-element Hadamard transform. The output scale comes after the
   output transform.
 - Each output element keeps one contraction order for all row counts.
+
+### split (rank 1)
+
+Two devices for one model: the MoE experts run on the integrated GPU, all other layers on a discrete card.
+`CRUCIBLE_SPLIT` turns it on, for Flash-Next and Nano. The module holds the device scopes, the memory of each
+device and the channels. A hop carries the expert inputs and routes to the integrated GPU and the expert
+outputs back, through coherent pinned host memory. A kernel publishes a serial number and a kernel on the
+other device waits for it, so the host does not wait per layer.
+
+- Without the switch the engine has no split objects, and each split branch is one test of a null pointer.
+- A lost hop stops the engine. It never gives a wrong token.
 
 ### layers and layers/kernels (rank 2)
 
@@ -313,3 +326,5 @@ tools. They do not replace the GPU gates.
 | `kDiagnostic` | prints, counts, captures or dumps; the output does not change |
 | `kBuild` | a compile-time macro; the environment does not set it |
 | `kProfile` | changes the model on purpose (an opt-in profile input) |
+
+<!-- Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md. -->

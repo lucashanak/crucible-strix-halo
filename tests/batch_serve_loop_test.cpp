@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // The batched serve loop after the serve-line refactor (engine/serve/batch_serve_loop.h) against the old CLI code
 // (tests/batch_serve_loop_old.h, a verbatim copy of the old engine/serve/batched_serve.h blocks), on the CPU mock engine.
 // The proof that the CLI's stdout and stderr did not change:
@@ -281,6 +282,42 @@ void TestReadyLineNamesTheFork() {
   CHECK(paged.find(R"("kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)") != std::string::npos);
 }
 
+// The fields of sched=N (split/plan.h), and the engines that have no such setting.
+struct SplitEngine {
+  int schedule = 0;
+  int SplitSchedule() const { return schedule; }
+};
+
+void TestReadyLineNamesTheSplitSchedule() {
+  CHECK(crucible::EngineSplitSchedule(ReadyEngine{}) == 0 && crucible::EngineSplitSchedule(SplitEngine{3}) == 3);
+  // A gather needs lane batches. Short follow-ups do not.
+  for (const int lanes : {0, 1, 2, 3})
+    for (const int schedule : {0, 1, 2, 3}) {
+      const std::string why = crucible::SplitScheduleRefusal(schedule, lanes);
+      CHECK(why.empty() == (lanes >= 2 || !(schedule & 1)));
+      if (!why.empty()) CHECK(why.find("sched=" + std::to_string(schedule)) != why.npos && why.find("chunks=2") != why.npos);
+    }
+  for (const int lanes : {0, 3}) {
+    crucible::BatchReadyFields ready;
+    ready.prefill_batch = true;
+    ready.prefill_batch_rows = 16384;
+    ready.prefill_lane_batch = lanes;
+    const std::string without = crucible::BatchReadyLine(ready);
+    CHECK(without.find("prefill_lane_gather") == std::string::npos && without.find("prefill_short_pass") == std::string::npos);
+    for (const int schedule : {1, 2, 3}) {
+      ready.prefill_lane_gather = schedule & 1;
+      ready.prefill_short_pass = schedule & 2 ? crucible::kSplitShortPassRows : 0;
+      std::string with = crucible::BatchReadyLine(ready);
+      std::string fields;
+      if (schedule & 1) fields += R"(,"prefill_lane_gather":true)";
+      if (schedule & 2) fields += R"(,"prefill_short_pass":1024)";
+      const auto at = with.find(fields);
+      CHECK(at != std::string::npos);
+      CHECK(with.erase(at, fields.size()) == without);
+    }
+  }
+}
+
 void TestReadyLineMatchesTheOldCode() {
   int cases = 0;
   for (const bool disk : {false, true})
@@ -427,6 +464,7 @@ int main() {
   TestPoisonedSessionStopsTheLoopAsBefore();
   TestReadyLineMatchesTheOldCode();
   TestReadyLineNamesTheFork();
+  TestReadyLineNamesTheSplitSchedule();
   TestStartErrorsMatchTheOldCode();
   TestFatalErrorLeavesTheLoop();
   std::puts("batch_serve_loop_test: all tests pass");

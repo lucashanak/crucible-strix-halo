@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! server/batch_backend.py: BatchedEngineBackend as the HTTP threads see it: the constructor checks and engine
 //! options, the ready event, submit with the token admission, continue_job, session_counts, close(), and the worker
 //! thread (_work) that runs Batch (batch.rs).
@@ -7,7 +8,7 @@ use super::backend::{
     validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions,
     MAX_CONVERSATION_CACHE_MIB,
 };
-use super::batch::{spec_span_rows, Batch, STATE_FLUSH_SECONDS, WORKER_FAILED};
+use super::batch::{spec_span_rows, Batch, PrefillPack, STATE_FLUSH_SECONDS, WORKER_FAILED};
 use super::clock::{Clock, SystemClock};
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
@@ -94,7 +95,9 @@ fn apply_interleave_event_capacity(shared: &Shared, batch: &Batch) {
             0 => batch.prefill_interleave,
             _ => prefill_adapt::capacity_every(batch.prefill_interleave),
         };
-        let pass_events = batch.pass_event_budget();
+        // One lane batch command can run the passes of several launches.
+        let launches = if batch.prefill_lane_batch > 0 { super::batch::LANE_BATCH_LAUNCHES } else { 1 };
+        let pass_events = batch.pass_event_budget() * launches;
         let mut cfg = shared.config_mut();
         let layers = cfg.model.layers;
         cfg.event_capacity = interleave_event_capacity(cfg.event_capacity, every, layers, pass_events);
@@ -343,6 +346,13 @@ pub struct ReadyCheck {
     pub prefill_interleave: bool,
     pub prefill_batch: bool,
     pub prefill_batch_rows: Option<i64>,
+    pub prefill_pack: Option<PrefillPack>,
+    /// The conversations that one prefill_batch can run in prompt lanes of their own; 0 without that path.
+    pub prefill_lane_batch: usize,
+    /// The engine wants a burst gathered for lane batches (`sched=1` of the split).
+    pub prefill_lane_gather: bool,
+    /// The most rows of a prompt that may pass an overdue long one (`sched=2` of the split); 0: none may.
+    pub prefill_short_pass: i64,
     pub free_contexts: Vec<i64>,
     pub state_disk: bool,
     pub stage_job: bool,
@@ -432,6 +442,16 @@ impl ReadyCheck {
         } else {
             None
         };
+        self.prefill_pack = self.prefill_batch.then(|| PrefillPack::from_ready(ready)).flatten();
+        self.prefill_lane_batch = if self.prefill_batch {
+            int_of(ready.get("prefill_lane_batch")).filter(|n| (2..=4).contains(n)).unwrap_or(0) as usize
+        } else {
+            0
+        };
+        self.prefill_lane_gather =
+            self.prefill_lane_batch >= 2 && matches!(ready.get("prefill_lane_gather"), Some(Value::Bool(true)));
+        self.prefill_short_pass =
+            int_of(ready.get("prefill_short_pass")).filter(|r| (1..=4096).contains(r)).unwrap_or(0);
         config.ping_op = matches!(ready.get("ping"), Some(Value::Bool(true)));
         Ok(())
     }
@@ -654,6 +674,9 @@ impl BatchedEngineBackend {
         batch.prefix_min_cut = prefix_min_cut;
         batch.prefill_batch_op = check.prefill_batch;
         batch.prefill_batch_rows = check.prefill_batch_rows;
+        batch.prefill_pack = check.prefill_pack;
+        batch.prefill_lane_batch = check.prefill_lane_batch;
+        (batch.prefill_lane_gather, batch.prefill_short_pass) = (check.prefill_lane_gather, check.prefill_short_pass);
         batch.streams = check.streams;
         batch.output_timeout = options.output_timeout;
         batch.packed_op = options.packed_op.clone();

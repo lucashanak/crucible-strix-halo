@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 
 #include <algorithm>
@@ -83,6 +84,13 @@ inline int PagedPrefillCut(size_t cursor, int rows, size_t prompt_len, int share
   return rows;
 }
 
+// Lane batch (two-device split): a request joins with more than kPrefillBatchShortPromptRows rows left. Its last piece
+// after a pre-tail cut (at most this many rows) is no lane of its own: it runs in PrefillBatch.
+inline constexpr int kLaneBatchTailRows = int(kKvPageTokens) + kMaxRows;
+// The lane launches of one prefill_batch command that run decode passes between their layers. The Rust scheduler keeps
+// output room for this many (LANE_BATCH_LAUNCHES in sched/batch/dispatch.rs).
+inline constexpr int kLaneBatchLaunches = 2;
+
 struct PrefillBatchKey {
   int ablate = 0;
   int route_k = 0;
@@ -110,6 +118,12 @@ struct PrefillBatchDecision {
   PrefillBatchEntry entry{};
 };
 
+// Whether the request runs the stock model: a batched prefill shares one set of weights and routes.
+inline bool PrefillBatchStock(const ServeRequest& opts, const AddonSet& addons) {
+  return opts.loop_passes == 0 && !addons.HasLoop() && !addons.HasLora() && !addons.HasSteer() &&
+         addons.ablate_id().empty();
+}
+
 inline PrefillBatchDecision PlanPrefillBatchSpan(uint64_t id, const ServeRequest& opts, size_t cursor,
                                                  sampling::Phase phase, int route_k, bool route_alpha,
                                                  bool engine_can_batch, int prefill_budget, int route_budget,
@@ -118,8 +132,7 @@ inline PrefillBatchDecision PlanPrefillBatchSpan(uint64_t id, const ServeRequest
                                                  bool spec_ok, size_t next_capture) {
   const size_t rem = opts.ids.size() - cursor;
   const AddonSet addons = RequestAddons(opts);
-  const bool addons_ok = opts.loop_passes == 0 && !addons.HasLoop() && !addons.HasLora() &&
-                         !addons.HasSteer() && addons.ablate_id().empty();
+  const bool addons_ok = PrefillBatchStock(opts, addons);
   int span_rows = int(std::min<size_t>(rem, kPrefillBatchShortPromptRows + 1));
   bool predict = true;
   bool paged_cut = false;

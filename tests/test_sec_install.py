@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 """Security fixes of the install and update scripts (findings 1 to 5, 9, 12 to 15).
 
 The first block (InstallShTest, UpdateTest) holds the checks that show each problem. The test_f* tests state the fixed
@@ -636,7 +637,8 @@ class GitignoreMore(unittest.TestCase):
     """Each entry of .gitignore is a path that the tools make. A new entry in a tracked folder needs a decision: add it to
     CACHE_NAMES or GENERATED_PATHS in update.py (the update skips it), or it stops the update."""
 
-    TOP_LEVEL = {"build/", ".venv/", "/models/", "/prompt.ids", ".coverage", "scratch/", "/.crucible/", "dist/"}   # not in a tracked folder
+    TOP_LEVEL = {"build/", ".venv/", "/models/", "/prompt.ids", ".coverage", "scratch/", "/.crucible/", "dist/",
+                 "/core", "/core.[0-9]*"}   # not in a tracked folder
     CACHES = {"__pycache__/", "*.pyc", ".pytest_cache/"}
 
     def test_every_ignored_path_in_a_tracked_folder_is_known_to_the_update(self):

@@ -1,9 +1,11 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Weight load tasks. Kept free of HIP so the CPU tests can check the split.
 #pragma once
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -14,6 +16,7 @@ struct LoadTask {
   uint8_t* dst;
   const void* direct;                    // plain copy source, or
   std::function<void(uint8_t*)> fill;    // converts into the staging buffer
+  std::vector<std::string> sources = {};  // tensors that it reads. Empty: none, or not listed (then no fast load)
 };
 
 // Loader workers take whole tasks, so one large direct copy (the 39 GB 4.05
@@ -31,7 +34,7 @@ inline std::vector<LoadTask> SplitDirectTasks(std::vector<LoadTask> tasks, size_
     }
     const auto* src = static_cast<const uint8_t*>(t.direct);
     for (size_t o = 0; o < t.bytes; o += piece)
-      out.push_back({std::min(piece, t.bytes - o), t.dst + o, src + o, nullptr});
+      out.push_back({std::min(piece, t.bytes - o), t.dst + o, src + o, nullptr, t.sources});
   }
   return out;
 }

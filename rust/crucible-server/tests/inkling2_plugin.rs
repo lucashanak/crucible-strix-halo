@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Phase 3A/3B integration tests for Inkling 2 Mini (`inkling2_loop`) discovery, plugin resolution,
 //! 96 GiB / 128 GiB UMA 1M memory fit, zero-config CLI startup, and live `BatchedEngineBackend` streaming.
 #![allow(clippy::result_large_err)]
@@ -433,6 +434,10 @@ fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
         prefill_interleave: false,
         prefill_batch: false,
         prefill_batch_rows: None,
+        prefill_pack: None,
+        prefill_lane_batch: 0,
+        prefill_lane_gather: false,
+        prefill_short_pass: 0,
         requested_layout: (2, 32, 0),
         short_streams: 0,
         short_ctx: 0,

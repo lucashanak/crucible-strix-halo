@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "trunk_pack.h"
@@ -384,19 +385,22 @@ template<class Storage> class Sidecar {
     auto it = jobs_.find(name);
     return it == jobs_.end() ? nullptr : &it->second;
   }
-  void Load(const std::string& dir, const std::string& root, Layout& schema) {
+  // Empty before Load. For checksums of the loaded weights.
+  const uint8_t* Data() const { return arena_.Data(); }
+  // `verified`: the caller has checked the shards of the base model.
+  void Load(const std::string& dir, const std::string& root, Layout& schema, bool verified = false) {
     const Pack pack;
     const auto expected = pack.ValidateIndex(ReadText(dir + "/" + kIndex));
     File file(dir + "/" + kFile);
     pack.ValidateFile(file);
-    VerifyBase(root);
+    if (!verified) VerifyBase(root);
     arena_.Allocate(pack.Resident());
     scratch_.Allocate(kScratch);
     scratch_.Zero(kCounters);
     auto* dst = arena_.Data();
     pack.Upload(file, expected, [&](const Field& field, const void* data) {
       Storage::Upload(dst + field.offset, data, field.bytes);
-    });
+    }, verified ? 4 : 0);
     auto* work = scratch_.Data() + kCounters;
     for (size_t i = 0; i < pack.matrices.size(); ++i) {
       const auto& m = pack.matrices[i];

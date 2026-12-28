@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Crucible: Qwen3.8-Flash-Next EXL3 inference on gfx1151.
 //
 //   crucible gen CKPT --ids 1,2,3 [--n 64] [--chunk 8] [--dump DIR] [--ctx 32768]
@@ -23,6 +24,7 @@
 #include "runtime/sampling_topk_gpu.h"
 #include "runtime/draft_accept.h"
 #include "runtime/retained_prefix.h"
+#include "runtime/decode_lanes.h"
 #include "runtime/layer_loop.h"
 #include "runtime/conversation_cache.h"
 #include "runtime/conversation_resume.h"
@@ -81,6 +83,7 @@
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
 #include "runtime/loop_pass_pool.h"
+#include "runtime/loop_pass_banks.h"
 #include "layers/prefill_moe.h"
 #if defined(QWEN4_MODEL_TARGET)
 // The extended ablation write (abl_attn_in, abl_routed, abl_shexp): every Qwen4 build. The modular build gets the
@@ -89,6 +92,7 @@
 #include "layers/ablation_ext_device.h"
 static_assert(crucible::kAblationExtWriteBuild, "the Qwen4 engine applies the extended ablation sites");
 #else
+#include "runtime/split_engine.h"
 static_assert(!crucible::kAblationExtWriteBuild, "only the Qwen4 engine has the extended ablation write");
 #endif
 #include "layers/prefill_moe_pair.h"
@@ -142,6 +146,7 @@ class Engine {
   Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0, bool phase_routing = false,
          bool paged_kv = false, DeepConfReadout* confidence = nullptr)
       : paged_kv_(paged_kv), ctx_(max_ctx), mtp_rows_(mtp_rows), confidence_(confidence) {
+    OpenSplit();  // before the reads below
     // The start switch checks (runtime/engine_start_switches.h, shared with the C ABI's CPU fake): a bad value is
     // fatal (exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load).
     const EngineStartSwitches start = ReadEngineStartSwitches(hc_wmma_, ctx_);
@@ -164,7 +169,7 @@ class Engine {
     if (hc_mix_hi_) std::fprintf(stderr, "%s; the VALU final HC of a bulk prefill chunk keeps both halves\n",
                                  "hc mix: fp16 high half of t only (CRUCIBLE_HC_MIX_HI default on, every HC read; =0 turns it off)");
     const bool streaming = explicit_policy.blocks != 0 || RowPolicyInt("CRUCIBLE_TUNE_ROWS", 1, 0, 1) != 0;
-    Loader(dir).Load(m_, streaming);
+    if (!LoadSplit(dir, streaming)) Loader(dir).Load(m_, streaming);
     token_classes_ = crucible::LoadLookupTokenClasses(dir, kVocab);
     try {
       qsa_pool_bf16_ = QsaPoolBf16FromEnv(m_.native_fp8_bf16);
@@ -181,19 +186,7 @@ class Engine {
     }
     // Decide the prefill path before the row-sized buffers.
     prefill_rows_ = ChoosePrefillRows(prefill_rows);
-    const char* launch_value = crucible::SwitchText("CRUCIBLE_PF_LAUNCH_ROWS");
-    pf_launch_rows_ = PrefillLaunchSetting(launch_value, prefill_rows_);
-    if (pf_launch_rows_ < 0) {
-      crucible::SwitchFatal(crucible::FatalText(
-                   "CRUCIBLE_PF_LAUNCH_ROWS must be a multiple of the prefill rows (%d) up to %d, "
-                   "and above them only for prefill rows that are a multiple of %d; a \"+T\" suffix (join rows, "
-                   "x4-tail) needs launch rows above the prefill rows, T from 1 to the prefill rows less 1, and the "
-                   "sum at most %d",
-                   prefill_rows_, kMaxPrefillLaunchRows, kPrefillLaunchCoreRows, kMaxPrefillLaunchRows));
-    }
-    // x4-tail: join rows only with "L+T"; else 0, and the row buffers hold the launch rows as before.
-    pf_join_rows_ = PrefillJoinSetting(launch_value, prefill_rows_);
-    pf_room_rows_ = PrefillRoomRows(pf_launch_rows_, pf_join_rows_);
+    SetLaunchRows();
 #ifdef MODULAR_BUILD
     lookahead_.AddHook(HcLookaheadInit);
     lookahead_.AddHook(DecodePolicyLookaheadInit);
@@ -211,17 +204,20 @@ class Engine {
       std::fprintf(stderr, "draft chain: %s (CRUCIBLE_DRAFT_CHAIN)\n", DraftChainLabel(draft_chain_).c_str());
     // Row buffers hold a packed verify pass (kPackedRows) or one bulk launch with its join rows (PrefillRoomRows).
     const int capacity = std::max(kPackedRows, pf_room_rows_);
+    // Scratch that one pass writes and reads: one lane of a split launch, else the whole launch (the same number).
+    const int lane_capacity = std::max(kPackedRows, LaneRows());
+    OpenSplitExperts(capacity, lane_capacity);  // its memory check comes before the first row buffer
     // Padding avoids cache conflicts. CRUCIBLE_PF_PAD_H=0 keeps tight storage for A/B checks.
     const char* pad_h = crucible::SwitchText("CRUCIBLE_PF_PAD_H");
     pf_pad_h_ = prefill_rows_ > 0 && (!pad_h || std::string(pad_h) == "1");
     H_ = Scratch<float>((size_t)TightStackRows(capacity, pf_pad_h_, kPackedRows) * kWide);
-    x_ = Scratch<float>((size_t)capacity * kHidden);
-    dots_ = Scratch<float>((size_t)capacity * (kRank + kStreams) * kStreams);
-    ss_ = Scratch<float>(capacity * kStreams);
+    x_ = Scratch<float>((size_t)lane_capacity * kHidden);
+    dots_ = Scratch<float>((size_t)lane_capacity * (kRank + kStreams) * kStreams);
+    ss_ = Scratch<float>(lane_capacity * kStreams);
     post_ = Scratch<float>(capacity * kStreams);
-    AllocateStageArena(capacity);
-    rlog_ = Scratch<float>(capacity * (kExperts + 1));
-    wts_ = Scratch<float>((size_t)capacity * (moe_capacity_ + 1));
+    AllocateStageArena(lane_capacity);
+    rlog_ = Scratch<float>(lane_capacity * (kExperts + 1));
+    wts_ = Scratch<float>((size_t)lane_capacity * (moe_capacity_ + 1));
 
     logits_ = Scratch<float>((size_t)kPackedRows * kVocab);
     tok_ = Zeros<int>(capacity);
@@ -246,7 +242,7 @@ class Engine {
       HIP_OK(hipEventCreateWithFlags(&lead_ready_, hipEventDisableTiming));
     }
     mtp_stacks_ = Scratch<float>((size_t)kPackedRows * kWide);
-    xh_capacity_ = std::max({kXh, (size_t)capacity * (size_t)std::max(kWide, kGdnQkvWidth),
+    xh_capacity_ = std::max({kXh, (size_t)lane_capacity * (size_t)std::max(kWide, kGdnQkvWidth),
                              MoeDownXhOffset(moe_capacity_) + MoeDownHalves(kPackedRows, moe_capacity_)});
     xh_ = Scratch<__half>(xh_capacity_);
     mE_ = Scratch<float>((size_t)kPackedRows * kHidden);
@@ -258,13 +254,13 @@ class Engine {
     sequence_ = sequences_[0].get();
     // QSA runs at most kPrefillCoreRows rows per call; pad pow2 >= 4 KiB row strides off the LPDDR5X bank cliff.
     scores_stride_ = crucible::PadLpddr5xFloatStride(ctx_ / 4);
-    scores_ = Scratch<float>((size_t)std::min(capacity, kPrefillCoreRows) * scores_stride_);
+    scores_ = Scratch<float>((size_t)std::min(lane_capacity, kPrefillCoreRows) * scores_stride_);
     // A packed pass of up to kPackedRows rows indexes split partials by its
     // row in the pass (12.7 MB at 32 splits).
     qsa_scratch_ = Scratch<float>(QsaScratchFloats(kPackedRows));
-    sel_ = Zeros<int>(capacity * kSelBlocks);
-    nsel_ = Zeros<int>(capacity);
-    sel_moe_ = Zeros<int>((size_t)capacity * moe_capacity_);
+    sel_ = Zeros<int>(lane_capacity * kSelBlocks);
+    nsel_ = Zeros<int>(lane_capacity);
+    sel_moe_ = Zeros<int>((size_t)lane_capacity * moe_capacity_);
     map_ = Zeros<int>((size_t)kPackedRows * moe_capacity_);
     mapj_ = Zeros<int>((size_t)kPackedRows * moe_capacity_);
     rowl_ = Zeros<int>((size_t)MoeExpertJobs(kPackedRows, moe_capacity_) * kMaxRows);
@@ -273,6 +269,7 @@ class Engine {
       moe_sg_ctl_ = Zeros<unsigned>(MoeSgCtlWords(moe_capacity_));
       MoeSgCheckGrids(moe_b128_);  // every instance of the active mode now: a device with no room for the kernel stops at start-up, not at a first verify
       if (moe_b128_ == kMoeB128Stage) MoeSgStageCheckGrids();
+      CheckSplitGrids();
     }
 #ifdef QWEN4_MODEL_TARGET
     if (m_.native_fp8_bf16 || m_.mtp.L.moe.is_fp8) {
@@ -319,17 +316,21 @@ class Engine {
                    SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_),
                    SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
     if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
+    FinishSplitStart();
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
     if (!paged_kv_ && (!warmup || std::string(warmup) != "0")) WarmUp();
     else if (warmup && std::string(warmup) == "0") std::fprintf(stderr, "warmup disabled by CRUCIBLE_WARMUP=0\n");
     ReportMemory("ready");
   }
+  ~Engine() { DrainSplit(); }  // queued kernels of both devices read what the members free
 
   bool PagedKvEnabled() const noexcept { return paged_kv_ && paged_kv_ctrl_ != nullptr; }
   QsaUnifiedKvController* PagedKvController() noexcept { return paged_kv_ctrl_.get(); }
   QsaUnifiedKvSlab* PagedKvSlab() noexcept { return paged_kv_slab_.get(); }
   int QsaKvLayout() const noexcept { return qsa_kv_layout_; }
   bool QsaPoolBf16() const noexcept { return qsa_pool_bf16_; }
+  // CRUCIBLE_SPLIT is on: K/V and recurrent state are in the card's own memory, not in host memory.
+  bool SplitOn() const noexcept { return SplitActive(); }
   size_t RecurrentCheckpointBytes() const noexcept {
     return sequences_.empty() ? SequenceState::FixedBytes() : sequences_[0]->FixedSlabBytes();
   }
@@ -378,6 +379,7 @@ class Engine {
     while (static_cast<int>(sequences_.size()) < opts.max_slots) {
       AddSequence(ctx_);
     }
+    FitSplitPool(opts);
 
     paged_kv_slab_ = std::make_unique<QsaUnifiedKvSlab>(
         qsa_kv_layout_, qsa_pool_bf16_, ctx_,
@@ -408,6 +410,7 @@ class Engine {
             s.gdn_lazy = false;
           }
           HIP_OK(hipMemcpy(host_buf, s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToHost));
+          CheckSplit();
           if (was_bf16 && gdn_state_bf16_) {
             LaunchGdnStateFp32ToBf16(gdn_ptrs());
             s.gdn_bf16 = true; s.gdn_bf16_unknown = false;
@@ -650,6 +653,7 @@ class Engine {
   }
 
   void LoadLmHeadLora(const crucible::LmHeadLoraHost& host) {
+    RefuseInSplit("an lm_head LoRA (--lora)");
     lm_head_lora_.Load(host);
     std::fprintf(stderr, "lm_head lora: r=%d alpha=%.6g scale=%.6g dtype=%s sha256=%.16s\n",
                  host.cfg.r, host.cfg.lora_alpha, host.cfg.scale, host.dtype.c_str(), host.sha256.c_str());
@@ -945,18 +949,16 @@ class Engine {
     host_rows_.FillTo(rows_, R * kPleHeads, [&](int64_t* rows) { PleRows(pos0, R, rows); });
     PleRowsUploaded(host_rows_.data(), R * kPleHeads);
     profile_scope_ = "verify:";
-    Mark("start");
+    Mark("start"); DecodeLaneRows lane_rows(*this, PlanLanes(R, pos0, replay, commit, !dump.empty()));
     EmbedKernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, H_);
     OverlayImages(*sequence_, pos0, R, H_, kWide);
-    Mark("embed");
-    Dump(dump, 0, R);
+    Mark("embed"); Dump(dump, 0, R);
     LoopPassScope loop_scope(loop_active_passes_, loop_pass_, ActivePassLoop());
+    if (!lane_rows.Trunk({{0, 0, pos0, R, replay, commit}}, [&](int) { Ple(R, pos0); Mark("ple"); }))
     RunActiveTrunk(R, H_, kWide,
                    [&](int) { Ple(R, pos0); Mark("ple"); },
                    [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, replay, commit); },
-                   [&](int l) {
-                     Dump(dump, l + 1, R);
-                   });
+                   [&](int l) { Dump(dump, l + 1, R); });
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_ && commit == R) DFlashCommit(pos0, R);
 #endif
@@ -986,6 +988,7 @@ class Engine {
       }
       overlap_logits_.Set(sequence_, sequence_->hist.size());
       FinishPleGather();
+      CheckSplit();
       side_guard.armed = false;
       return ids;
     }
@@ -1069,6 +1072,7 @@ class Engine {
     Collect();
     DraftChoice choice;
     HIP_OK(hipMemcpy(&choice, choice_, sizeof(choice), hipMemcpyDeviceToHost));
+    CheckSplit();
     draft_margin_ = choice.margin;
     std::vector<int> out(R, -1);
     out.back() = choice.token;
@@ -1122,6 +1126,7 @@ class Engine {
     Collect();
     std::vector<DraftChoice> out(static_cast<size_t>(steps));
     HIP_OK(hipMemcpy(out.data(), choice_, sizeof(DraftChoice) * static_cast<size_t>(steps), hipMemcpyDeviceToHost));
+    CheckSplit();
     draft_margin_ = out.back().margin;
     return out;
   }
@@ -1165,6 +1170,7 @@ class Engine {
       for (int r = kMaxRows + 1; r <= cap; ++r) PlansFor(r);
     else if (span_rows_ > kMaxRows && MaxPassRows() > kMaxRows)
       for (int r = kMaxRows + 1; r <= std::min(span_rows_, cap); ++r) PlansFor(r);
+    WarmDecodeLanes();
   }
   // Rows of one lone verify span (CRUCIBLE_SPEC_SPAN): span_rows_ where the engine runs passes of that many rows
   // (MaxPassRows), else kMaxRows. The first call with a span builds the 16-row plans.
@@ -1239,13 +1245,16 @@ class Engine {
   };
   int PhaseMoePrefillRows(int width) const {
     if (prefill_rows_ <= 0) return 0;
-    return crucible::PhaseMoePrefillRowLimit(width, pf_launch_rows_, pf_moe_slots_, pf_moe_plain_slots_,
-                                             pf_moe_all_tile_, kPrefillMoeTileRows, prefill_rows_);
+    // The MoE slots hold one lane. A width that takes a whole lane may use every lane of a launch.
+    const int pass_rows = std::min(pf_launch_rows_, LaneRows());
+    const int limit = crucible::PhaseMoePrefillRowLimit(width, pass_rows, pf_moe_slots_, pf_moe_plain_slots_,
+                                                        pf_moe_all_tile_, kPrefillMoeTileRows, prefill_rows_);
+    return limit == pass_rows ? pf_launch_rows_ : limit;
   }
-  bool CanPrefillBatch() const {
+  bool CanPrefillBatch(bool hashes = false) const {  // hashes: a launch that writes the chunks of the interleave check
     if (prefill_rows_ < 64 ||
         !crucible::PrefillBatchAllowedByAddons(abl_y_ != nullptr, abl_request_, loop_loaded_, loop_request_) ||
-        route_dump_ || interleave_check_ || crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
+        route_dump_ || (interleave_check_ && !hashes) || crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
       return false;
     return true;
   }
@@ -1309,6 +1318,7 @@ class Engine {
   // ---- image input (serve --vision 1) ----
   void EnableVision(const std::string& dir) {
     if (vision_) return;
+    RefuseInSplit("image input (--vision)");
     vision_ = std::make_unique<VisionEncoder>(dir, partial_, partial_capacity_, xh_, xh_capacity_);
     ReportMemory("vision");
   }
@@ -1443,6 +1453,7 @@ class Engine {
   void Synchronize() const {
     pass_wait_.Sleep();
     HIP_OK(hipStreamSynchronize(0));
+    CheckSplit();
   }
   // Sleep in 200 us steps while a long prompt pass runs on stream 0 (runtime/pass_wait.h).
   // Short decode and verify passes reset pass_wait_ to false and return immediately.
@@ -1549,6 +1560,7 @@ class Engine {
   }
   // Check the producer only after the device-to-host transfer has completed.
   void CheckLogitRead() const {
+    CheckSplit();
     if (uma_ple_ring_) {
       const uint32_t err = uma_ple_ring_->ErrorFlag();
       if (err != 0u) {
@@ -1585,6 +1597,8 @@ class Engine {
   // (PrefillLaunchRows in prefill_launch.h); CRUCIBLE_PF_LAUNCH_ROWS, default 16384 for the 4,096-row grid
   // (kDefaultPrefillLaunchRows, with kDefaultPrefillJoinRows join rows), else PrefillRows().
   int PrefillLaunchRows() const { return pf_launch_rows_; }
+  int PrefillBatchRows() const { return std::min(pf_launch_rows_, LaneRows()); }  // PrefillBatch runs in one lane
+  int PrefillLaneRows() const { return SplitActive() ? LaneRows() : 0; }
   // x4-tail: rows that the prompt's last partial chunk may add to a launch; 0 without
   // "+T" in CRUCIBLE_PF_LAUNCH_ROWS.
   int PrefillJoinRows() const { return pf_join_rows_; }
@@ -1659,8 +1673,7 @@ class Engine {
     size_t free, total;
     HIP_OK(hipMemGetInfo(&free, &total));
     // Preserve the post-warm reserve for the OS, later plans and the frontend.
-    const size_t reserve = crucible::MtpCacheReserveBytes();
-    if (!CacheAllocationFits(free, needed, reserve))
+    if (!CacheAllocationFits(free, needed, MtpReserve()))
       throw std::runtime_error(crucible::MtpCacheRefusal(caller));
     // Reserve host registry space before device ownership changes.
     buffers_.reserve(buffers_.size() + 4);
@@ -1713,10 +1726,10 @@ class Engine {
     if (!PrefillMoeHalfOut(moe)) return false;
     return m_.AllLayers([&](const Layer& L) { return PrefillMoeTileShape(moe, true, PrefillMoeKmax(MoeLayerWidths(L))); });
   }
-  void AllocateStageArena(int capacity) {
+  crucible::StageInputs ArenaInputs(int capacity) {
     crucible::StageInputs in;
     in.capacity = (size_t)capacity;
-    in.launch = (size_t)pf_room_rows_;
+    in.launch = (size_t)LaneRows();
     in.bulk = prefill_rows_ > 0;
     // The half path's decode copy (prefill_half.h) and native BF16 Huffman unpack scratch: largest dense group (~80 MiB).
     if (prefill_rows_ >= kHalfMinRows || ((m_.native_fp8_bf16 || m_.mtp_native_fp8_bf16) && prefill_rows_ > 16)) {
@@ -1732,6 +1745,27 @@ class Engine {
     in.moe_all_tile = MoeAllTile();
     in.moe_slots = (size_t)moe_slots_;
     in.phase_capacity = phase_routing_ ? moe_capacity_ : 0;
+    return in;
+  }
+  // The rows of one bulk launch (CRUCIBLE_PF_LAUNCH_ROWS) and of the row buffers.
+  void SetLaunchRows() {
+    const char* launch_value = crucible::SwitchText("CRUCIBLE_PF_LAUNCH_ROWS");
+    pf_launch_rows_ = PrefillLaunchSetting(launch_value, prefill_rows_);
+    if (pf_launch_rows_ < 0) {
+      crucible::SwitchFatal(crucible::FatalText(
+                   "CRUCIBLE_PF_LAUNCH_ROWS must be a multiple of the prefill rows (%d) up to %d, "
+                   "and above them only for prefill rows that are a multiple of %d; a \"+T\" suffix (join rows, "
+                   "x4-tail) needs launch rows above the prefill rows, T from 1 to the prefill rows less 1, and the "
+                   "sum at most %d",
+                   prefill_rows_, kMaxPrefillLaunchRows, kPrefillLaunchCoreRows, kMaxPrefillLaunchRows));
+    }
+    // x4-tail: join rows only with "L+T"; else 0, and the row buffers hold the launch rows as before.
+    pf_join_rows_ = PrefillJoinSetting(launch_value, prefill_rows_);
+    CutSplitLaunch();
+    pf_room_rows_ = PrefillRoomRows(pf_launch_rows_, pf_join_rows_);
+  }
+  void AllocateStageArena(int capacity) {
+    const crucible::StageInputs in = ArenaInputs(capacity);
     partial_capacity_ = crucible::StagePartialFloats(in);
     partial_plan_floats_ = crucible::StagePlanFloats(in);
     const crucible::AttentionPlan ap = crucible::PlanAttention(in);
@@ -1740,7 +1774,8 @@ class Engine {
     pf_moe_plain_slots_ = mp.plain_slots;
     pf_moe_all_tile_ = in.moe_all_tile;
     constexpr bool shared = true;
-    const StageLayout layout = StageArenaLayout(ap.bytes, mp.bytes, shared);
+    const bool own_moe = in.bulk && OwnPrefillMoe();
+    const StageLayout layout = StageArenaLayout(ap.bytes, own_moe ? mp.bytes : 0, shared);
     char* arena = Scratch<char>(layout.bytes);
     char* at = arena;
     qkv_ = (float*)(at + ap.qkv); z_ = (float*)(at + ap.z);
@@ -1749,7 +1784,7 @@ class Engine {
     partial_ = (float*)(at + ap.partial);
     if (in.bulk) { pf_xpack_ = (__half*)(at + ap.xpack); pf_plenv_ = (__half*)(at + ap.plenv); }
     if (in.wcopy_halves) pf_wcopy_ = (__half*)(at + ap.wcopy);
-    if (in.bulk) {
+    if (own_moe) {
       char* mo = arena + layout.second_offset;
       auto& a = pf_moe_;
       a.pg = (float*)(mo + mp.pg); a.pu = (float*)(mo + mp.pu); a.pd = (float*)(mo + mp.pd);
@@ -1776,7 +1811,9 @@ class Engine {
     Reset();
     std::vector<DeviceSpan> spans = m_.buffers;
     spans.insert(spans.end(), buffers_.begin(), buffers_.end());
-    WarmDeviceBuffers(spans);
+    // Each wait takes at least 3 s. The fast load waits once, after the pages of both devices were touched.
+    WarmDeviceBuffers(spans, !(split_ && FastLoadOptions().fast));
+    WarmSplitExperts();
     warming_ = false;
   }
 
@@ -2668,7 +2705,7 @@ class Engine {
       }
     }
 #else
-    RunGroup(abl_attn && abl_request_ ? G.a_out_abl : G.a_out, false, true);
+    RunGroup(abl_attn && abl_request_ ? G.a_out_abl : OutGroup(li, G), false, true);
 #endif
     if (loop_active_passes_ > 0 && li < kLayers) {
       const LoopTarget out_t = L.attn ? LoopTarget::kQsaO : LoopTarget::kGdnOut;
@@ -2705,6 +2742,7 @@ class Engine {
     LaunchDense(L.moe.router, kExperts + 1, kHidden, x_, kHidden, rlog_, kExperts + 1, R);
     if (loop_active_passes_ > 0 && li < kLayers)
       LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
+    if (SplitMoe(li, L, G, R, sg_stage, stage)) return;
     if (sg_stage) {
       if (const float* ab = AblMlp(li)) {
         MoeSgStage(L, G, R, true, AblMoeExt(li));
@@ -2746,8 +2784,9 @@ class Engine {
   }
 
   // Routed experts with compact rows (moe_rows.h): each distinct expert runs
-  // only the rows routed to it.
-  void MoeRows(int li, const Layer& L, const LayerGroups& G, int R, bool sh_lora = false, bool route_fused = false) {
+  // only the rows routed to it. store_y: y [R][kHidden] goes to abl_y_, and nothing reads the residual.
+  void MoeRows(int li, const Layer& L, const LayerGroups& G, int R, bool sh_lora = false, bool route_fused = false,
+               bool store_y = false) {
 #ifdef QWEN4_MODEL_TARGET
     if (L.moe.is_fp8) {
       // Mixed EXL3+FP8-MTP allocates FP8 decode scratch for kMaxRows (MTP passes never exceed kMaxRows).
@@ -2832,8 +2871,10 @@ class Engine {
     LaunchMoeRowsInSlotsModular(G.gu.d_jobs, map_, mapj_, R, moe_top_k_);
     MoeFused(G, R);
     Mark("moe_gateup");
-    if (const float* ab = AblMlp(li)) {
+    const float* const ab = store_y ? nullptr : AblMlp(li);
+    if (store_y || ab) {
       LaunchMoeRowsCombineModular(true, G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R, moe_top_k_);
+      if (store_y) return;
       if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
 #ifdef QWEN4_ABLATE_EXT_WRITE
       if (AblMoeExt(li)) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R, moe_top_k_);
@@ -2858,11 +2899,13 @@ class Engine {
       MoeRowsInSlotsDynKernel<<<MoeInSlotsBlocks(R, moe_top_k_), 256>>>(G.gu.d_jobs, map_, mapj_, R, moe_top_k_);
     MoeFused(G, R);
     Mark("moe_gateup");
-    if (const float* ab = AblMlp(li)) {
+    const float* const ab = store_y ? nullptr : AblMlp(li);
+    if (store_y || ab) {
       if (!MoeOverrideActive())
         MoeRowsCombineKernel<true><<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R);
       else
         MoeRowsCombineDynKernel<true><<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R, moe_top_k_);
+      if (store_y) return;
       if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
 #ifdef QWEN4_ABLATE_EXT_WRITE
       if (AblMoeExt(li)) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R, moe_top_k_);
@@ -3191,6 +3234,7 @@ class Engine {
     // This also completes input transfers before the next Forward or Mtp reuse.
     HIP_OK(hipStreamSynchronize(0));
     FinishPleGather();
+    CheckSplit();
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     RequireNoNonfiniteSites();
 #endif
@@ -3306,6 +3350,11 @@ class Engine {
     // Unique-expert jobs [0, R*kTopK), then the shared expert in chunks of
     // kMaxRows rows (moe_chunk_map.h). Routed slots start on expert 0;
     // MoeRowsUniqueKernel retargets them per forward.
+#ifndef QWEN4_MODEL_TARGET
+    // The jobs bake row and weight addresses, so a remote layer builds them with the experts' pointers and device.
+    std::optional<ExpertScope> experts;
+    if (split_ && split_experts_->Remote(li)) experts.emplace(*this);
+#endif
     const ExpertPtrs& e0 = L.moe.experts[0];
     Lin rg{kHidden, kMoeInter, e0.K[0], (uint32_t*)e0.tiles[0], (__half*)e0.suh[0], (__half*)e0.svh[0]};
     Lin ru{kHidden, kMoeInter, e0.K[1], (uint32_t*)e0.tiles[1], (__half*)e0.suh[1], (__half*)e0.svh[1]};
@@ -4251,13 +4300,15 @@ class Engine {
   void PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only = false,
                     int first = 0);
   void PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x);
+  using Owner = Engine;  // for the scopes in the next fragment
+#include "runtime/split_members.inc"
   void PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<int>& offsets, const std::vector<int>& pos0s,
                 int R, float* H, int ldh);
   void PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, const std::vector<PrefillSpan>& spans,
                          const std::vector<int>& offsets, const std::vector<int>& pos0s, int R, bool all_ablated);
   bool PrefillPrunes(int R, bool predict, int keep, const std::string& dump) const;
   int PrefillFirstRow(int R, bool predict, int keep, const std::string& dump) const;
-  void CheckChunk(int pos0, int R, bool predict);
+  void CheckChunk(int pos0, int R, bool predict, int logits_row = 0);
   void BeginPrefillJoin(int R, int pos0);
   void PrefillCutAfter(int end, std::initializer_list<const void*> sources);
   void PrefillCutPle(int pos0);
@@ -4277,64 +4328,6 @@ class Engine {
   std::vector<std::pair<hipEvent_t, std::string>> marks_;
   std::map<std::string, double> ptime_;
   Model m_;
-  // Fixed pre-allocated pass banks owned by Engine when CRUCIBLE_LOOP_ADAPTER sets banks=N.
-  struct LoopPassBankStorage {
-    struct GdnBuffers {
-      float* state = nullptr;
-      float* hist = nullptr;
-      float* pend = nullptr;
-    };
-    int bank_ctx = 0;
-    std::vector<QsaCache> qsa;
-    std::vector<GdnBuffers> gdn;
-    LoopPassBankStorage() = default;
-    LoopPassBankStorage(const LoopPassBankStorage&) = delete;
-    LoopPassBankStorage& operator=(const LoopPassBankStorage&) = delete;
-    LoopPassBankStorage(LoopPassBankStorage&& other) noexcept
-        : bank_ctx(other.bank_ctx), qsa(std::move(other.qsa)), gdn(std::move(other.gdn)) {
-      other.qsa.clear();
-      other.gdn.clear();
-    }
-    LoopPassBankStorage& operator=(LoopPassBankStorage&& other) noexcept {
-      if (this != &other) {
-        Free();
-        bank_ctx = other.bank_ctx;
-        qsa = std::move(other.qsa);
-        gdn = std::move(other.gdn);
-        other.qsa.clear();
-        other.gdn.clear();
-      }
-      return *this;
-    }
-    ~LoopPassBankStorage() { Free(); }
-    void Free() {
-      for (const auto& c : qsa)
-        for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool})
-          if (p) HIP_OK_CLEANUP(hipFree(p));
-      for (const auto& g : gdn)
-        for (void* p : {(void*)g.state, (void*)g.hist, (void*)g.pend})
-          if (p) HIP_OK_CLEANUP(hipFree(p));
-      qsa.clear();
-      gdn.clear();
-    }
-    std::vector<DeviceSpan> Spans() const {
-      std::vector<DeviceSpan> spans;
-      for (const auto& c : qsa) {
-        const auto kv_desc = KvqLayoutDesc(c.kv_layout);
-        spans.push_back({c.k, size_t(bank_ctx) * kv_desc.k_pos_bytes});
-        spans.push_back({c.v, size_t(bank_ctx) * kv_desc.v_pos_bytes});
-        spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : bank_ctx) * 128 * sizeof(float)});
-        spans.push_back({c.ik_pool, QsaPoolBytes(bank_ctx, c.pool_bf16)});
-      }
-      const size_t pend_bytes = SequenceState::PendBytes();
-      for (const auto& g : gdn) {
-        spans.push_back({g.state, kGdnStateBytes});
-        spans.push_back({g.hist, kGdnHistBytes});
-        spans.push_back({g.pend, pend_bytes});
-      }
-      return spans;
-    }
-  };
   std::vector<LoopPassBankStorage> loop_banks_;
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   SequenceState* sequence_ = nullptr;
@@ -4355,7 +4348,14 @@ class Engine {
   size_t xh_capacity_, partial_capacity_, partial_plan_floats_ = 0;  // floats; the plan size is the old partial size
   // Budget: 1 GiB and 16 entries, or one oversized custom plan. Keyed by {rows, h_fp16} so
   // --ablate-mode request keeps FP16 residual plans for stock prompts and FP32 plans for ablated prompts.
-  std::map<std::pair<int, bool>, std::pair<uint64_t, std::unique_ptr<PrefillPlans>>> prefill_plans_;
+  // The split adds the lane, because a plan bakes the lane's H and post addresses (0 when integrated).
+  struct PrefillPlanKey {
+    int rows;
+    bool h_fp16;
+    int lane = 0;
+    auto operator<=>(const PrefillPlanKey&) const = default;
+  };
+  std::map<PrefillPlanKey, std::pair<uint64_t, std::unique_ptr<PrefillPlans>>> prefill_plans_;
   size_t prefill_plan_bytes_ = 0;
   float* dump_pack_ = nullptr;  // --dump staging for strided bulk H; debug only, never freed
   size_t dump_pack_floats_ = 0;
@@ -5044,6 +5044,8 @@ class Engine {
 
 #include "runtime/prefill_engine.inc"
 
+#include "runtime/split_engine.inc"
+
 std::vector<int> ParseIds(const std::string& s) {
   std::vector<int> v;
   std::stringstream ss(s);
@@ -5065,6 +5067,7 @@ void CopyRows(Engine& e, float* dst, int dst_row, int r0, int n) {
                         sizeof(float) * kWide * n, hipMemcpyDeviceToDevice, 0));
 }
 
+#include "runtime/split_mono.h"
 #include "runtime/conversation_snapshot.h"
 #include "runtime/slot_checkpoint_io.h"
 #include "runtime/decode_policy.h"

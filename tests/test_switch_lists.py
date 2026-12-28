@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 """The hand-kept switch lists in tools/ and rust/ match the registry engine/switches.h."""
 import re
 from pathlib import Path
@@ -55,6 +56,14 @@ class SwitchListTests(unittest.TestCase):
         name = 'CRUCIBLE_NEMO_TRUNK'
         for module in (g, bgr):
             self.assertEqual(module.runtime_environment({name: '/model/sidecar'})[name], 'set')
+            self.assertIsNone(module.runtime_environment({})[name])
+        self.assertNotIn(name, g.CACHE_PUBLIC_KNOBS)
+
+    def test_split_record_has_the_options_without_the_trace_path(self):
+        name = 'CRUCIBLE_SPLIT'
+        for module in (g, bgr):
+            self.assertEqual(module.runtime_environment({name: '1,serial,trace=/tmp/a,b'})[name], '1,serial')
+            self.assertEqual(module.runtime_environment({name: 'loopback'})[name], 'loopback')
             self.assertIsNone(module.runtime_environment({})[name])
         self.assertNotIn(name, g.CACHE_PUBLIC_KNOBS)
 

@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 """Module map and include rules for engine/ and kernels/.
 
 tools/layout_map.tsv gives every engine and kernel file one module and one
@@ -24,6 +25,7 @@ SOURCE_SUFFIXES = ('.h', '.hpp', '.hip', '.inc', '.cpp', '.cc', '.c', '.cuh')
 RANKS = {
     'gfx1151': 0,
     'exl3': 1, 'exl3/kernels': 1,
+    'split': 1,  # two-device split: runtime and hops, no model
     'layers': 2, 'layers/kernels': 2,
     'model/flashnext': 3,
     'model/inkling2': 3,

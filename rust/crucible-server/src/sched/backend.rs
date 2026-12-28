@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! server/backend.py: the parts of EngineBackend that both workers share: the engine environment and command line,
 //! the ready event, the job payload of submit, the client event delivery, the turn stamps, the engine reads and
 //! close(). The batch worker (batch.rs) and the serial worker (serial.rs) build on these.
@@ -62,7 +63,7 @@ pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 57] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 60] = [
     "CRUCIBLE_ABLATE",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
@@ -72,6 +73,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 57] = [
     "CRUCIBLE_EXACT",
     "CRUCIBLE_EXACT_RESUME",
     "CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF",
+    "CRUCIBLE_FN_LOAD",
     "CRUCIBLE_FUSE",
     "CRUCIBLE_GDN_STATE_BF16",
     "CRUCIBLE_GDN_VERIFY",
@@ -86,6 +88,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 57] = [
     "CRUCIBLE_MOE_B128",
     "CRUCIBLE_MOE_TOP_K",
     "CRUCIBLE_MTP_SIDECAR",
+    "CRUCIBLE_NEMO_LOAD",
     "CRUCIBLE_NEMO_REUSE_REPLY",
     "CRUCIBLE_NEMO_TRUNK",
     "CRUCIBLE_PACKED_ROWS",
@@ -113,6 +116,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 57] = [
     "CRUCIBLE_SERVE_PROFILE",
     "CRUCIBLE_SPEC_SPAN",
     "CRUCIBLE_SPEC_STATS",
+    "CRUCIBLE_SPLIT",
     "CRUCIBLE_STATE_CACHE",
     "CRUCIBLE_STATIC_CACHE",
     "CRUCIBLE_TUNE_ROWS",

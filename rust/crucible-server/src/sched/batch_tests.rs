@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Unit tests of the batch worker on a scripted engine (the object.__new__(BatchedEngineBackend) tests of
 //! server/tests/test_batch_backend.py, test_batch_scheduler.py, test_sched_l2.py, test_spec_span_server.py and
 //! test_ready_model.py). Each test names the Python test that it mirrors.
@@ -7,7 +8,7 @@ use super::batch_backend::{plan, BatchOptions, ReadyCheck};
 use super::error::SchedError;
 use super::job::SchedJob;
 use super::lines::int_of;
-use super::scheduler::{choose, Action, PendingPrefill, ENCODER_SLICES_MAX, ENCODER_SLICE_BAND};
+use super::scheduler::{choose, interleave_passes, Action, PendingPrefill, ENCODER_SLICES_MAX, ENCODER_SLICE_BAND};
 use super::sync::lock;
 use super::testkit::*;
 use crucible_chat::{Dict, Value};
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 mod fairness_model;
 mod implicit_constraint_tests;
+mod split_sched_tests;
 mod state_order_tests;
 
 fn err_is_runtime<T>(r: Result<T, SchedError>) -> bool {
@@ -2313,6 +2315,127 @@ fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
     assert!(matches!(s2.batch.schedule(), Err(SchedError::Protocol(_))));
 }
 
+/// An engine with three prompt lanes and prompts of these rows (IDs from 1), all opened.
+fn lane_backend(prompts: &[i64]) -> Scripted {
+    let lives: Vec<(u64, i64, i64)> = prompts.iter().zip(1..).map(|(rows, id)| (id, *rows, 100)).collect();
+    let mut s = backend_with(&lives);
+    s.batch.streams = 8;
+    s.batch.prefill_batch_op = true;
+    s.batch.prefill_lane_batch = 3;
+    for (id, _, _) in lives {
+        open_scripted(&mut s, id, 0);
+    }
+    s
+}
+
+#[test]
+fn lane_batch_takes_one_long_prompt_for_each_lane() {
+    let mut s = lane_backend(&[3000, 1024, 1025, 4097, 4096, 2000]);
+    let pending = s.batch.pending_prefills();
+    // The target, then the shortest prompts of 1,025 rows to one chunk.
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), Some((vec![1, 3, 6], vec![])));
+    for target in [2, 4] {
+        assert_eq!(s.batch.lane_batch_candidates(target, &pending).unwrap(), None, "{target}");
+    }
+    // Restored rows, a finished chunk, a cancelled job and breakpoints keep a prompt alone.
+    s.batch.active[&3].restored = true;
+    s.batch.active[&6].prefilled = 64;
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), Some((vec![1, 5], vec![])));
+    s.batch.active[&5].job.cancel_job();
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), None);
+    // An engine that does not announce lanes, or no batch op.
+    let mut s = lane_backend(&[3000, 3000]);
+    let pending = s.batch.pending_prefills();
+    assert!(s.batch.lane_batch_candidates(1, &pending).unwrap().is_some());
+    s.batch.prefill_lane_batch = 0;
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), None);
+    s.batch.prefill_lane_batch = 3;
+    s.batch.prefill_batch_op = false;
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), None);
+    let mut s = lane_backend(&[3000]);
+    let mut payload = d(&format!(r#"{{"ids": {}, "max_tokens": 100}}"#, range_ids(3000)));
+    payload.insert("cache_breakpoints".into(), Value::List(vec![Value::Int(512)]));
+    s.batch.active.insert(2, live(job_with(payload, 77)));
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), None);
+}
+
+#[test]
+fn lane_batch_never_holds_back_a_ready_decoder() {
+    let mut s = lane_backend(&[3000, 3000, 40]);
+    let pending = s.batch.pending_prefills();
+    s.batch.active.get_mut(&3).expect("decoder").ready = true;
+    s.batch.spec_span = 4;
+    let candidates = s.batch.lane_batch_candidates(1, &pending).unwrap();
+    assert_eq!(candidates, Some((vec![1, 2], vec![3])));
+    // The queue has room for the passes of one launch, not of LANE_BATCH_LAUNCHES.
+    let launch = s.batch.pass_event_budget() * interleave_passes(s.batch.prefill_interleave, s.batch.model_layers);
+    let queue = &s.batch.active[&3].job.events;
+    while queue.qsize() + launch < queue.maxsize() {
+        queue.put_nowait(token(3, 3, 7)).unwrap();
+    }
+    assert_eq!(s.batch.interleave_decoders(1, 6000).unwrap(), vec![3]);
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), None);
+    s.batch.prefill_interleave = 0;
+    assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap(), None);
+}
+
+#[test]
+fn lane_batch_command_decodes_between_the_layers_and_survives_a_paused_prompt() {
+    let mut s = lane_backend(&[3000, 2000, 2500, 40]);
+    let decoder = s.batch.active.get_mut(&4).expect("decoder");
+    decoder.ready = true;
+    let part = || v(r#"{"event":"batch_part","op":"verify_step","pass_rows":1}"#);
+    let paused = |id: u64| v(&format!(r#"{{"event":"paused","request_id":{id},"slot_generation":{id}}}"#));
+    s.link.push([token(4, 4, 5), part(), token(4, 4, 6), paused(3), part()]);
+    s.link.push([token(1, 1, 5), token(2, 2, 6), batch_end("prefill_batch")]);
+    s.batch.prefill_batch(&[1, 2, 3], &[4]).expect("lane batch");
+    let sent = v(lock(&s.link.sent).last().expect("sent"));
+    let expected = v(r#"{"op":"prefill_batch","request_ids":[1,2,3],"decoders":[4],"every":10}"#);
+    assert_eq!(format!("{sent:?}"), format!("{expected:?}"));
+    assert_eq!(s.batch.active[&4].count, 2);
+    assert!(s.batch.active[&1].ready && s.batch.active[&2].ready);
+    assert_eq!((s.batch.active[&1].prefilled, s.batch.active[&2].prefilled), (3000, 2000));
+    assert!(!s.batch.active.contains_key(&3));
+    assert_eq!(s.batch.paused.len(), 1);
+
+    // A decoder that finds no page ends alone. A prompt without a token or a pause is still a protocol error.
+    let busy =
+        r#"{"event":"error","request_id":3,"slot_generation":3,"recoverable":true,"error":"kv_pool_busy: full"}"#;
+    for (complete, tokens) in [(true, vec![token(1, 1, 5), token(2, 2, 6)]), (false, vec![token(1, 1, 5)])] {
+        let mut s = lane_backend(&[3000, 2000, 40]);
+        s.batch.active.get_mut(&3).expect("decoder").ready = true;
+        s.link.push([v(busy), part()]);
+        s.link.push(tokens);
+        s.link.push([batch_end("prefill_batch")]);
+        let result = s.batch.prefill_batch(&[1, 2], &[3]);
+        assert_eq!(result.is_ok(), complete);
+        if complete {
+            assert!(!s.batch.active.contains_key(&3) && s.batch.active[&1].ready && s.batch.active[&2].ready);
+        }
+    }
+}
+
+#[test]
+fn schedule_prefers_a_lane_batch_and_sends_the_old_command_without_lanes() {
+    for (lanes, op) in [(3, "prefill_batch"), (0, "prefill")] {
+        let mut s = lane_backend(&[3000, 2000]);
+        s.batch.prefill_lane_batch = lanes;
+        s.link.respond(|command| {
+            let op = command.get("op").and_then(Value::as_str).unwrap_or("");
+            let mut events = vec![batch_end(op)];
+            if op == "prefill_batch" {
+                events.splice(0..0, [token(1, 1, 5), token(2, 2, 6)]);
+            }
+            events
+        });
+        assert!(s.batch.schedule().expect("schedule"));
+        let sent = v(lock(&s.link.sent).last().expect("sent"));
+        assert_eq!(sent.get("op").and_then(Value::as_str), Some(op));
+        assert!(sent.get("decoders").is_none() && sent.get("every").is_none());
+    }
+}
+
 #[test]
 fn test_burst_drain_does_not_starve_established_decoder() {
     let mut s = backend_with(&[(1, 384, 100), (2, 384, 100)]);
@@ -4450,5 +4573,405 @@ fn nano_prefill_adapt_is_opt_in_and_sends_the_chunk_rows() {
         let command = command.as_dict().unwrap();
         assert_eq!(int_of(command.get("every")), Some(every), "setting={setting} nano={arch_is_nano}");
         assert_eq!(command.get("rows").and_then(|r| int_of(Some(r))), rows, "setting={setting} nano={arch_is_nano}");
+    }
+}
+
+const PACK: super::batch::PrefillPack =
+    super::batch::PrefillPack { rows: 16_384, contended: 12_288, prompt: 4_095, warm: false };
+
+/// Cold prompts from ID 2 on, and a decoder with ID 1 if `decoder`.
+fn pack_backend(rows: &[i64], decoder: bool) -> Scripted {
+    let mut s = prefill_burst(rows);
+    s.batch.model_layers = 72;
+    s.batch.prefill_rows = Some(2048);
+    s.batch.prefill_batch_rows = Some(2048);
+    s.batch.prefill_interleave = 5;
+    s.batch.interleave_min_rows = 256;
+    s.batch.prefill_pack = Some(PACK);
+    // The decoder needs output room for every pass between the layers.
+    let cap = 32 + s.batch.pass_event_budget() * super::scheduler::interleave_passes(5, 72);
+    let peer = &mut s.batch.active[&1];
+    peer.job = job_with(d(r#"{"ids":[1],"max_tokens":100}"#), cap);
+    if !decoder {
+        s.batch.active.shift_remove(&1);
+    }
+    s
+}
+
+#[test]
+fn packed_pass_needs_all_ready_fields() {
+    use super::batch::PrefillPack;
+    let ready = r#"{"prefill_pack_rows":16384,"prefill_pack_contended":12288,"prefill_pack_prompt":4095}"#;
+    assert_eq!(PrefillPack::from_ready(&v(ready)), Some(PACK));
+    for bad in [
+        "{}",
+        r#"{"prefill_pack_rows":16384,"prefill_pack_prompt":4095}"#,
+        r#"{"prefill_pack_rows":16384,"prefill_pack_contended":32768,"prefill_pack_prompt":4095}"#,
+        r#"{"prefill_pack_rows":16384,"prefill_pack_contended":12288,"prefill_pack_prompt":1024}"#,
+        r#"{"prefill_pack_rows":true,"prefill_pack_contended":12288,"prefill_pack_prompt":4095}"#,
+    ] {
+        assert_eq!(PrefillPack::from_ready(&v(bad)), None, "{bad}");
+    }
+}
+
+#[test]
+fn packed_pass_takes_cold_prompts_up_to_its_budget() {
+    // Rounded to panels: 2,560 + 1,152 + 2,816 + 3,968 + 4,096 = 14,592.
+    let rows = [2509, 1025, 2700, 3900, 4095, 1024, 4096];
+    let mut s = pack_backend(&rows, false);
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 3, 4, 5, 6], vec![])));
+    // A short and a long prompt keep their own paths.
+    assert_eq!(s.batch.pack_candidates(7, &pending).unwrap(), None);
+    assert_eq!(s.batch.pack_candidates(8, &pending).unwrap(), None);
+    // Beside a decoder the budget is smaller, and the decoder goes along.
+    let mut s = pack_backend(&rows, true);
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 3, 4, 5], vec![1])));
+    // Without the fields of ready nothing changes.
+    s.batch.prefill_pack = None;
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), None);
+}
+
+#[test]
+fn one_prompt_packs_only_beside_decoders_that_can_follow() {
+    let mut s = pack_backend(&[2700], false);
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), None);
+    let mut s = pack_backend(&[2700], true);
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2], vec![1])));
+    // Interleaving is off: the decoder would wait for the whole pass.
+    s.batch.prefill_interleave = 0;
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), None);
+    // The rest of a prompt and a restored prompt stay on the ordinary path.
+    s.batch.prefill_interleave = 5;
+    s.batch.active[&2].prefilled = 1000;
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), None);
+}
+
+#[test]
+fn packed_pass_command_publishes_its_decode_passes() {
+    let mut s = pack_backend(&[2509, 1025], true);
+    let cap = 32 + s.batch.pass_event_budget() * super::scheduler::interleave_passes(5, 72);
+    for id in 1..=3 {
+        let (rows, ready) = match id {
+            1 => (10, true),
+            2 => (2509, false),
+            _ => (1025, false),
+        };
+        let payload = d(&format!(r#"{{"ids": {}, "max_tokens": 100}}"#, range_ids(rows)));
+        let mut e = live(job_with(payload, cap));
+        e.generation = id;
+        e.ready = ready;
+        e.stepped = ready;
+        e.count = i64::from(ready) * 2;
+        e.last_step = ready.then_some(0.0);
+        s.batch.active.insert(id, e);
+    }
+    s.link.push([
+        token(1, 1, 10),
+        v(r#"{"event":"batch_part","op":"verify_step","pass_rows":1}"#),
+        token(1, 1, 11),
+        v(r#"{"event":"batch_part","op":"verify_step","pass_rows":1}"#),
+        token(3, 3, 30),
+        token(2, 2, 20),
+        v(r#"{"event":"batch_end","op":"prefill_batch"}"#),
+    ]);
+    assert!(s.batch.schedule().unwrap());
+    assert_eq!(s.batch.active[&1].count, 4);
+    for (id, rows) in [(2, 2509), (3, 1025)] {
+        assert_eq!((s.batch.active[&id].count, s.batch.active[&id].prefilled), (1, rows));
+        assert!(s.batch.active[&id].ready);
+    }
+    let cmd = v(lock(&s.link.sent).last().expect("one command"));
+    assert!(crucible_chat::value::py_eq(
+        &cmd,
+        &v(r#"{"op":"prefill_batch","request_ids":[3,2],"decoders":[1],"every":15}"#)
+    ), "{cmd:?}");
+}
+
+#[test]
+fn first_tokens_of_a_burst_wait_one_packed_pass_for_the_rest() {
+    // The leader of a burst of eight has its first token. The rest gets a full pass without decode passes.
+    let rows = [2523, 2602, 2801, 2795, 2855, 2767, 2839];
+    let mut s = pack_backend(&rows, true);
+    s.batch.active[&1].stepped = false;
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 3, 4, 5, 7], vec![])));
+    // One prompt alone keeps the decoder company, and so does a pair that does not fit into one pass.
+    let mut one = pack_backend(&[2700], true);
+    one.batch.active[&1].stepped = false;
+    let single = one.batch.pending_prefills();
+    assert_eq!(one.batch.pack_candidates(2, &single).unwrap(), Some((vec![2], vec![1])));
+    one.batch.prefill_pack = Some(super::batch::PrefillPack { rows: 5000, contended: 4500, ..PACK });
+    one.batch.active.insert(3, live(job(&format!(r#"{{"ids": {}, "max_tokens": 100}}"#, range_ids(2700)))));
+    let pair = one.batch.pending_prefills();
+    assert_eq!(one.batch.pack_candidates(2, &pair).unwrap(), Some((vec![2], vec![1])));
+    // After a decode step, and after a resume, the client already reads a stream: the decoder goes along.
+    for (stepped, emitted) in [(true, 0), (false, 40)] {
+        s.batch.active[&1].stepped = stepped;
+        s.batch.active[&1].already_emitted = emitted;
+        assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 3, 4, 5], vec![1])));
+    }
+}
+
+#[test]
+fn only_a_new_stream_with_its_first_token_waits_for_a_packed_pass() {
+    let backend = || {
+        let mut s = pack_backend(&[2523, 2602, 2801, 2795, 2855], true);
+        s.batch.active[&1].stepped = false;
+        s
+    };
+    let pack = |s: &mut Scripted| {
+        let pending = s.batch.pending_prefills();
+        s.batch.pack_candidates(2, &pending).unwrap().expect("pass")
+    };
+    let (held, along) = ((vec![2, 3, 4, 5, 6], vec![]), (vec![2, 3, 4, 5], vec![1]));
+    assert_eq!(pack(&mut backend()), held);
+    // The continuation of a think cap opened as a new request: its client already has the thought.
+    let mut s = backend();
+    let cap = s.batch.active[&1].job.events.maxsize();
+    s.batch.active[&1].job = SchedJob::from_parts(crate::sched::job::JobParts {
+        after: Some(job(r#"{"ids":[1],"max_tokens":4}"#)),
+        capacity: cap,
+        ..crate::sched::job::JobParts::new(d(r#"{"ids":[1],"max_tokens":100}"#), 0.0)
+    });
+    assert_eq!(pack(&mut s), along);
+    // The next turn of an agent read only the rows behind its cached prefix.
+    let mut s = backend();
+    let rows = s.batch.active[&1].effective_prompt_len();
+    s.batch.active[&1].initial_prefill_rows = Some(rows - 1);
+    assert_eq!(pack(&mut s), along);
+    s.batch.active[&1].initial_prefill_rows = Some(rows);
+    assert_eq!(pack(&mut s), held);
+    // Its first token is older than the decode bound: other commands ran since then.
+    s.clock.set(0.25);
+    assert_eq!(pack(&mut s), along);
+    // One established stream is enough to keep the decode passes.
+    let mut s = backend();
+    let mut old = s.batch.active[&1].clone();
+    old.job = job_with(d(r#"{"ids":[1],"max_tokens":100}"#), cap);
+    old.stepped = true;
+    s.batch.active.insert(9, old);
+    assert_eq!(pack(&mut s), (vec![2, 3, 4, 5], vec![1, 9]));
+    // A cancelled one does not count, and a cancelled prompt takes no rows.
+    s.batch.active[&9].job.cancel_job();
+    s.batch.active[&3].job.cancel_job();
+    assert_eq!(pack(&mut s), (vec![2, 4, 5, 6], vec![]));
+}
+
+/// A checkpoint inside the prompt, as with thinking off or behind a long system message.
+fn cut_prompt(rows: i64, key: &str, cut: &str) -> LiveRequest {
+    live(job(&format!(r#"{{"ids": {}, "max_tokens": 100, "{key}": {cut}}}"#, range_ids(rows))))
+}
+
+#[test]
+fn nobody_waits_for_prompts_that_the_engine_reads_alone() {
+    let cuts = [("cache_prefix_tokens", "2698"), ("shared_prefix_tokens", "600"), ("cache_breakpoints", "[640]")];
+    for (key, cut) in cuts {
+        // Beside a fresh decoder: the peer with a cut stays out, and a target with a cut takes the decoder along.
+        let mut s = pack_backend(&[2700, 2700, 2700], true);
+        s.batch.active[&1].stepped = false;
+        s.batch.active.insert(3, cut_prompt(2700, key, cut));
+        let pending = s.batch.pending_prefills();
+        assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 4], vec![])), "{key}");
+        assert_eq!(s.batch.pack_candidates(3, &pending).unwrap(), Some((vec![3, 2, 4], vec![1])), "{key}");
+        s.batch.active.insert(4, cut_prompt(2700, key, cut));
+        assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 3, 4], vec![1])), "{key}");
+        // An idle engine starts such a prompt at once.
+        let mut s = pack_backend(&[2700], false);
+        s.batch.free_contexts = vec![4096; 7];
+        s.batch.streams = 8;
+        s.clock.set(0.0);
+        assert!(s.batch.cold_burst_wait().is_some());
+        s.batch.active.insert(2, cut_prompt(2700, key, cut));
+        assert_eq!(s.batch.cold_burst_wait(), None, "{key}");
+    }
+    // A cut at the end of the prompt, or before the rows that are left, is none.
+    let s = pack_backend(&[2700], false);
+    for (cut, prefilled, shares) in [(2700, 0, true), (0, 0, true), (600, 600, true), (601, 600, false)] {
+        let mut entry = cut_prompt(2700, "shared_prefix_tokens", &cut.to_string());
+        entry.prefilled = prefilled;
+        assert_eq!(s.batch.shares_pass(&entry), shares, "{cut} {prefilled}");
+    }
+}
+
+#[test]
+fn a_trickle_of_prompts_holds_each_stream_back_once_at_most() {
+    // Two new prompts wait whenever the engine chooses. No stream may sit out two commands in a row, and a stream that
+    // decoded once may not sit out any.
+    let mut s = pack_backend(&[], false);
+    s.batch.streams = 64;
+    let cap = 32 + s.batch.pass_event_budget() * super::scheduler::interleave_passes(5, 72);
+    let sent = Arc::new(Mutex::new(vec![]));
+    let record = sent.clone();
+    s.batch.command_stub = Some(Box::new(move |cmd, rows| {
+        lock(&record).push((Value::Dict(cmd.clone()), rows));
+        (0.0, 0.0)
+    }));
+    let ids = |cmd: &Value, key: &str| -> Vec<u64> {
+        cmd.get(key).and_then(Value::as_list).into_iter().flatten().filter_map(|v| int_of(Some(v)).map(|id| id as u64)).collect()
+    };
+    let (mut now, mut next, mut skipped, mut held) = (0.0, 1u64, std::collections::HashMap::new(), 0);
+    for _ in 0..40 {
+        while s.batch.active.values().filter(|e| !e.ready).count() < 2 {
+            let payload = d(&format!(r#"{{"ids": {}, "max_tokens": 1000}}"#, range_ids(1100 + next as i64)));
+            let mut entry = live(job_with(payload, cap));
+            entry.admitted_at = now;
+            s.batch.active.insert(next, entry);
+            next += 1;
+        }
+        // Old streams end, so the decoders of a pass stay within its width.
+        while s.batch.active.values().filter(|e| e.ready).count() > 6 {
+            s.batch.active.shift_remove_index(0);
+        }
+        let before = s.batch.ready().unwrap();
+        assert!(s.batch.schedule().unwrap());
+        let (cmd, rows) = lock(&sent).pop().expect("command");
+        let step = rows.is_none();
+        let (prompts, decoders) = match step {
+            true => (vec![], ids(&cmd, "request_ids")),
+            false => (ids(&cmd, "request_ids"), ids(&cmd, "decoders")),
+        };
+        now += if step { 0.03 } else { 0.22 + 0.000_152 * rows.unwrap() as f64 };
+        s.clock.set(now);
+        for id in before {
+            if decoders.contains(&id) {
+                skipped.insert(id, 0);
+                s.batch.active[&id].stepped = true;
+                s.batch.active[&id].last_step = Some(now);
+            } else {
+                assert!(!s.batch.active[&id].stepped, "stream {id} decoded before and waits for {cmd:?}");
+                let count = skipped.entry(id).or_insert(0);
+                *count += 1;
+                held += 1;
+                assert_eq!(*count, 1, "stream {id} waits again for {cmd:?}");
+            }
+        }
+        for id in prompts {
+            let entry = &mut s.batch.active[&id];
+            (entry.ready, entry.count, entry.last_step) = (true, 1, Some(now));
+        }
+    }
+    assert!(next > 20, "the prompts go on: {next}");
+    assert!(held > 0, "the case never happened");
+}
+
+#[test]
+fn a_burst_of_eight_takes_two_packed_passes_then_decodes() {
+    let mut s = pack_backend(&[2523, 2602, 2801, 2795, 2855, 2767, 2839, 2900], false);
+    let sent = Arc::new(Mutex::new(vec![]));
+    let record = sent.clone();
+    s.batch.command_stub = Some(Box::new(move |cmd, _| {
+        lock(&record).push(Value::Dict(cmd.clone()));
+        (0.0, 2.4)
+    }));
+    for (ids, at) in [(vec![2, 3, 4, 5, 7], 2.4), (vec![8, 6, 9], 4.1)] {
+        assert!(s.batch.schedule().expect("packed pass"));
+        let cmd = lock(&sent).pop().expect("command");
+        let want = v(&format!(r#"{{"op":"prefill_batch","request_ids":{ids:?}}}"#));
+        assert!(crucible_chat::value::py_eq(&cmd, &want), "{cmd:?}");
+        s.clock.set(at);
+        for id in ids {
+            let entry = &mut s.batch.active[&id];
+            (entry.ready, entry.count, entry.last_step) = (true, 1, Some(at));
+        }
+    }
+    assert!(s.batch.schedule().expect("decode"));
+    let cmd = lock(&sent).pop().expect("command");
+    assert!(crucible_chat::value::py_eq(cmd.get("request_ids").expect("decoders"), &v("[2,3,4,5,6,7,8,9]")), "{cmd:?}");
+}
+
+#[test]
+fn packed_pass_takes_warm_prompts_only_if_the_engine_says_so() {
+    let ready = r#"{"prefill_pack_rows":16384,"prefill_pack_contended":12288,"prefill_pack_prompt":4095,"prefill_pack_warm":true}"#;
+    let warm = super::batch::PrefillPack::from_ready(&v(ready)).expect("pack");
+    assert_eq!(warm, super::batch::PrefillPack { warm: true, ..PACK });
+    let mut s = pack_backend(&[9000, 9000, 9000, 2700], false);
+    for (id, cached) in [(2, 7000), (3, 6400), (4, 8500)] {
+        s.batch.active[&id].prefilled = cached;
+        s.batch.active[&id].restored = true;
+    }
+    let pending = s.batch.pending_prefills();
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), None);
+    s.batch.prefill_pack = Some(warm);
+    // 2,000 and 2,600 rows are left. The 500 rows of the third prompt keep their own path.
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 3, 5], vec![])));
+    assert_eq!(s.batch.pack_candidates(4, &pending).unwrap(), None);
+    // Other prompts wait for a part of this one.
+    s.batch.active[&3].prefix_cut = 8192;
+    assert_eq!(s.batch.pack_candidates(2, &pending).unwrap(), Some((vec![2, 5], vec![])));
+    // Lane batch and short batch never take a warm prompt.
+    s.batch.prefill_lane_batch = 3;
+    assert_eq!(s.batch.lane_batch_candidates(2, &pending).unwrap(), None);
+    assert!(s.batch.prefill_batch_candidates(4, &pending).unwrap().is_empty());
+}
+
+#[test]
+fn an_idle_engine_gathers_packable_prompts_for_a_moment() {
+    let near = |left: Option<f64>, want: f64| assert!((left.expect("wait") - want).abs() < 1e-9, "{left:?} {want}");
+    let mut s = pack_backend(&[2700, 2700, 2700], false);
+    s.batch.free_contexts = vec![4096; 5];
+    s.batch.streams = 8;
+    s.clock.set(0.0);
+    let later: Vec<_> = [3, 4].iter().map(|id| s.batch.active.shift_remove(id).expect("peer")).collect();
+    // A prompt that comes alone waits 8 ms, once.
+    near(s.batch.cold_burst_wait(), 0.008);
+    s.clock.set(0.008);
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    // Each arrival extends the wait, up to 30 ms after the first.
+    s.clock.set(0.007);
+    for (id, (mut entry, at)) in (3u64..).zip(later.into_iter().zip([0.007, 0.025])) {
+        s.clock.set(at);
+        entry.admitted_at = at;
+        s.batch.active.insert(id, entry);
+        near(s.batch.cold_burst_wait(), if id == 3 { 0.008 } else { 0.005 });
+    }
+    // No wait beside a decoder, for a prompt that cannot share a pass, without a free slot, or in a full pass.
+    s.batch.active[&3].ready = true;
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.batch.active[&3].ready = false;
+    s.batch.active[&3].restored = true;
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.batch.active[&3].restored = false;
+    let free = std::mem::take(&mut s.batch.free_contexts);
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    s.batch.free_contexts = free;
+    s.batch.prefill_pack = Some(super::batch::PrefillPack { rows: 9000, contended: 8192, ..PACK });
+    assert_eq!(s.batch.cold_burst_wait(), None);
+    // An engine without packed passes does not wait.
+    s.batch.prefill_pack = None;
+    assert_eq!(s.batch.cold_burst_wait(), None);
+}
+
+#[test]
+fn an_engine_never_enters_the_batch_path_of_another_family() {
+    // (fields of ready, the prompts of the packed pass, the prompts of the lane batch, the command)
+    let pack = r#""prefill_pack_rows":16384,"prefill_pack_contended":12288,"prefill_pack_prompt":4095"#;
+    let lanes = r#""prefill_lane_batch":3"#;
+    for (fields, packed, laned, op) in [
+        (pack, true, false, "prefill_batch"),
+        (lanes, false, true, "prefill_batch"),
+        (r#""prefill_batch_rows":2048"#, false, false, "prefill"),
+    ] {
+        let ready = v(&format!("{{{fields}}}"));
+        let mut s = lane_backend(&[3000, 2000]);
+        s.batch.prefill_pack = super::batch::PrefillPack::from_ready(&ready);
+        s.batch.prefill_lane_batch = if laned { 3 } else { 0 };
+        let pending = s.batch.pending_prefills();
+        assert_eq!(s.batch.pack_candidates(1, &pending).unwrap().is_some(), packed, "{fields}");
+        assert_eq!(s.batch.lane_batch_candidates(1, &pending).unwrap().is_some(), laned, "{fields}");
+        s.link.respond(|command| {
+            let op = command.get("op").and_then(Value::as_str).unwrap_or("");
+            let mut events = vec![batch_end(op)];
+            if op == "prefill_batch" {
+                events.splice(0..0, [token(1, 1, 5), token(2, 2, 6)]);
+            }
+            events
+        });
+        assert!(s.batch.schedule().expect("schedule"));
+        let sent = v(lock(&s.link.sent).last().expect("sent"));
+        assert_eq!(sent.get("op").and_then(Value::as_str), Some(op), "{fields}");
     }
 }

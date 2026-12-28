@@ -4,6 +4,7 @@ These documents are part of the public source tree.
 
 | Document | Content |
 |---|---|
+| [SPLIT.md](SPLIT.md) | This fork: one model on the integrated GPU and a Radeon RX 7900 XTX, all settings, measured numbers, limits |
 | [QUICKSTART.md](QUICKSTART.md) | One-command install, interactive setup, host checks, and systemd service |
 | [models/nemochonk.md](models/nemochonk.md) | Run NemoChonk Nano (Mistral 5 Nano): install, serve, `-prime`, `--ablate`, `full-k54`, `--dflash`, and `--dflash-tree` |
 | [models/qwen4.md](models/qwen4.md) | Run Qwen 4 35B-A3B: packs, serve, `-prime`, and optional sidecars |
@@ -66,3 +67,5 @@ Each module also has a charter `README.md` in its directory.
 Only the named packs and gfx1151 are qualified. The server has no TLS and no tenant isolation, and one key is the only access control. The conversation
 cache is opt-in and sits in host memory unless the disk tier is on. Generated tool arguments can be invalid: the server reports the
 error and never runs a tool. A long-context timing is not a quality test.
+
+<!-- Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md. -->

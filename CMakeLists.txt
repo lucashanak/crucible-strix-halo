@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 cmake_minimum_required(VERSION 3.22)
 project(crucible LANGUAGES CXX ASM)
 
@@ -10,7 +11,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(ROCM_PATH "/opt/rocm" CACHE PATH "ROCm installation root")
+# One architecture, or a comma list for a code object bundle: the two-device split needs gfx1151,gfx1100.
 set(GPU_ARCH "gfx1151" CACHE STRING "Target AMDGPU offload architecture")
+string(REPLACE ";" "," GPU_ARCH "${GPU_ARCH}")
 set(HIPCC "${ROCM_PATH}/bin/hipcc" CACHE FILEPATH "Path to hipcc driver")
 set(CRUCIBLE_HIP_FLAGS "-O3" CACHE STRING "Optimization flags for HIP TUs")
 option(QWEN4_MODEL_TARGET "Compile engine TUs with Qwen4-35B-A3B geometry and native FP8/BF16 kernels" OFF)
@@ -581,6 +584,14 @@ foreach(_spec IN LISTS CRUCIBLE_CORE_KERNEL_TU_SPECS)
   add_hip_tu("crucible_${_stem}" "${_src}" "${_var}")
   list(APPEND CRUCIBLE_KERNEL_TU_OBJS "${${_var}}")
 endforeach()
+
+# Two-device split (engine/split): hop kernels and runtime. Flash-Next takes the object through CRUCIBLE_KERNEL_TU_OBJS,
+# which reaches the engine library and the smoke binary; Nemochonk through NEMO_SPLIT_OBJS. Qwen4 has no split.
+add_hip_tu(crucible_split engine/split/split.hip SPLIT_OBJ)
+if(NOT QWEN4_MODEL_TARGET)
+  list(APPEND CRUCIBLE_KERNEL_TU_OBJS ${SPLIT_OBJ})
+  include("${CMAKE_SOURCE_DIR}/cmake/split_flashnext_tus.cmake" OPTIONAL)
+endif()
 # The engine core: engine/engine.hip with the C ABI backend (Pillar 2), the CLI entry renamed to CrucibleCliMain.
 add_hip_tu(crucible_engine_ffi engine/ffi/engine_ffi.hip ENGINE_CORE_OBJ)
 
@@ -1269,18 +1280,24 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
 
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
 add_hip_tu(nemochonk_dflash2 engine/model/nemochonk/dflash2_kernels.hip NEMO_DFLASH2)
+# Every binary with a TU that includes forward.h links these as well.
+add_hip_tu(crucible_nemochonk_split_hot engine/model/nemochonk/split_hot.hip NEMO_SPLIT_HOT_OBJ)
+set(NEMO_SPLIT_OBJS ${SPLIT_OBJ} "${NEMO_SPLIT_HOT_OBJ}")
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
 foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather native_tile)
   set(obj "")
   if(op STREQUAL "parity")
-    set(obj ${NEMO_OBJECTS} "${NEMO_DFLASH2}")
+    set(obj ${NEMO_OBJECTS} "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS})
     add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
   elseif(op STREQUAL "g64" OR op STREQUAL "batch_decode" OR op STREQUAL "routed_grouped_moe" OR op STREQUAL "sparse_w2")
+    if(op STREQUAL "routed_grouped_moe")
+      set(obj ${NEMO_SPLIT_OBJS})
+    endif()
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/kernel_${op}.hip test_obj)
   else()
     if(op STREQUAL "tree" OR op STREQUAL "kld")
-      set(obj "${NEMO_DFLASH2}")
+      set(obj "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS})
     endif()
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
   endif()
@@ -1303,8 +1320,8 @@ set(NEMO_KLD_LONG "${CMAKE_BINARY_DIR}/bin/nemochonk_kld_long_gpu")
 add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-          "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
-  DEPENDS "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
+          "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
+  DEPENDS "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} VERBATIM)
 add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
 add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
 target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
@@ -1332,12 +1349,12 @@ foreach(tool IN ITEMS capture encode)
   add_custom_command(OUTPUT "${bin}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
     COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-            "${trunk_obj}" ${CRUCIBLE_LINK_RPATH} -L${ROCM_PATH}/lib -lrocsolver -lrocblas -pthread -o "${bin}"
-    DEPENDS "${trunk_obj}" VERBATIM)
+            "${trunk_obj}" ${NEMO_SPLIT_OBJS} ${CRUCIBLE_LINK_RPATH} -L${ROCM_PATH}/lib -lrocsolver -lrocblas -pthread -o "${bin}"
+    DEPENDS "${trunk_obj}" ${NEMO_SPLIT_OBJS} VERBATIM)
   add_custom_target(${name} DEPENDS "${bin}")
 endforeach()
 # The scalar HIP operators above are parity controls. Only the fused TU and DFlash2 TU run in the plugin.
-set(NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}")
+set(NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS})
 add_hip_tu(nemochonk_dflash2_check tests/nemochonk/test_dflash2_gpu.hip NEMO_DFLASH2_TEST_OBJ)
 set(NEMO_DFLASH2_GPU "${CMAKE_BINARY_DIR}/bin/nemochonk_dflash2_gpu")
 add_custom_command(OUTPUT "${NEMO_DFLASH2_GPU}"
@@ -1632,3 +1649,8 @@ add_custom_command(OUTPUT "${HY4FLASH_E2E_BIN}"
           "${HY4FLASH_E2E_OBJ}" ${CRUCIBLE_LINK_RPATH} -ldl -pthread -o "${HY4FLASH_E2E_BIN}"
   DEPENDS test_hy4flash_e2e_gpu_obj "${HY4FLASH_E2E_OBJ}" VERBATIM)
 add_custom_target(test_hy4flash_e2e_gpu DEPENDS "${HY4FLASH_E2E_BIN}" crucible_plugin_hy4flash)
+
+# Targets of the two-device split, one file per owner.
+include("${CMAKE_SOURCE_DIR}/cmake/split_tests.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/split_nemochonk.cmake" OPTIONAL)
+include("${CMAKE_SOURCE_DIR}/cmake/split_flashnext.cmake" OPTIONAL)

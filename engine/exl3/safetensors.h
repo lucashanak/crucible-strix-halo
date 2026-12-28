@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Bounded safetensors reader for sharded checkpoints (header parse + mmap).
 #pragma once
 
@@ -19,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <new>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -354,6 +356,14 @@ class Checkpoint {
     const auto t = tensors_.find(name);
     if (t == tensors_.end() || t->second.file != it->second) Error(name, "tensor is missing from its shard");
     return t->second;
+  }
+  // The mapping of a loaded shard (its key in TensorInfo::file) and the JSON text of its header.
+  std::span<const uint8_t> Mapping(const std::string& file) const { const auto& m = maps_.at(file); return {m.base, m.size}; }
+  std::string_view HeaderText(const std::string& file) const {
+    const auto& m = maps_.at(file);
+    uint64_t n;
+    std::memcpy(&n, m.base, 8);
+    return {reinterpret_cast<const char*>(m.base + 8), size_t(n)};
   }
   size_t MappedShardCount() const noexcept { return maps_.size(); }
   // Evicts page cache, unmaps every shard mapping, and closes every shard read_fd while retaining parsed

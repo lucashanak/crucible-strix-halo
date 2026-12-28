@@ -18,6 +18,7 @@ The host and device code of the Crucible engine.
 |---:|---|---|
 | 0 | `gfx1151/` | device helpers, WMMA, sync, pinned memory |
 | 1 | `exl3/`, `exl3/kernels/` | the format: linear op, plans, decode kernels |
+| 1 | `split/` | two-device split: runtime, memory, hops between the devices |
 | 2 | `layers/`, `layers/kernels/` | GDN, QSA, HC, MoE route, PLE operators |
 | 3 | `model/flashnext/` | config, weights, tensor names, state layout |
 | 4 | `runtime/` | class `Engine` parts, decode, drafts, caches |
@@ -54,3 +55,5 @@ charters are `README.md` in each module directory.
 
 - See the module charters. Durable results go to `docs/<module>/<topic>.md`
   and the module charter links them.
+
+<!-- Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md. -->

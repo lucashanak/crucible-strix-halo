@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Native tokenizer for `crucible-server serve`: ports `server/tokenization.py ModelTokenizer` over `crucible-chat`
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
@@ -1405,7 +1406,12 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Value::Int(0));
         }
         if self.flag("nemochonk") {
-            return Ok(Value::Int(nemochonk_cache_prefix_tokens(ids)));
+            let prefix = nemochonk_cache_prefix_tokens(ids);
+            return Ok(Value::Int(if super::nemochonk::split_active() {
+                split_cache_prefix(prefix, ids.len() as i64)
+            } else {
+                prefix
+            }));
         }
         let mut prefix = self.encode_chat_ids(request, false, None)?;
         if !request.images.is_empty() {
@@ -1429,7 +1435,8 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Value::Int(0));
         }
         if self.flag("nemochonk") {
-            return Ok(Value::Int(nemochonk_shared_prefix_tokens(ids)));
+            let shared = nemochonk_shared_prefix_tokens(ids);
+            return Ok(Value::Int(if super::nemochonk::split_active() { split_shared_prefix(shared) } else { shared }));
         }
         let mut probe: Vec<Value> = Vec::new();
         if let Some(first) = request.messages.first() {
@@ -1642,6 +1649,21 @@ fn tokenizer_of(call: &Call<NativeObj>) -> R<NativeTokenizer> {
 
 #[cfg(test)]
 mod stream_properties;
+
+/// The two-device split packs cold prompts into one pass. The head of the chat template alone (a dozen tokens) saves
+/// nothing, but its checkpoint would make every prompt a warm one, which reads alone.
+fn split_shared_prefix(shared: i64) -> i64 {
+    if shared < SPLIT_MIN_SHARED_PREFIX { 0 } else { shared }
+}
+const SPLIT_MIN_SHARED_PREFIX: i64 = 512;
+
+/// With thinking off a prompt ends with an empty [THINK][/THINK] pair, and its history ends before the pair. A cut there
+/// makes the engine read each prompt alone, and the pair in a pass of its own. A prompt that fits a packed pass keeps no
+/// cut: the engine saves the state after the last full page (64 tokens) in the same pass, and the next turn reads at most
+/// 63 rows more. The pair must lie behind that page, or the next turn could not use the saved state.
+fn split_cache_prefix(prefix: i64, len: i64) -> i64 {
+    if (1025..=4095).contains(&len) && len / 64 * 64 <= prefix { len } else { prefix }
+}
 
 fn nemochonk_shared_prefix_tokens(ids: &[i64]) -> i64 {
     // The first [INST] follows the system, tools and model settings. Text IDs start at 1000.
@@ -2157,7 +2179,13 @@ mod tests {
 
         // Edge cases: no [INST] marker, and prompt shorter than 2 tokens.
         assert_eq!(nemochonk_shared_prefix_tokens(&[1, 1001]), 0);
+        assert_eq!([0, 13, 511, 512, 9000].map(split_shared_prefix), [0, 0, 0, 512, 9000]);
         assert_eq!(nemochonk_cache_prefix_tokens(&[think]), 1);
+        // 2,560 is a full page: one or no row of the pair lies behind it at 2,561 and 2,560.
+        for (len, cut) in [(1024, 1022), (1026, 1026), (2560, 2558), (2561, 2559), (2562, 2562), (4095, 4095), (4096, 4094)] {
+            assert_eq!(split_cache_prefix(len - 2, len), cut, "{len}");
+            assert_eq!(split_cache_prefix(len, len), len);
+        }
     }
 
     #[test]

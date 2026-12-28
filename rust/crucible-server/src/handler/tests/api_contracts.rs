@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Regression tests for v0.58.0 OpenAI and Anthropic API contracts (DISC-01..06, ANTHROPIC-03..06).
 use super::jobs::{turn, Jobs, Submissions};
 use super::*;
@@ -231,8 +232,8 @@ fn anthropic04_unstructured_engine_skips_grammar_checks_on_strict_tools() {
 fn anthropic06_count_tokens_aligns_validation_with_messages() {
     let base = r#""model":"crucible","messages":[{"role":"user","content":"hello"}]"#;
 
-    // 1. container and context_management are refused just like /v1/messages.
-    for field in ["container", "context_management"] {
+    // 1. container and mcp_servers are refused just like /v1/messages.
+    for field in ["container", "mcp_servers"] {
         let body = json(&format!(r#"{{{base},"{field}":{{}}}}"#));
         let trace = post(COUNT_TOKENS_PATH, &body, true, &[]);
         assert_eq!(trace.status, [400], "count_tokens must refuse {field}");

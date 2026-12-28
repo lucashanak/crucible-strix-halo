@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Which CRUCIBLE_* switches are part of a state's identity.
 //
 // A switch of kind kNumerics, kLayout or kProfile changes state bytes or the state layout on purpose: it stays in the
@@ -23,6 +24,7 @@ inline constexpr StateSwitchRule kStateSwitchRules[] = {
   {"CRUCIBLE_DRAFT_HEAD", true, "a coarse head chooses the draft tokens; the MTP rows of drafted positions can stay in a saved tail; no gate shows otherwise"},
   {"CRUCIBLE_EXACT_RESUME", true, "chooses the rows where a prefill resumes from a checkpoint; a resumed prefill is not always byte equal to a cold one, so it decides which bytes a state holds"},
   {"CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF", true, "enables experimental Qwen4 pro confidence readout and mixed-route sibling forks outside exact mode; kept in state identity until a state-equality gate confirms equal saved-state bytes"},
+  {"CRUCIBLE_FN_LOAD", false, "how the Flash-Next weights are read from disk (fast, threads, receipt, mirror); the loaded bytes are checked and equal, so no stored state can depend on it"},
   {"CRUCIBLE_FUSE", false, "row policy fuse level, a bitwise speed A/B (registry kind kExactSpeed); the gate arm neutral sets 0"},
   {"CRUCIBLE_GDN_VERIFY", false, "GDN verify core in one launch, bitwise equal to GdnKernel; the gate arm neutral sets 4"},
   {"CRUCIBLE_INTERLEAVE_CHECK", false, "appends token IDs and prompt hashes to a file; reads only"},
@@ -31,6 +33,7 @@ inline constexpr StateSwitchRule kStateSwitchRules[] = {
   {"CRUCIBLE_LOOKAHEAD_MIB", false, "prefetch size of the row policy; schedule only"},
   {"CRUCIBLE_MOE_B128", false, "decode expert body variants, bitwise to the v0 body (registry kind kExactSpeed); the gate arm neutral sets 0"},
   {"CRUCIBLE_MTP_SIDECAR", true, "other head file; the MTP rows are in the state, and StateDiskSettings hashes the file content"},
+  {"CRUCIBLE_NEMO_LOAD", false, "how the Nano weights are read from disk (fast, threads, receipt, mirror); the loaded bytes are checked and equal, so no stored state can depend on it"},
   {"CRUCIBLE_PACKED_ROWS", false, "rows of a packed verify pass; per-row results do not depend on the row grouping (batch invariance); the gate arm neutral sets 8"},
   {"CRUCIBLE_PERSISTENT_DECODE", true, "fuses R=1 Qwen4 int8 HC dots+mix into one 32-WG resident persistent kernel; bitwise equal in CPU ref, kept in state identity until the GPU state-equality gate confirms equal saved-state bytes"},
   {"CRUCIBLE_PFBENCH_PASSES", false, "timing passes of pfbench; the serve path never reads it"},

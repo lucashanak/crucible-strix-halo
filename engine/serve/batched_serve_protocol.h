@@ -1,7 +1,9 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Commands are synchronous. One frontend worker owns all request state changes.
 #pragma once
 #include "../gfx1151/limits.h"
 #include "../runtime/kv_pool_release.h"
+#include "prefill_batch_fields.h"
 #include "serve_protocol.h"
 #include <optional>
 
@@ -13,8 +15,9 @@ struct BatchedServeCommand {
   std::string ticket;  // Private queue control. Never echo or log.
   uint64_t request_id = 0;
   std::vector<uint64_t> request_ids;
+  std::vector<uint64_t> decoders;  // prefill_batch: the requests that decode between the layers of a lane batch
   std::optional<ServeRequest> request;
-  int every = 0;  // interleaved prefill: a verify pass for request_ids after every `every` layers of the chunk
+  int every = 0;  // interleaved prefill: a verify pass for request_ids (prefill) or decoders after every `every` layers of the chunk
   // W1: the request's tenant field was bad. `request` is then empty: an open is refused (recoverable), a
   // stage reads nothing. The text is ServeTenantError's fixed message.
   std::optional<std::string> refusal;
@@ -84,11 +87,12 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
       if (children < 1 || children > uint64_t(kMaxForkChildren))
         throw std::runtime_error("fork_children must be 1 to 15");
       command.fork.children = int(children);
-    } else if (key == "request_ids") {
+    } else if (key == "request_ids" || key == "decoders") {
+      auto& ids = key == "decoders" ? command.decoders : command.request_ids;
       scanner.Expect('[');
       while (!scanner.Peek(']')) {
-        if (command.request_ids.size() >= kMaxStreams) throw std::runtime_error("batch command exceeds sixteen rows");
-        command.request_ids.push_back(scanner.Uint());
+        if (ids.size() >= kMaxStreams) throw std::runtime_error("batch command exceeds sixteen rows");
+        ids.push_back(scanner.Uint());
         scanner.Separator(']');
       }
       scanner.Expect(']');
@@ -110,6 +114,7 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     const bool lift = fields == std::set<std::string>{"op", "request_id"};
     if (!command.request_id || (!lift && fields != std::set<std::string>{"op", "request_id", "request"}))
       throw std::runtime_error("append requires a positive request_id and takes only a request");
+  } else if (InterleavedPrefillBatch(command.op, fields, command.request_ids, command.decoders, command.every)) {
   } else if (command.op == "step" || command.op == "verify_step" || command.op == "prefill_batch") {
     const auto& ids = command.request_ids;
     if (fields != std::set<std::string>{"op", "request_ids"} || ids.empty() ||

@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Keep startup validation independent from device allocation.
 #pragma once
 #include "serve_settings.h"
@@ -25,6 +26,7 @@ struct BatchedServeSettings {
   // With session replay: in-slot checkpoints at a turn's start, last chunk boundary and prompt end
   // (slot_checkpoints.h). A turn that leaves the previous output resumes there. 0 turns them off (the A/B gate).
   bool slot_checkpoints=true;
+  bool slot_checkpoints_set=false;  // given on the command line; the two-device split has another default
   bool vision=false;          // load the vision tower and accept request images
   // A cache state that no later request used leaves first and is never a protected resume point (speed only).
   bool cache_probation=true;
@@ -124,6 +126,7 @@ inline void ApplyBatchedServeOption(std::string_view key, std::string_view value
     const auto parsed=TryParseBinaryBatchOption(value);
     if (!parsed) throw std::invalid_argument("slot-checkpoints must be 0 or 1");
     result.slot_checkpoints=*parsed;
+    result.slot_checkpoints_set=true;
   }
   else if (key=="--cache-probation") {
     const auto parsed=TryParseBinaryBatchOption(value);

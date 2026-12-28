@@ -1,3 +1,4 @@
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 """Include direction and file ownership for engine/ and kernels/.
 
 Rules (tools/layout.py): includes go down only (gfx1151 < exl3 < layers <
@@ -31,7 +32,7 @@ BASELINE = frozenset({
 })
 
 # Top-level directories with a charter. kernels/ leaves with the layout move.
-TOP_LEVEL = {'bench', 'deploy', 'docs', 'engine', 'ref', 'rust',
+TOP_LEVEL = {'bench', 'cmake', 'deploy', 'docs', 'engine', 'ref', 'rust',
              'tests', 'third_party', 'tools', 'training'} | ({'kernels'} if (layout.ROOT / 'kernels').is_dir() else set())
 
 HOW_TO_FIX = (

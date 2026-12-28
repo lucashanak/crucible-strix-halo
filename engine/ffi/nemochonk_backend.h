@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 #include "nemochonk_cache.h"
 #include "nemochonk_prompt_fifo.h"
@@ -9,6 +10,7 @@
 #include "../model/nemochonk/final_rows.h"
 #include "../model/nemochonk/dflash2_pack.h"
 #include "../model/nemochonk/schema.h"
+#include "../model/nemochonk/split_plan.h"
 #include "../runtime/ablate_request.h"
 #include "../runtime/constraint_vocab.h"
 #include "../runtime/kv_segment_controller.h"
@@ -20,6 +22,7 @@
 #ifdef __HIPCC__
 #include "../runtime/batch_admission.h"
 #include "../model/nemochonk/weights.h"
+#include "../split/split.h"
 #endif
 #include <algorithm>
 #include <array>
@@ -47,6 +50,20 @@ inline bool FitsSession(uint64_t extra, int cache_mib, uint64_t host, uint64_t d
   const uint64_t cache=uint64_t(cache_mib)<<20;
   return cache_mib>=0 && host>=cache && device>=extra && FitsNano(extra,host-cache,reserve_mib);
 }
+
+#ifdef __HIPCC__
+// nemochonk_backend.cc. Refuses a session that does not fit in unified memory and sizes its K/V pool. `need`: the device
+// memory of the slots beside the pool.
+void PlanUmaSession(const ffi::SessionConfig&, int cap, uint64_t need, int reserve_mib, NemoPagedOptions&);
+// The two-device split (CRUCIBLE_SPLIT). Declared before the network, so the runtime outlives it.
+struct NemoSplit {
+  explicit NemoSplit(const ffi::LoadConfig&);  // refuses, before the load, what the split does not support
+  // PlanUmaSession for two devices. The pool gets a fixed size.
+  void PlanSession(const ffi::SessionConfig&, int context, int cap, bool rebase, NemoPagedOptions&) const;
+  std::unique_ptr<split::Runtime> runtime;  // null: integrated
+  SplitLoad load;
+};
+#endif
 
 class NemoSession final : public ffi::SessionBackend {
   using Clock = std::chrono::steady_clock;
@@ -173,8 +190,8 @@ class NemoSession final : public ffi::SessionBackend {
   using KvController = KvSegmentController<SegmentOps, NemoPromptFifo, OffGridCheckpoint>;
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
-              ConstraintFactory constraints={}, NemoPagedOptions paged_opts={})
-      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft),
+              ConstraintFactory constraints={}, NemoPagedOptions paged_opts={}, bool native_routes=false)
+      : model_(model), native_routes_(native_routes), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft),
         cache_budget_bytes_(size_t(std::max(0, cache_mib)) << 20), resume_(resume),
         constraints_(std::move(constraints)),
         prefill_checkpoint_interval_(paged_opts.prefill_checkpoint_interval) {
@@ -334,7 +351,8 @@ class NemoSession final : public ffi::SessionBackend {
   ffi::SessionInfo Info() const override {
     const int rows = model_.PassRows();
     const int contended_cap = model_.SupportsLayerInterleave() ? 2048 : 512;
-    return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,contended_cap),rows};
+    return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,contended_cap),rows,
+            model_.PackRows()};
   }
   bool Poisoned() const override { return poisoned_; }
   void Settle() override {
@@ -611,24 +629,15 @@ class NemoSession final : public ffi::SessionBackend {
       Check(every>0 && part, "interleaved prefill needs a callback and interval");
       const int end = std::min(s.cursor + chunk_rows, int(s.request.ids.size()));
       const int span_rows = end - s.cursor;
-      // Worst-case single VerifyStep needs up to 2 pages per decoder (shared tail CoW + boundary cross).
-      const uint64_t min_pages = uint64_t(decoders.size()) * 2 + 2;
-      const bool pool_room = !paged_ ||
-          uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) >= min_pages;
+      const bool pool_room = DecodeRoom(decoders.size());
       if (model_.SupportsLayerInterleave() && span_rows >= 256 && pool_room) {
         // Validate decoder IDs up front before modifying prefill state.
         (void)Resolve(decoders, true);
         const int passes = NemoInterleavePasses(every);
         LayerPauseState state{decoders, every, chunk_rows, passes, passes, part, s.index, 0.0};
-        struct ClearPauseState {
-          LayerPauseState*& active;
-          uint64_t& pinned;
-          uint64_t& pinned_seq;
-          ~ClearPauseState() { active = nullptr; pinned = 0; pinned_seq = 0; }
-        } clear{layer_pause_, pinned_prefill_id_, pinned_prefill_pool_seq_id_};
+        const PinnedPrompts clear{*this};
         layer_pause_ = &state;
-        pinned_prefill_id_ = id;
-        pinned_prefill_pool_seq_id_ = s.pool_seq_opened ? s.pool_seq_id : 0;
+        Pin(s);
         return Guard([&] {
           Events out;
           PrefillOne(s, out, chunk_rows);
@@ -646,6 +655,8 @@ class NemoSession final : public ffi::SessionBackend {
       return out;
     });
   }
+  Events PrefillPacked(const std::vector<uint64_t>& ids, const std::vector<uint64_t>& decoders, int every,
+                       const ffi::PartCallback& part) override;
   Events Step(const std::vector<uint64_t>& ids) override { return Decode(ids,false); }
   Events VerifyStep(const std::vector<uint64_t>& ids) override { return Decode(ids,true); }
   Events SpecStep(uint64_t id) override { return VerifyStep({id}); }
@@ -663,7 +674,11 @@ class NemoSession final : public ffi::SessionBackend {
   }
   template<class F> Events Guard(F run) {
     CheckHealthy();
-    try { return run(); } catch (...) { poisoned_ = true; throw; }
+    return PoisonOnThrow([&] {
+      Events events = run();
+      model_.CheckDevice();
+      return events;
+    });
   }
   Slot& Choose(uint64_t id, const ffi::OpenRequest& r, const std::vector<ImageInput>& imgs) {
     Slot* best = nullptr;
@@ -919,6 +934,7 @@ class NemoSession final : public ffi::SessionBackend {
     const auto thinking = RouteFor(r.phases, sampling::Phase::Thinking, model_.HasRouterBias() && think_reachable);
     const size_t n = r.ids.size();
     if (!thinking.NonNative()) return {thinking, n, n};
+    Check(!native_routes_, "the two-device split runs only the stock router with 10 experts; drop think_moe_top_k");
     const size_t end = size_t(std::max(0, r.phases.think_moe_end));
     if (r.phases.think_moe_start >= 0) {
       const size_t start = size_t(r.phases.think_moe_start);
@@ -1031,14 +1047,18 @@ class NemoSession final : public ffi::SessionBackend {
     s.progress.prefill_seconds += std::max(0.0, Seconds(start) - pause_s);
     if (final) Finish(s,out);
   }
-  void RunInterleaveDecode() {
+  std::optional<int> PackCut(const Slot& s) const;
+  void PrefillPack(const std::vector<Slot*>& slots, const std::vector<int>& cuts, Events& out);
+  // Worst case of one VerifyStep: 2 pages per decoder (shared tail CoW + boundary cross).
+  bool DecodeRoom(size_t decoders) const {
+    return !paged_ || uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) >=
+                          uint64_t(decoders) * 2 + 2;
+  }
+  // always: also with little room in the pool, where a decoder can pause itself.
+  void RunInterleaveDecode(bool always = false) {
     auto* st = layer_pause_;
     if (!st || st->passes_left <= 0 || st->live_decoders.empty()) return;
-    if (paged_ &&
-        uint64_t(kv_pool_->AllocatableFreePages()) + uint64_t(kv_pool_->Counts().cold_cached_pages) <
-            uint64_t(st->live_decoders.size()) * 2 + 2) {
-      return;
-    }
+    if (!always && !DecodeRoom(st->live_decoders.size())) return;
     struct Suspend {
       LayerPauseState*& ptr;
       LayerPauseState* saved;
@@ -1060,27 +1080,25 @@ class NemoSession final : public ffi::SessionBackend {
       return !std::any_of(slots_.begin(), slots_.end(), [&](const Slot& sl) { return sl.id == did && !sl.held; });
     });
   }
-  void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
-    // A resumed chunk can end between the last full page and the upcoming capture frontier.
-    // Split on the last full 64-token grid only when disk spill is active; RAM-only sessions
-    // already retain exact off-grid prompt checkpoints without a second 72-layer tail pass.
-    const bool exact_mode = NumericsExact();
-    const int grid = end - end % int(kKvPageTokens);
-    const auto precedes = [grid](int boundary) {
-      return boundary > grid && boundary - grid < int(kKvPageTokens);
-    };
-    const bool capture_grid = paged_ && s.cache.host && !exact_mode && grid > s.cursor &&
-        (precedes(int(s.route.safe_prompt_tokens)) || precedes(s.request.cache_prefix_tokens) ||
-         precedes(s.request.shared_prefix_tokens)) && ClampCachedTokens(grid, s.images) == grid;
+  bool WantsMtp(const Slot& s) const { return draft_ && (s.request.spec || s.cache.host || s.cache.live); }
+  struct SpanPlan {
+    int grid = 0;
+    bool capture_grid = false;
     PrefillSplitResult splits;
-    if (paged_ && s.cache.host && !exact_mode && s.request.cache_control != "bypass" && s.cursor < end) {
-      splits = PlanPrefillSplits(s.cursor, end, grid, capture_grid, !layer_pause_ && model_.SupportsMidPassCheckpoint(),
-                                 s.route.safe_prompt_tokens, s.request.cache_breakpoints, prefill_checkpoint_interval_,
-                                 s.pool_images, exact_mode, s.request.cache_control, int(kKvPageTokens));
-    }
+  };
+  SpanPlan PlanSpan(const Slot& s, int end, bool fuse) const;
+  void PublishSpan(Slot& s, int span_pos, size_t rows, bool want_mtp);
+  void CaptureMidPass(Slot& s, std::span<const int> prefix) {
+    const auto start = Clock::now();
+    CapturePagedCheckpoint(s, prefix, s.images, s.request.cache_control == "refresh", true, GdpCaptureSource::MidPass);
+    s.progress.capture_seconds += Seconds(start);
+  }
+  void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
+    const bool exact_mode = NumericsExact();
+    const auto [grid, capture_grid, splits] = PlanSpan(s, end, !layer_pause_ && model_.SupportsMidPassCheckpoint());
     if (s.cursor<end) {
       auto chunk = prompt.subspan(s.cursor,end-s.cursor);
-      const bool want_mtp = draft_ && (s.request.spec || s.cache.host || s.cache.live);
+      const bool want_mtp = WantsMtp(s);
       const int want_logits = final && s.request.max_tokens ? 1 : 0;
       if (!s.images.empty()) {
         for (size_t i = 0; i < s.images.size(); ++i) {
@@ -1122,18 +1140,7 @@ class NemoSession final : public ffi::SessionBackend {
           }
           exec_prefill();
         }
-        // A routed refresh has no release-time replay. Publish its prompt only
-        // after the target and any required draft rows are complete.
-        const bool publish = s.request.cache_control == "auto" ||
-                             (s.route.Routed() && s.request.cache_control == "refresh");
-        if (paged_ && s.pool_seq_opened && publish && size_t(span_pos) < s.route.safe_prompt_tokens &&
-            (!draft_ || want_mtp)) {
-          const size_t done_tokens = std::min(size_t(span_pos) + span.size(), s.route.safe_prompt_tokens);
-          const size_t done_blocks = done_tokens / kKvPageTokens;
-          if (kv_pool_->CanonicalizeCompletedBlocks(s.pool_seq_id, done_blocks) > 0) {
-            model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
-          }
-        }
+        PublishSpan(s, span_pos, span.size(), want_mtp);
       };
       int span_cursor = s.cursor;
       for (const int cut : splits.split_points) {
@@ -1148,10 +1155,7 @@ class NemoSession final : public ffi::SessionBackend {
       if (splits.fused_grid_cut > 0) {
         model_.WithMidPassCheckpoint(splits.fused_grid_cut, [&] {
           run_span(tail_span, span_cursor, want_logits);
-          const auto cap_start = Clock::now();
-          CapturePagedCheckpoint(s, prompt.first(size_t(grid)), s.images, s.request.cache_control == "refresh", true,
-                                 GdpCaptureSource::MidPass);
-          s.progress.capture_seconds += Seconds(cap_start);
+          CaptureMidPass(s, prompt.first(size_t(grid)));
         });
       } else {
         run_span(tail_span, span_cursor, want_logits);
@@ -1466,7 +1470,7 @@ class NemoSession final : public ffi::SessionBackend {
 #endif
         const int slot_depth = model_.HasDFlash()
             ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size())))
-            : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch));
+            : (ids.size() == 1 ? model_.Drafts().depth[1] : BatchDraftDepth(int(ids.size()), exact_batch, model_.Drafts()));
         // On thinking turns Token 0 is the silent [THINK] opener and the client's first visible
         // delta waits for Token 1. Skipping speculation on that single step runs root-only Target(1)
         // for ~24 ms lower TTFT without altering Token 1 or steady-state decode speed.
@@ -1601,7 +1605,11 @@ class NemoSession final : public ffi::SessionBackend {
     try {
       return work();
     } catch (...) {
-      poisoned_ = true;
+      if (!std::exchange(poisoned_, true)) {
+        // Two devices: free the kernels that wait for a hop. A lost hop can first show up as a bad row, so report the loss.
+        struct Abort { Model& model; ~Abort() { model.AbortDevice("an exception left a pass"); } } abort{model_};
+        model_.CheckDevice();
+      }
       throw;
     }
   }
@@ -1945,7 +1953,7 @@ class NemoSession final : public ffi::SessionBackend {
       // Multi-session ceiling: preempt newest active sequence (LIFO) until this older sequence fits or self-pauses.
       // Exclude any in-progress pinned prefilling sequence so decoders preempt newer decoders or self-pause cleanly.
       while (gr.status != GrowStatus::Ok && kv_pool_->ActiveSequenceCount() > 1) {
-        const auto newest_seq = kv_pool_->NewestActiveSequence(pinned_prefill_pool_seq_id_);
+        const auto newest_seq = kv_pool_->NewestActiveSequence(pinned_pool_seqs_);
         if (!newest_seq.has_value()) break;
         if (*newest_seq == s.pool_seq_id) {
           // Find our index in batch to attach the pause event directly after our token(s).
@@ -1962,7 +1970,7 @@ class NemoSession final : public ffi::SessionBackend {
         }
         // Preempt newer peer slot so older `s` makes guaranteed forward progress!
         Slot* const victim = FindPoolSlot(*newest_seq);
-        if (!victim || (pinned_prefill_id_ && victim->id == pinned_prefill_id_)) break;
+        if (!victim || std::ranges::find(pinned_ids_, victim->id) != pinned_ids_.end()) break;
         Events* vdst = &extra_events;
         for (size_t k = 0; k < batch_len; ++k) {
           if (batch[k] == victim) {
@@ -2145,6 +2153,7 @@ class NemoSession final : public ffi::SessionBackend {
       } else {
         model_.ExtractGdpCheckpoint(s.index, dst);
       }
+      model_.CheckDevice();  // The fetch waited for every earlier pass, so this covers the tail rows too.
     };
     if (rem == 0) {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
@@ -2248,6 +2257,7 @@ class NemoSession final : public ffi::SessionBackend {
     model_.BindSlotPages(s.index, {});
   }
   Model& model_;
+  const bool native_routes_;  // two-device split: only the stock router runs
   const bool spec_stats_ = SwitchText("CRUCIBLE_SPEC_STATS") != nullptr;
   PrefixCache cache_;
   int capacity_;
@@ -2279,8 +2289,20 @@ class NemoSession final : public ffi::SessionBackend {
     double decode_seconds = 0.0;
   };
   LayerPauseState* layer_pause_ = nullptr;
-  uint64_t pinned_prefill_id_ = 0;
-  uint64_t pinned_prefill_pool_seq_id_ = 0;
+  // The prompts of the running launch. A decode pass inside it must not pause them.
+  std::vector<uint64_t> pinned_ids_, pinned_pool_seqs_;
+  void Pin(const Slot& s) {
+    pinned_ids_.push_back(s.id);
+    if (s.pool_seq_opened) pinned_pool_seqs_.push_back(s.pool_seq_id);
+  }
+  struct PinnedPrompts {
+    NemoSession& session;
+    ~PinnedPrompts() {
+      session.layer_pause_ = nullptr;
+      session.pinned_ids_.clear();
+      session.pinned_pool_seqs_.clear();
+    }
+  };
   struct DFlashSnapEntry {
     DFlashLineage lineage;
     DFlashKvSnapshot snap;
@@ -2352,13 +2374,22 @@ class NemoClaim {
 template<class Network> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
-      : context_(AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision,cfg.dflash_dir)),
+      :
+#ifdef __HIPCC__
+        split_(cfg),
+#endif
+        context_(TwoDevices() ? cfg.context : AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision,cfg.dflash_dir)),
         reserve_mib_(cfg.host_reserve_mib),
         draft_(cfg.dflash_dir.empty() ? cfg.mtp_window != 0 : false),
         constraints_(StartConstraintService([ckpt = cfg.checkpoint] {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
+#ifdef __HIPCC__
+        network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256,
+                 false,std::nullopt,false,false,split_.load) {
+#else
         network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {
+#endif
     if (!cfg.dflash_dir.empty()) {
       if (!cfg.draft_overlay.empty())
         throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk: --dflash cannot be combined with --draft-overlay");
@@ -2368,7 +2399,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   ffi::EngineInfo Info() const override {
     return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),
             network_.HasVision(),network_.HasRouterBias(),network_.RouteDumpEnabled(),
-            network_.HasDFlash(),network_.DFlashMaxSpec()};
+            network_.HasDFlash(),network_.DFlashMaxSpec(),TwoDevices()};
   }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -2399,48 +2430,12 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     const auto need =
         AdditionalReservation(context_, cfg.slots, cfg.slot_resume && network_.NeedsRebase(), 0) +
         (network_.HasDFlash() ? NemoDFlashExtraSlotBytes(network_.DFlashKvBytesPerSlot(), cfg.slots) : 0ULL);
-    size_t available=0, total=0;
-    HIP_OK(hipMemGetInfo(&available,&total));
-    const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);
-    if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
-    if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0) {
-      const uint64_t min_pages = KvPagePool::PagesForTokens(size_t(cap));
-      const uint32_t min_ctx_segs = std::clamp<uint32_t>(
-          uint32_t((min_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment),
-          1u, kKvMaxSegments);
-      const uint64_t reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
-      const uint64_t cache_bytes = uint64_t(std::max(0, cfg.cache_mib)) << 20;
-      const uint64_t fixed_extra = need + cache_bytes + reserve_bytes;
-      const uint64_t uma_avail = std::min<uint64_t>(host_avail, available);
-      const uint64_t kv_avail = uma_avail > fixed_extra ? (uma_avail - fixed_extra) : 0;
-      const uint64_t raw_pages = kv_avail / kNemoPageBudgetBytes;
-      const uint64_t max_uma_pages = raw_pages > uint64_t(cfg.slots) ? (raw_pages - uint64_t(cfg.slots)) : 0;
-      const uint64_t max_uma_segs = max_uma_pages / kKvDefaultPagesPerSegment;
-      if (max_uma_pages < min_pages || max_uma_segs < uint64_t(min_ctx_segs)) {
-        throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
-      }
-      // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
-      // An explicit floor can exceed the non-fit target, but never the UMA limit.
-      // M2: Always round up target_pages to full segments and guarantee max_segs >= min_ctx_segs.
-      const uint64_t target_pages = cfg.fit
-          ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
-          : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
-                                                  min_pages + cache_bytes / kNemoPagePayloadBytes),
-                               max_uma_pages);
-      const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
-      const uint32_t max_segs = std::clamp<uint32_t>(
-          std::min<uint32_t>(std::max(target_segs, cfg.kv_min_segments),
-                             uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
-          min_ctx_segs, kKvMaxSegments);
-      paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
-      paged_opts.kv_max_segments = max_segs;
-      paged_opts.kv_min_segments = std::min(cfg.kv_min_segments ? cfg.kv_min_segments : 1u, max_segs);
-    }
+    if (split_.runtime) split_.PlanSession(cfg, context_, cap, network_.NeedsRebase(), paged_opts);
+    else PlanUmaSession(cfg, cap, need, reserve_mib_, paged_opts);
 #endif
     auto session = std::make_unique<NemoSession>(
         network_,cap,draft_,cfg.cache_mib,cfg.slot_resume,cfg.slots,
-        ServeConstraintFactory(constraints_,kThinkEnd,kThinkStart), std::move(paged_opts));
+        ServeConstraintFactory(constraints_,kThinkEnd,kThinkStart), std::move(paged_opts), TwoDevices());
     created_ = true;
     return session;
   }
@@ -2450,6 +2445,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       auto row = network_.Logits(first+r);
       std::copy(row.begin(),row.end(),dst+r*kVocab);
     }
+    network_.CheckDevice();
   }
  private:
   static int AdmitContext(int context, [[maybe_unused]] int reserve_mib, [[maybe_unused]] bool vision,
@@ -2465,7 +2461,15 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
 #endif
     return context;
   }
+#ifdef __HIPCC__
+  bool TwoDevices() const noexcept { return split_.runtime != nullptr; }
+#else
+  static constexpr bool TwoDevices() { return false; }
+#endif
   NemoClaim claim_;  // Release only after all device buffers are free.
+#ifdef __HIPCC__
+  NemoSplit split_;
+#endif
   bool created_ = false;
   int context_, reserve_mib_;
   bool draft_;
@@ -2473,3 +2477,4 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   Network network_;
 };
 }  // namespace crucible::nemochonk
+#include "nemochonk_prompt_pack.h"

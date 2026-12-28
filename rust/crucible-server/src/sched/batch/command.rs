@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! Engine command wire execution, interleaved decode pass handling, rejection handling, and prefill credit.
 use super::{as_id, id_value, is_true, key_error, protocol, sorted, str_of, Batch, STEP_OPS};
 use crate::sched::backend::error_event;
@@ -175,6 +176,7 @@ impl Batch {
         event: &Value,
         decoders: &mut Vec<u64>,
         request_id: Option<u64>,
+        selected: &[u64],
         part_start: &mut f64,
         acc: &mut CommandAccum,
     ) -> SchedResult<()> {
@@ -201,6 +203,8 @@ impl Batch {
         if request_id.is_some_and(|rid| acc.part_paused.contains(&rid)) {
             acc.prefill_paused_in_part = true;
         }
+        // A lane batch goes on without a prompt that a pass paused: no token of it comes in this command.
+        acc.paused.extend(acc.part_paused.iter().filter(|id| selected.contains(id)).copied());
         acc.part_tokens.clear();
         acc.part_finished.clear();
         acc.part_dead.clear();
@@ -225,9 +229,9 @@ impl Batch {
         id: Option<u64>,
         acc: &mut CommandAccum,
     ) -> SchedResult<()> {
-        if Self::dead_end(&event, ctx.op) {
+        let in_part = id.is_some_and(|id| decoders.contains(&id)) && acc.events.is_empty();
+        if Self::dead_end(&event, if in_part { "verify_step" } else { ctx.op }) {
             // A grammar with no legal token ends only its own request; the peers of the command go on.
-            let in_part = id.is_some_and(|id| decoders.contains(&id)) && acc.events.is_empty();
             let dead_id = if in_part {
                 self.check_dead(&event, &acc.part_finished, decoders)?
             } else {
@@ -299,10 +303,13 @@ impl Batch {
         }) {
             return protocol("The engine returned output after a dead end.");
         }
-        if kind == Some("paused") && ["step", "spec_step", "verify_step", "prefill"].contains(&ctx.op) {
+        let in_lane_batch = ctx.op == "prefill_batch" && !decoders.is_empty() && acc.events.is_empty();
+        if kind == Some("paused")
+            && (in_lane_batch || ["step", "spec_step", "verify_step", "prefill"].contains(&ctx.op))
+        {
             // C1: During interleaved prefill, route any paused event before batch_part (including the
             // prefilling request_id or a third peer outside `decoders`) into `part` / `part_paused`.
-            let in_part = ctx.op == "prefill" && !decoders.is_empty() && acc.events.is_empty();
+            let in_part = in_lane_batch || ctx.op == "prefill" && !decoders.is_empty() && acc.events.is_empty();
             let paused_id = if in_part {
                 self.check_paused(&event, &acc.part_finished)?
             } else {
@@ -509,6 +516,9 @@ impl Batch {
             });
         } else if ctx.op == "prefill_batch" {
             for &id in ctx.selected {
+                if acc.paused.contains(&id) {
+                    continue; // paused between the layers: its lease is gone
+                }
                 let (job, req_rows) = {
                     let entry = self.entry(id)?;
                     (entry.job.clone(), (entry.effective_prompt_len() - entry.prefilled).max(0))
@@ -565,7 +575,12 @@ impl Batch {
         } else {
             request_id.into_iter().collect()
         };
-        let mut decoders: Vec<u64> = if op == "prefill" { list("request_ids") } else { vec![] };
+        let mut decoders: Vec<u64> = match op {
+            "prefill" => list("request_ids"),
+            "prefill_batch" => list("decoders"),
+            _ => vec![],
+        };
+        let lanes = if op == "prefill_batch" { selected.as_slice() } else { &[] };
         let start = self.now();
         let in_flight_now = self.mono();
         let _in_flight_guard =
@@ -594,7 +609,7 @@ impl Batch {
                     break (event, engine_s);
                 }
                 Some("batch_part") => {
-                    self.flush_interleaved_part(&event, &mut decoders, request_id, &mut part_start, &mut acc)?;
+                    self.flush_interleaved_part(&event, &mut decoders, request_id, lanes, &mut part_start, &mut acc)?;
                 }
                 _ => self.ingest_command_event(event, &ctx, &decoders, &mut acc)?,
             }

@@ -276,6 +276,8 @@ engine/runtime/state_disk_limits.h	engine/runtime/state_disk_limits.h	runtime	De
 engine/exl3/kernels/sub2_mul1.h	engine/exl3/kernels/sub2_mul1.h	exl3/kernels	Scheduled mul1 products, integer lane pairs and exact dual dots for wave32 decode.	New file; tests/exl3_sub2_test.cpp
 engine/exl3/kernels/lane_window.h	engine/exl3/kernels/lane_window.h	exl3/kernels	Lane geometry and trellis state extraction of DecodeLane, host-visible for tests/lane_window_test.cpp (K7, K8, K3.5).	New file (packs).
 engine/layers/ple_row_codec.h	engine/layers/ple_row_codec.h	layers	N-gram row codec of PleGatherKernel (8-bit n-gram table), host-visible for tests/ple_row_codec_test.cpp.	New file (packs).
+engine/model/flashnext/fast_plan.h	engine/model/flashnext/fast_plan.h	model/flashnext	Read plan of the fast weight load: load tasks that lie together in a shard share one checked read.	Tests: tests/split_flashnext/split_fn_fast_plan_test.cc.
+engine/model/flashnext/fast_run.inc	engine/model/flashnext/fast_run.inc	model/flashnext	Fast weight load of the Loader: checked reads by many threads, both devices at once, checksums of the device memory.	Tests: tests/split_flashnext/fn_load_check.hip.
 engine/model/flashnext/load_plan.h	engine/model/flashnext/load_plan.h	model/flashnext	Pure load decisions of the Loader: matrix width, dense front order, n-gram row width (tests/load_plan_test.cpp).	New file (packs).
 engine/serve/logprobs.h	engine/serve/logprobs.h	serve	Top-N log-probabilities of the scoring position (opt-in).	
 engine/layers/moe_stage.h	engine/layers/moe_stage.h	layers	R=1 MoE stage in one launch: route, map, input transform, experts and combine (decode-fuse).	
@@ -552,6 +554,7 @@ engine/model/nemochonk/dflash2_pack.h	engine/model/nemochonk/dflash2_pack.h	mode
 engine/model/nemochonk/dflash2_cpu_forward.h	engine/model/nemochonk/dflash2_cpu_forward.h	model/nemochonk	Host FP32 DFlash2 drafter reference: context ring, bidirectional block draft, top-K, selector, and tree walk.	Tests: tests/nemochonk/test_dflash2.cc.
 engine/model/nemochonk/dflash2_gpu.h	engine/model/nemochonk/dflash2_gpu.h	model/nemochonk	GPU DFlash2 runtime state, ring snapshots, slot copy, HIP graph capture, and host-device dispatch.	Tests: tests/nemochonk/test_dflash2_gpu.hip.
 engine/model/nemochonk/dflash2_kernels.hip	engine/model/nemochonk/dflash2_kernels.hip	model/nemochonk	Standalone gfx1151 wave32 HIP kernels for NemoChonk DFlash2 (Q4/Q8 G64, BF16, EXL3 WMMA, fused screen+topK, selector, tree).	Tests: tests/nemochonk/test_dflash2_gpu.hip.
+engine/model/nemochonk/fast_load.h	engine/model/nemochonk/fast_load.h	model/nemochonk	Fast weight load: options, block checksums and receipt, read queue over one or two disks, read-ahead.	Tests: tests/nemochonk/test_loader.cc.
 engine/model/nemochonk/loader.h	engine/model/nemochonk/loader.h	model/nemochonk	Bounded safetensors reader and parameter validation.	Tests: tests/nemochonk/.
 engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochonk	Weight storage, expert pointer tables and admission.	Tests: tests/nemochonk/.
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
@@ -559,6 +562,7 @@ engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Fo
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
 engine/model/nemochonk/workspace_layout.h	engine/model/nemochonk/workspace_layout.h	model/nemochonk	Compile-time phase-aliased scratch layout and budget proofs for NemoChonk prefill.	Tests: tests/nemochonk/test_workspace_layout.cc.
 engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Default native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
+engine/model/nemochonk/packed_prefill.h	engine/model/nemochonk/packed_prefill.h	model/nemochonk	NemoChonk two-device split: several prompts in one pass.	Tests: tests/nemochonk/split_live.cc.
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.
@@ -598,6 +602,7 @@ engine/model/nemochonk/vision.h	engine/model/nemochonk/vision.h	model/nemochonk	
 engine/model/nemochonk/vision_cache.h	engine/model/nemochonk/vision_cache.h	model/nemochonk	Image validation, staging and digest-verified prefix cache helpers.	Tests: tests/nemochonk/test_session.cc, tests/nemochonk/test_serve.cc.
 engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/nemochonk	Zero-spill Wave32 HIP vision encoder, workspace and override scatter.	Tests: tests/nemochonk/test_vision.hip.
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_prompt_pack.h	engine/ffi/nemochonk_prompt_pack.h	ffi	NemoChonk prompt spans and several prompts in one pass.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_screen.h	engine/ffi/nemochonk_screen.h	ffi	GPU head screen certification for DRY loop guards and grammar constraints.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_prompt_fifo.h	engine/ffi/nemochonk_prompt_fifo.h	ffi	Paged KV options, prompt FIFO admission and routed tenant history helpers for NemoChonk.	Tests: tests/nemochonk/test_session.cc.
@@ -660,10 +665,12 @@ engine/serve/serve_limits.h	engine/serve/serve_limits.h	serve	Serve startup limi
 engine/serve/plugin_batch_protocol.h	engine/serve/plugin_batch_protocol.h	serve	Batch-v1 request, envelope and reply-line codec of the family plugins (host code).	New file; tests/plugin_batch_serve_test.cpp.
 engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
 engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
+engine/serve/prefill_batch_fields.h	engine/serve/prefill_batch_fields.h	serve	The decoders of a prefill_batch command, for every family.	Tests: tests/nemochonk/test_serve.cc, tests/split_flashnext/split_fn_lane_batch_test.cc.
 engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.
 engine/cli/hy4flash_inspect.cc	engine/cli/hy4flash_inspect.cc	cli	Hy4.1 pack and sidecar inspection.	Hy4.1 Flash; tests/hy4flash/.
 engine/exl3/head_screen_api.h	engine/exl3/head_screen_api.h	exl3	Host launch declarations for the shared Q2 head screen.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/exl3/transform.h	engine/exl3/transform.h	exl3	Wave32 input and output transforms for padded projections.	Tests: tests/hy4flash/slice1_parity.hip.
+engine/exl3/fast_load.h	engine/exl3/fast_load.h	exl3	Fast weight loads: options, block checksums and receipt, reads over one or two disks (no HIP).	Tests: tests/nemochonk/test_loader.cc.
 engine/ffi/hy4flash_backend.cc	engine/ffi/hy4flash_backend.cc	ffi	Host factories for plugin inspection.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
 engine/ffi/hy4flash_backend.h	engine/ffi/hy4flash_backend.h	ffi	Batch protocol, sampling and paged session management.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
 engine/ffi/hy4flash_ffi.hip	engine/ffi/hy4flash_ffi.hip	ffi	GPU engine factories, pack identity and admission.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
@@ -699,3 +706,35 @@ engine/model/hy4flash/mrope.h	engine/model/hy4flash/mrope.h	model/hy4flash	Inter
 engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	model/hy4flash	Prompt chunking, head selection and exact dispatch policy.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
+engine/split/plan.h	engine/split/plan.h	split	Two-device split: options, serial order and memory budget. Host only.	Tests: tests/split/split_plan_test.cc.
+engine/split/signal_types.h	engine/split/signal_types.h	split	Two-device split: the signal and gate values that kernels take.	Tests: tests/split/.
+engine/split/signal.h	engine/split/signal.h	split	Two-device split: device side of a hop, publish and wait.	Tests: tests/split/split_hop_gpu.hip.
+engine/split/split.h	engine/split/split.h	split	Two-device split: device scope, runtime, memory and channels.	Tests: tests/split/split_fake_hip_test.cc.
+engine/split/split.hip	engine/split/split.hip	split	Two-device split: runtime, channels and the copy kernels.	Tests: tests/split/.
+engine/layers/split_experts_kernels.h	engine/layers/split_experts_kernels.h	layers	Flash-Next two-device split: kernels that copy between the hop buffers and the rows.	Tests: tests/split_flashnext/.
+engine/runtime/split_experts_tu.hip	engine/runtime/split_experts_tu.hip	runtime	Flash-Next two-device split: kernel translation unit and the hop launches.	Tests: tests/split_flashnext/.
+engine/runtime/split_experts.h	engine/runtime/split_experts.h	runtime	Flash-Next two-device split: the expert layers on the second device, buffers and hops.	Tests: tests/split_flashnext/.
+engine/runtime/prefill_lanes.h	engine/runtime/prefill_lanes.h	runtime	Flash-Next two-device split: prompt lanes of one launch and their order. Host only.	Tests: tests/split_flashnext/split_fn_lanes_test.cc, split_fn_launch_test.cc.
+engine/runtime/split_pool.h	engine/runtime/split_pool.h	runtime	Flash-Next two-device split: segments of one full context in the K/V pool, and the texts about them. Host only.	Tests: tests/split_flashnext/split_fn_pool_test.cc.
+engine/runtime/split_members.inc	engine/runtime/split_members.inc	runtime	Fragment inside class Engine: members of the two-device split.	
+engine/runtime/split_none.inc	engine/runtime/split_none.inc	runtime	Fragment inside class Engine: the same members for a build without the split (Qwen4).	
+engine/runtime/split_prefill_members.inc	engine/runtime/split_prefill_members.inc	runtime	Fragment inside class Engine: prompt lanes of the two-device split.	
+engine/runtime/split_engine.h	engine/runtime/split_engine.h	runtime	Flash-Next two-device split: the headers that engine.hip includes for it.	
+engine/runtime/split_engine.inc	engine/runtime/split_engine.inc	runtime	Fragment of engine.hip: start, scopes and decode hop of the two-device split.	
+engine/runtime/split_wake.h	engine/runtime/split_wake.h	runtime	Flash-Next two-device split: the launch that keeps the integrated GPU awake between decode passes (wake=1).	Tests: tests/split/split_fake_hip_test.cc.
+engine/runtime/split_wake_tu.hip	engine/runtime/split_wake_tu.hip	runtime	Translation unit of split_wake.h and its kernel.	
+engine/runtime/decode_lanes.h	engine/runtime/decode_lanes.h	runtime	Flash-Next two-device split: the cut of a decode pass into two lanes and the order of their steps. Host only.	Tests: tests/split_flashnext/split_fn_decode_lanes_test.cc, tests/split/split_fake_hip_test.cc.
+engine/runtime/decode_lane_page.h	engine/runtime/decode_lane_page.h	runtime	Flash-Next two-device split: counters of the decode lanes and the test page that turns them on and off.	
+engine/runtime/split_decode_members.inc	engine/runtime/split_decode_members.inc	runtime	Fragment inside class Engine: decode lanes of the two-device split.	
+engine/runtime/split_decode_lanes.inc	engine/runtime/split_decode_lanes.inc	runtime	Fragment of engine.hip: job plans, scopes and the laned trunk of the two-device split.	
+engine/runtime/split_mono.h	engine/runtime/split_mono.h	runtime	Sources of the two-device split for a one-file build.	
+engine/runtime/loop_pass_banks.h	engine/runtime/loop_pass_banks.h	runtime	State of the extra passes of a looped trunk.	Moved out of engine.hip.
+engine/model/flashnext/load_arena.h	engine/model/flashnext/load_arena.h	model/flashnext	Bump arena of the weight loader and the placement of a two-device split.	Moved out of model.h.
+engine/model/nemochonk/kernels/mad_i64.h	engine/model/nemochonk/kernels/mad_i64.h	model/nemochonk/kernels	Signed 64-bit multiply-add of the DSA index scores.	Moved out of dsa.h.
+engine/model/nemochonk/split_plan.h	engine/model/nemochonk/split_plan.h	model/nemochonk	NemoChonk two-device split: expert placement and memory plan. Host only.	Tests: tests/nemochonk/split_placement_test.cc.
+engine/model/nemochonk/split_experts.h	engine/model/nemochonk/split_experts.h	model/nemochonk	NemoChonk two-device split: the expert layers on the second device, buffers and hops.	Tests: tests/nemochonk/split_loop_gpu.hip.
+engine/model/nemochonk/split_route.h	engine/model/nemochonk/split_route.h	model/nemochonk	NemoChonk two-device split: route blocks that publish a hop.	Tests: tests/nemochonk/split_loop_gpu.hip.
+engine/model/nemochonk/split_decode.h	engine/model/nemochonk/split_decode.h	model/nemochonk	NemoChonk two-device split: decode and verify passes.	Tests: tests/nemochonk/split_live.cc.
+engine/model/nemochonk/split_hot.h	engine/model/nemochonk/split_hot.h	model/nemochonk	NemoChonk two-device split: launches that divide the routes, send the hot outputs and merge them.	Tests: tests/nemochonk/split_live.cc (--hot).
+engine/model/nemochonk/split_hot.hip	engine/model/nemochonk/split_hot.hip	model/nemochonk	NemoChonk two-device split: launches that divide the routes, send the hot outputs and merge them.	Tests: tests/nemochonk/split_live.cc (--hot).
+engine/model/nemochonk/split_prefill.h	engine/model/nemochonk/split_prefill.h	model/nemochonk	NemoChonk two-device split: prompt passes.	Tests: tests/nemochonk/split_live.cc.

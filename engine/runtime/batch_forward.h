@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Included inside Engine. Independent rows share projections, never temporal state.
  public:
   void ConfigureServeStreams(int count, uint64_t unused_cache_budget = 0, int short_count = 0, int short_ctx = 0) {
@@ -41,7 +42,10 @@
     crucible::FitLimits limits;
     limits.min_streams = short_count + 1;
     limits.floor_context = ctx_ > kFitPlainContext ? kFitPlainContext : 0;
+    limits.keep_context = SplitOn();  // as FitSplitPool: a full context fits, or the start is refused
     crucible::FitLayout layout = crucible::FitServeLayout(memory, try_setting, limits);
+    // The split checks the cache budget against the host by itself (ServeAdmission), so the fit keeps it.
+    if (SplitOn()) layout.cache_budget = cache_budget;
     if (layout.step == crucible::FitStep::kRefused)
       throw crucible::AdmissionRefused(BatchAdmissionError(memory, try_setting) + "\n" + layout.reason);
     return layout;
@@ -79,6 +83,7 @@
   std::optional<uint64_t> FitCacheAfterContext(int count, uint64_t requested_cache, uint64_t fitted_cache,
                                                int short_count, int short_ctx) {
     const AdmissionMemory memory = ServeAdmission(count, fitted_cache, short_count, short_ctx);
+    if (SplitOn()) return requested_cache;
     return crucible::FitCacheAgain(std::min(memory.host_free, memory.device_free), memory.new_states_bytes,
                                    requested_cache);
   }
@@ -265,6 +270,20 @@
     memory.cache_budget = unused_cache_budget;
     memory.streams = count;
     memory.context = ctx_;
+#ifndef QWEN4_MODEL_TARGET
+    if (split_) {
+      // Two memories: the slots are on the card, the conversation cache is on the host. One sum over both would refuse
+      // slots because of the cache, or trade cache for slots. So the host is checked here, for the cache alone, and the
+      // shared check then sees only the card.
+      if (*host_available < kSplitHostReserve || unused_cache_budget > *host_available - kSplitHostReserve)
+        throw crucible::AdmissionRefused(
+            "split: the conversation cache budget does not fit into host memory: " + GibText(unused_cache_budget) +
+            " with a reserve of " + GibText(kSplitHostReserve) + ", free " + GibText(*host_available) +
+            ". Reduce --conversation-cache-mib or free memory.");
+      memory.host_free = std::max<uint64_t>(memory.host_free, memory.device_free);
+      memory.cache_budget = 0;
+    }
+#endif
     return memory;
   }
   // A fresh start at a suggested setting, charged by the same code: slot 0 before the check, the other slots, the

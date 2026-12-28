@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Bulk prefill launches that merge grid chunks (prefill-moe lesson 1).
 #pragma once
 #include "../../gfx1151/limits.h"
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -74,6 +76,46 @@ inline int PrefillLaunchRows(size_t at, size_t end, int step, int launch, size_t
 template <class E> int EngineLaunchRows(const E& engine) {
   if constexpr (requires { engine.PrefillLaunchRows(); }) return engine.PrefillLaunchRows();
   else return engine.PrefillRows();
+}
+
+// The most rows of one PrefillBatch pass; an engine without a limit of its own takes the launch rows.
+template <class E> int EngineBatchRows(const E& engine) {
+  if constexpr (requires { engine.PrefillBatchRows(); }) return engine.PrefillBatchRows();
+  else return EngineLaunchRows(engine);
+}
+
+// The rows of one prompt lane in the two-device split (PrefillLanes); 0 for an engine that runs a launch as one piece.
+template <class E> int EngineLaneRows(const E& engine) {
+  if constexpr (requires { engine.PrefillLaneRows(); }) return engine.PrefillLaneRows();
+  else return 0;
+}
+
+// The most conversations that one launch prefills in lanes of their own (Engine::PrefillLaneBatch); 0 without that path.
+template <class E> int EngineLaneBatchLanes(const E& engine) {
+  if constexpr (requires { engine.PrefillLaneBatchLanes(); }) return engine.PrefillLaneBatchLanes();
+  else return 0;
+}
+
+// Whether a prompt keeps its merged launches while decoders run between the layers (two-device split, wide=1).
+template <class E> bool EngineWideLaunches(const E& engine) {
+  if constexpr (requires { engine.PrefillWideLaunches(); }) return engine.PrefillWideLaunches();
+  else return false;
+}
+
+// The prompt order that the engine asks the server for (sched=N in split/plan.h): bit 1 gathers a burst for lane batches,
+// bit 2 lets a short prompt pass an overdue long one. 0 for an engine without that setting.
+template <class E> int EngineSplitSchedule(const E& engine) {
+  if constexpr (requires { engine.SplitSchedule(); }) return engine.SplitSchedule();
+  else return 0;
+}
+constexpr int kSplitShortPassRows = 1024;  // the most rows of such a short prompt
+// Why the server cannot start with this schedule; empty when it can. A gather without lane batches would do nothing.
+inline std::string SplitScheduleRefusal(int schedule, int lanes) {
+  if (!(schedule & 1) || lanes >= 2) return {};
+  return "CRUCIBLE_SPLIT sched=" + std::to_string(schedule) + " gathers prompts for lane batches, and this start has none (" +
+         std::to_string(lanes) + " prompt lanes). Use chunks=2 or more, with prefill rows that are a multiple of " +
+         std::to_string(kPrefillLaunchCoreRows) + " and the batched prefill on, or " +
+         (schedule & 2 ? "sched=2" : "leave sched out");
 }
 
 // x4-tail: an engine's join rows; 0 for engines without joins.

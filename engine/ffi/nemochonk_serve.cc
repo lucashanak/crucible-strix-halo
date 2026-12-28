@@ -1,9 +1,11 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Batch-v1 bridge for the NemoChonk plugin. The Rust frontend encodes
 // reasoning effort and tool delimiters in the prompt. Only token IDs reach the model.
 #include "backend.h"
 #include "plugin_batch_serve.h"
 #include "../layers/numerics.h"
 #include "../model/nemochonk/schema.h"
+#include "../model/nemochonk/split_plan.h"
 #include "../model/nemochonk/tree.h"
 #include "../model/nemochonk/vision_cache.h"
 #include "../runtime/prefill_checkpoints.h"
@@ -11,6 +13,7 @@
 #include "../runtime/bounds.h"
 #include "../runtime/decode_policy.h"
 #include "../serve/plugin_batch_protocol.h"
+#include "../serve/prefill_batch_fields.h"
 #include "../serve/serve_limits.h"
 
 #include <algorithm>
@@ -156,6 +159,13 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
   const auto rows = std::to_string(multi ? session.pass_rows : info.prefill_rows);
   const auto features = multi ? R"("prefill_interleave":true,"prefill_batch":true,"prefill_batch_rows":)" + rows
                               : R"("prefill_interleave":false)";
+  // Prompts of 1,025 rows up to prefill_pack_prompt share one pass, also beside decoders.
+  using nemochonk::PromptPack;
+  const auto pack = session.pack_rows
+      ? R"(,"prefill_pack_rows":)" + std::to_string(session.pack_rows) + R"(,"prefill_pack_contended":)" +
+            std::to_string(std::min(session.pack_rows, PromptPack::kContendedRows)) + R"(,"prefill_pack_prompt":)" +
+            std::to_string(PromptPack::kMaxRows)
+      : std::string();
   const auto model = R"("vocab":)" + std::to_string(info.vocab) + R"(,"eos":)" + std::to_string(info.eos) +
                      R"(,"layers":)" + std::to_string(info.layers);
   return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
@@ -173,7 +183,8 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
                           : "") +
          R"("output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,"tool_match_len":1,"thinking_dry":1,)"
          R"("thinking_tool_markers":1,)"
-         R"("constraint":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":)" + std::to_string(nemochonk::kMaxRouteK) + "," + features +
+         R"("constraint":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":)" +
+         std::to_string(info.native_routes ? 0 : nemochonk::kMaxRouteK) + "," + features + pack +
          R"(,"line_bytes":)" + std::to_string(ServeLineBytes(info.context)) +
          R"(,"model":{"arch":"nemochonk",)" + model + R"(,"hidden":)" + std::to_string(info.hidden) + "}}";
 }
@@ -300,6 +311,7 @@ struct CommandLine : BatchEnvelope {
   CommandLine() { op = "invalid"; }
   uint64_t fork_from = 0;  // 0: an ordinary open
   int rows = 0;            // 0: the engine grid (interleaved prefill only)
+  std::vector<uint64_t> decoders;  // prefill_batch: the requests that decode between the layers of a packed pass
   std::optional<OpenRequest> request;
 };
 
@@ -329,12 +341,13 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
     else if (k == "fork_from") cmd.fork_from = s.Uint();
     else if (k == "fork_children") fork_children = s.Uint();
     else if (k == "target_segments") cmd.target_segments = ParseKvReleaseTarget(s.Uint());
-    else if (k == "request_ids") {
-      cmd.ids = ReadRequestIds(s, [](const auto& ids, uint64_t id) {
+    else if (k == "request_ids" || k == "decoders") {
+      auto& list = k == "decoders" ? cmd.decoders : cmd.ids;
+      list = ReadRequestIds(s, [&](const auto& ids, uint64_t id) {
         if (!id || ids.size() == size_t(kSlots) || std::ranges::find(ids, id) != ids.end())
-          throw std::runtime_error("request_ids needs up to sixteen unique positive IDs");
+          throw std::runtime_error(k + " needs up to sixteen unique positive IDs");
       });
-      if (cmd.ids.empty()) throw std::runtime_error("request_ids cannot be empty");
+      if (list.empty()) throw std::runtime_error(k + " cannot be empty");
     } else return false;
     return true;
   });
@@ -364,6 +377,7 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
   } else if (cmd.op == "prefill" || cmd.op == "close" || cmd.op == "spec_step") {
     if (!cmd.id || fields != std::set<std::string>{"op", "request_id"})
       throw std::runtime_error(cmd.op + " requires one positive request_id");
+  } else if (InterleavedPrefillBatch(cmd.op, fields, cmd.ids, cmd.decoders, cmd.every)) {
   } else if (cmd.op == "step" || cmd.op == "verify_step" || cmd.op == "prefill_batch") {
     if (fields != std::set<std::string>{"op", "request_ids"})
       throw std::runtime_error(cmd.op + " requires request_ids");
@@ -633,12 +647,30 @@ class NemoServe final : public ServeBackend {
     }
     // Validate all inputs before any slot can advance. A prefill_batch has no per-slot cursors,
     // so every selected prompt must finish in this call.
-    size_t rows = 0;
+    size_t rows = 0, longest = 0;
     for (auto id : cmd.ids) {
       const auto& slot = Active(id, cmd.op == "prefill_batch");
       rows += slot.prompt - slot.cursor;
+      longest = std::max(longest, slot.prompt - slot.cursor);
     }
-    if (cmd.op == "prefill_batch") {
+    std::vector<uint64_t> live_decoders = cmd.op == "prefill" ? cmd.ids : cmd.decoders;
+    PartCallback part;
+    if (!live_decoders.empty()) part = [&](const Events& events) {
+      const auto verified = Publish(live_decoders, events, true);
+      sink_(R"({"event":"batch_part","op":"verify_step","pass_rows":)" + std::to_string(verified) + "}");
+      std::erase_if(live_decoders, [&](uint64_t did) {
+        const auto it = slots_.find(did);
+        return it == slots_.end() || it->second.held;
+      });
+    };
+    if (cmd.op == "prefill_batch" && layout_.pack_rows &&
+        (!cmd.decoders.empty() || longest >= size_t(nemochonk::PromptPack::kMinRows))) {
+      for (auto id : cmd.decoders) Active(id, false);
+      if (rows > size_t(layout_.pack_rows))
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "prefill_batch exceeds the row limit of a packed pass");
+      Publish(cmd.ids, session_->PrefillPacked(cmd.ids, cmd.decoders, cmd.every, part), false);
+    } else if (cmd.op == "prefill_batch") {
+      if (!cmd.decoders.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "this engine has no packed prompt pass");
       if (rows > size_t(layout_.pass_rows)) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "prefill_batch exceeds the pass row limit");
       Publish(cmd.ids, session_->PrefillBatch(cmd.ids), false);
     } else if (cmd.op == "step") Publish(cmd.ids, session_->Step(cmd.ids), false);
@@ -648,16 +680,6 @@ class NemoServe final : public ServeBackend {
       const bool contended = !cmd.ids.empty() || HasActiveDecoder(cmd.id);
       const size_t chunk_rows = layout_.PrefillChunkRows(contended, !cmd.ids.empty(), cmd.rows);
       const bool partial = pre_slot.prompt - pre_slot.cursor > chunk_rows;
-      PartCallback part;
-      std::vector<uint64_t> live_decoders = cmd.ids;
-      if (!cmd.ids.empty()) part = [&](const Events& events) {
-        const auto verified = Publish(live_decoders, events, true);
-        sink_(R"({"event":"batch_part","op":"verify_step","pass_rows":)" + std::to_string(verified) + "}");
-        std::erase_if(live_decoders, [&](uint64_t did) {
-          const auto it = slots_.find(did);
-          return it == slots_.end() || it->second.held;
-        });
-      };
       const SessionBackend::InterleaveRowsScope rows_scope(*session_, cmd.rows);
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();

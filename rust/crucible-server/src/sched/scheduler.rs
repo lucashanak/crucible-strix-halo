@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 //! server/batch_scheduler.py: the TTFT-first choice between one prompt chunk and one packed decode step.
 //!
 //! Pauses between chunks never change bits: each request keeps its own fixed chunk schedule.
@@ -90,11 +91,16 @@ impl PendingPrefill {
     }
 }
 
-/// The result of choose: ("step", ids) or ("prefill", id).
+/// The result of choose: ("step", ids) or ("prefill", id), or a short prompt that passes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Step(Vec<u64>),
     Prefill(u64),
+    /// The short prompt `id` runs before the next launch of the overdue long prompt `behind`.
+    ShortPass {
+        id: u64,
+        behind: u64,
+    },
 }
 
 /// The keyword arguments of choose.
@@ -109,6 +115,11 @@ pub struct ChooseOptions {
     pub burst_short_rows: i64,
     /// True when every ready decoder has just completed prefill in the current burst (no established stream waiting).
     pub burst_fresh: bool,
+    /// The most rows of a prompt that may pass an overdue longer one now. 0: none may (always, without `sched=2`).
+    pub short_pass_rows: i64,
+    /// The short prompt that is passing. It goes on until its first token: the engine cuts most prompts at their last
+    /// page, so a short one takes two launches as a rule.
+    pub passing: Option<u64>,
 }
 
 impl Default for ChooseOptions {
@@ -120,6 +131,8 @@ impl Default for ChooseOptions {
             burst_drain_max: BURST_DRAIN_MAX_SECONDS,
             burst_short_rows: BURST_SHORT_ROWS,
             burst_fresh: false,
+            short_pass_rows: 0,
+            passing: None,
         }
     }
 }
@@ -152,7 +165,7 @@ pub fn choose_with(
     if !ready.is_empty() && now - last_step >= decode_bound {
         return Some(Action::Step(ready.to_vec()));
     }
-    Some(Action::Prefill(next_prefill(now, pending, rate, options.aging, options.aging_floor)))
+    Some(next_prefill(now, pending, rate, &options))
 }
 
 /// server/batch_scheduler.py: packed_mode with the default leave.
@@ -184,35 +197,48 @@ fn min_by<T: Copy, K: PartialOrd>(items: impl Iterator<Item = T>, key: impl Fn(&
     best.map(|(item, _)| item)
 }
 
-/// server/batch_scheduler.py: _next_prefill
-fn next_prefill(now: f64, pending: &[PendingPrefill], rate: f64, aging: f64, aging_floor: f64) -> u64 {
-    let fifo = |item: &&PendingPrefill| (item.admitted_at, item.request_id);
-    if let Some(first) = min_by(pending.iter().filter(|item| item.continuation), fifo) {
-        return first.request_id;
-    }
+/// True for a prompt that waited longer than its rows allow. It goes before shorter ones.
+pub fn is_overdue(item: &PendingPrefill, now: f64, rate: f64, options: &ChooseOptions) -> bool {
     let budget = |rows: i64| -> f64 {
         let r = rows.max(0) as f64;
         if rate.is_finite() && rate > 0.0 {
-            aging_floor + aging * r / rate
+            options.aging_floor + options.aging * r / rate
         } else {
             f64::INFINITY
         }
     };
-    let is_overdue = |item: &PendingPrefill| -> bool {
-        let rem = item.remaining.max(0);
-        let init = item.initial_remaining.max(rem);
-        let total_wait = now - item.admitted_at - item.credit_s.max(0.0);
-        let since_progress = match item.last_progress_at {
-            Some(t) => now - t - item.progress_credit_s.max(0.0),
-            None => total_wait,
-        };
-        total_wait >= budget(init) || since_progress >= budget(rem)
+    let rem = item.remaining.max(0);
+    let init = item.initial_remaining.max(rem);
+    let total_wait = now - item.admitted_at - item.credit_s.max(0.0);
+    let since_progress = match item.last_progress_at {
+        Some(t) => now - t - item.progress_credit_s.max(0.0),
+        None => total_wait,
     };
-    if let Some(first) = min_by(pending.iter().filter(|item| is_overdue(item)), fifo) {
-        return first.request_id;
+    total_wait >= budget(init) || since_progress >= budget(rem)
+}
+
+/// server/batch_scheduler.py: _next_prefill
+fn next_prefill(now: f64, pending: &[PendingPrefill], rate: f64, options: &ChooseOptions) -> Action {
+    let fifo = |item: &&PendingPrefill| (item.admitted_at, item.request_id);
+    let shortest = |item: &&PendingPrefill| (item.remaining, item.admitted_at, item.request_id);
+    if let Some(first) = min_by(pending.iter().filter(|item| item.continuation), fifo) {
+        return Action::Prefill(first.request_id);
+    }
+    if let Some(first) = min_by(pending.iter().filter(|item| is_overdue(item, now, rate, options)), fifo) {
+        let passing = pending.iter().find(|item| Some(item.request_id) == options.passing);
+        if let Some(short) = passing.filter(|item| item.request_id != first.request_id) {
+            return Action::ShortPass { id: short.request_id, behind: first.request_id };
+        }
+        if first.remaining > options.short_pass_rows {
+            let short = pending.iter().filter(|item| item.remaining <= options.short_pass_rows);
+            if let Some(short) = min_by(short, shortest).filter(|_| options.short_pass_rows > 0) {
+                return Action::ShortPass { id: short.request_id, behind: first.request_id };
+            }
+        }
+        return Action::Prefill(first.request_id);
     }
     // pending is not empty here (choose checks it).
-    min_by(pending.iter(), |item| (item.remaining, item.admitted_at, item.request_id)).map_or(0, |item| item.request_id)
+    Action::Prefill(min_by(pending.iter(), shortest).map_or(0, |item| item.request_id))
 }
 
 #[cfg(test)]
@@ -261,6 +287,41 @@ mod tests {
         assert_eq!(choose(10.0, &[3], &pending, 9.7, 1000.0), Some(Action::Step(vec![3])));
         let options = ChooseOptions { decode_max: 0.5, ..Default::default() };
         assert_eq!(choose_with(10.0, &[3], &pending, 9.7, 1000.0, options), Some(Action::Prefill(5)));
+    }
+
+    #[test]
+    fn a_short_prompt_passes_an_overdue_long_one() {
+        let long = pp(1, 119_547, 0.0);
+        let now = 300.0;
+        let pick = |pending: &[PendingPrefill], short_pass_rows| {
+            choose_with(now, &[], pending, 0.0, 1000.0, ChooseOptions { short_pass_rows, ..Default::default() })
+        };
+        let pass = |id| Some(Action::ShortPass { id, behind: 1 });
+        assert_eq!(pick(&[long, pp(2, 43, now)], 0), Some(Action::Prefill(1)));
+        assert_eq!(pick(&[long, pp(2, 43, now)], 1024), pass(2));
+        // The fewest rows, then the oldest, also when the short ones are overdue as well.
+        assert_eq!(pick(&[long, pp(2, 900, 1.0), pp(3, 43, 9.0), pp(4, 43, 8.0)], 1024), pass(4));
+        assert_eq!(pick(&[long, pp(2, 1024, now)], 1024), pass(2));
+        assert_eq!(pick(&[long, pp(2, 1025, now)], 1024), Some(Action::Prefill(1)));
+        assert_eq!(pick(&[long], 1024), Some(Action::Prefill(1)));
+        // An overdue prompt with 1,024 rows left goes first itself, and so does a continuation.
+        assert_eq!(pick(&[pp(1, 1024, 0.0), pp(2, 43, now)], 1024), Some(Action::Prefill(1)));
+        assert_eq!(pick(&[long, pp(2, 43, now), cont(3, 2000, now)], 1024), Some(Action::Prefill(3)));
+        // Nothing is overdue: the shortest prompt goes first, as ever.
+        assert_eq!(pick(&[pp(1, 119_547, now), pp(2, 43, now)], 1024), Some(Action::Prefill(2)));
+        // A prompt that passes goes on ahead of all but a continuation. After its end (no longer pending) it means nothing.
+        let on = |pending: &[PendingPrefill]| {
+            let options = ChooseOptions { passing: Some(3), ..Default::default() };
+            choose_with(now, &[], pending, 0.0, 1000.0, options)
+        };
+        assert_eq!(on(&[long, pp(2, 20, now), pp(3, 43, now)]), pass(3));
+        assert_eq!(on(&[long, pp(3, 43, now), cont(4, 2000, now)]), Some(Action::Prefill(4)));
+        assert_eq!(on(&[long, pp(2, 20, now)]), Some(Action::Prefill(1)));
+        assert_eq!(on(&[pp(3, 43, 0.0), pp(4, 119_547, 1.0)]), Some(Action::Prefill(3)));
+        // The decode bound comes before all of it.
+        let options = ChooseOptions { short_pass_rows: 1024, ..Default::default() };
+        let late = choose_with(now, &[7], &[long, pp(2, 43, now)], now - 0.25, 1000.0, options);
+        assert_eq!(late, Some(Action::Step(vec![7])));
     }
 
     #[test]

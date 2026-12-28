@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Qwen3.8-Flash-Next EXL3 weights on the GPU: tensor layout conversion and a
 // parallel loader. Everything lives in a few large device arenas.
 #pragma once
@@ -11,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -30,6 +32,8 @@
 #include "../../exl3/row_policy.h"
 #include "weight_validation.h"
 #include "load_plan.h"
+#include "fast_plan.h"
+#include "load_arena.h"
 #include "geometry.h"
 #include "static_layout.h"
 #include "../../gfx1151/warmup.h"
@@ -131,6 +135,9 @@ struct Model {
   bool mtp_native_fp8_bf16 = false;  // true: mtp.layers.0 uses native BF16 dense + FP8 128x128 MoE (e.g. 1207 mtp4 sidecar)
   size_t bytes = 0;
   std::vector<DeviceSpan> buffers;
+  // Two-device split: the spans on the experts' device. Never in `buffers`, which the card's warm-up reads.
+  std::vector<DeviceSpan> expert_buffers;
+  size_t expert_bytes = 0;  // the part of `bytes` that is on the experts' device
   uint8_t* static_base = nullptr;
   size_t static_bytes = 0;
   // True when ok(layer) holds for every trunk layer (the MTP block is not one). The model owns the layer walk.
@@ -141,59 +148,18 @@ struct Model {
   }
 };
 
-// Smaller arenas limit unused reservation and retry high-order allocation more
-// often when the kernel falls back to small physical pages.
-class Arena {
- public:
-  explicit Arena(size_t chunk = size_t(256) << 20, bool single = false)
-      : chunk_(chunk), single_(single) {}
-  uint8_t* Alloc(size_t n) {
-    n = AlignWeightBytes(n);
-    if (single_ && (n > chunk_ || (cur_ && n > chunk_ - off_))) {
-      std::fprintf(stderr, "load error: static arena capacity exceeded\n");
-      std::exit(1);
-    }
-    if (n > chunk_) {
-      uint8_t* p;
-      HIP_OK(hipMalloc(&p, n));
-      buffers_.push_back({p,n});
-#ifdef CRUCIBLE_QSA_TRACE
-      TraceBuffer(p,n);
-#endif
-      total_ += n;
-      reserved_ += n;
-      return p;
-    }
-    if (!cur_ || n > chunk_ - off_) {
-      HIP_OK(hipMalloc(&cur_, chunk_));
-      reserved_ += chunk_;
-      buffers_.push_back({cur_,chunk_});
-#ifdef CRUCIBLE_QSA_TRACE
-      TraceBuffer(cur_,chunk_);
-#endif
-      off_ = 0;
-    }
-    uint8_t* p = cur_ + off_;
-    off_ += n;
-    total_ += n;
-    return p;
-  }
-  size_t total() const { return total_; }
-  size_t reserved() const { return reserved_; }
-  const std::vector<DeviceSpan>& buffers() const { return buffers_; }
-  uint8_t* base() const { return cur_; }
-
- private:
-  std::vector<DeviceSpan> buffers_;
-  const size_t chunk_;
-  const bool single_;
-  uint8_t* cur_ = nullptr;
-  size_t off_ = 0, total_ = 0, reserved_ = 0;
-};
+// CRUCIBLE_FN_LOAD: how the weights are read, never what is loaded (exl3/fast_load.h).
+inline fast_load::Options FastLoadOptions() {
+  try {
+    return fast_load::ParseOptions(SwitchText("CRUCIBLE_FN_LOAD"), "CRUCIBLE_FN_LOAD");
+  } catch (const std::invalid_argument& e) { SwitchFatal(e.what()); }
+}
 
 class Loader {
  public:
-  explicit Loader(const std::string& dir, bool vision = false) : dir_(dir), ck_(dir) {
+  explicit Loader(const std::string& dir, bool vision = false)
+      : dir_(dir), fast_(FastLoadOptions()), trace_(fast_.trace, "fn"), ck_(dir) {
+    trace_("index read");
     if (AttachCheckpointSidecars(ck_, dir, vision)) {
       std::fprintf(stderr, "mtp patch: loaded mtp_fc_hidden_bf16.safetensors\n");
     }
@@ -219,6 +185,7 @@ class Loader {
     native_fp8_bf16_ = CheckpointIsNativeFp8Bf16(ck_);
     mtp_native_fp8_bf16_ = MtpLayerIsNativeFp8Bf16(ck_);
     ValidateCheckpoint(ck_);
+    trace_("checkpoint validated");
     // Validation has read every shard header, so the count is complete; a run log shows that a mix loaded.
     if (ck_.mixed()) std::fprintf(stderr, "mixed pack: the index picks each tensor; %zu copies in other shards skipped\n", ck_.shadowed());
   }
@@ -273,9 +240,13 @@ class Loader {
     const std::string M = L + "mlp.";
     y.moe.router = Concat16({M + "gate.weight", M + "shared_expert_gate.weight"});
     QueueRouterHuff(M + "gate.weight", M + "shared_expert_gate.weight", &y.moe.router_huff);
+    // Two-device split: the shared expert of a remote layer goes with its routed experts, not to the static arena.
+    Arena* const dense_arena = active_;
+    if (moe_arena_ != &arena_) active_ = moe_arena_;
     LoadLin(M + "shared_expert.gate_proj", y.moe.sg, 0, use_fp8_bf16);
     LoadLin(M + "shared_expert.up_proj", y.moe.su, 0, use_fp8_bf16);
     LoadLin(M + "shared_expert.down_proj", y.moe.sd, 0, use_fp8_bf16);
+    active_ = dense_arena;
     if (use_fp8_bf16) {
       y.moe.is_fp8 = true;
       y.moe.fp8_experts.resize(kExperts);
@@ -340,7 +311,8 @@ class Loader {
   // (ValidateVision in weight_validation.h, which also accepts BF16 for the F16 vision tensors).
   void ValidateVision(const std::string& P) { crucible::ValidateVision(ck_, P); }
 
-  void Load(Model& m, bool streaming = false) {
+  void Load(Model& m, bool streaming = false, const SplitPlacement* split = nullptr) {
+    if (split) UseSplit(*split);
     m.native_fp8_bf16 = native_fp8_bf16_;
     m.mtp_native_fp8_bf16 = mtp_native_fp8_bf16_;
     // EXL3 static-arena streaming lookahead applies to EXL3 packs only.
@@ -348,7 +320,7 @@ class Loader {
     streaming_ = streaming;
     const std::string P = "model.language_model.";
     auto t0 = std::chrono::steady_clock::now();
-    const size_t planned = streaming ? ExpectedStaticBytes(ck_, kLayers, hc8_, mtp_hc8_) : 0;
+    const size_t planned = streaming ? ExpectedStaticBytes(ck_, kLayers, hc8_, mtp_hc8_) - RemoteSharedBytes() : 0;
     Arena static_arena(streaming ? StaticArenaCapacity(planned) : size_t(2) << 20, true);
     if (!native_fp8_bf16_ && !ck_.Has(P + "embed_tokens.weight") && ck_.Has(P + "embed_tokens.trellis"))
       m.embed = EmbedTrellisW(P + "embed_tokens");
@@ -357,8 +329,10 @@ class Loader {
     if (streaming) active_ = &static_arena;
     for (int l = 0; l < kLayers; ++l) {
       if (streaming && PleBefore(l)) PleW(P + kPleTensor, m.ple);
+      moe_arena_ = Remote(l) ? expert_arena_.get() : &arena_;
       LayerW(P + "layers." + std::to_string(l) + ".", m.L[l], IsQsa(l));
     }
+    moe_arena_ = &arena_;  // the MTP layer keeps its experts on the card
     if (streaming) {
       LoadHc(P + "hyper_connection_mixer.", false, m.final_hc);
       LoadLin("lm_head", m.head, FrontSplits({"lm_head"})[0]);
@@ -381,28 +355,40 @@ class Loader {
     m.static_base = static_arena.base();
     m.static_bytes = static_arena.total();
     active_ = &arena_;
-    Run();
+    trace_("memory reserved, tasks planned");
+    std::vector<std::pair<uint8_t*, size_t>> written;
+    if (fast_.sums) for (const Task& t : tasks_) written.push_back({t.dst, t.bytes});
+    if (!fast_.fast || !FastRun()) Run();
+    trace_("weights read");
     RunHuffJobs();
-    for (int l = 0; l < kLayers; ++l) Upload(m.L[l].moe);
+    for (int l = 0; l < kLayers; ++l) {
+      std::optional<LoadDeviceScope> scope;
+      if (Remote(l)) scope.emplace(split_.experts_device);
+      Upload(m.L[l].moe);
+    }
     Upload(m.mtp.L.moe);
-    m.bytes = arena_.total() + static_arena.total();
+    trace_("expert tables");
+    if (fast_.sums) PrintSums(m, written);
+    m.expert_bytes = expert_arena_ ? expert_arena_->total() : 0;
+    m.bytes = arena_.total() + static_arena.total() + m.expert_bytes;
     m.buffers = arena_.buffers();
     const auto& static_buffers = static_arena.buffers();
     m.buffers.insert(m.buffers.end(), static_buffers.begin(), static_buffers.end());
-    for (int l = 0; l < kLayers; ++l) {
-      if (m.L[l].moe.is_fp8)
-        m.buffers.push_back({m.L[l].moe.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts});
-      else
-        m.buffers.push_back({m.L[l].moe.d_experts, sizeof(ExpertPtrs) * kExperts});
-    }
-    if (m.mtp.L.moe.is_fp8)
-      m.buffers.push_back({m.mtp.L.moe.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts});
-    else
-      m.buffers.push_back({m.mtp.L.moe.d_experts, sizeof(ExpertPtrs) * kExperts});
+    if (expert_arena_) m.expert_buffers = expert_arena_->buffers();
+    const auto table = [](const Moe& mo) {
+      return mo.is_fp8 ? DeviceSpan{mo.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts}
+                       : DeviceSpan{mo.d_experts, sizeof(ExpertPtrs) * kExperts};
+    };
+    for (int l = 0; l < kLayers; ++l) (Remote(l) ? m.expert_buffers : m.buffers).push_back(table(m.L[l].moe));
+    m.buffers.push_back(table(m.mtp.L.moe));
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "loaded %.2f GB in %.1f s (%zu tasks)\n", m.bytes / 1e9, s, ndone_.load());
     std::fprintf(stderr, "weight payload %zu bytes, arena reserved %zu bytes, staging peak %zu bytes\n",
-                 m.bytes, arena_.reserved() + static_arena.reserved(), stage_peak_.load());
+                 m.bytes, arena_.reserved() + static_arena.reserved() + (expert_arena_ ? expert_arena_->reserved() : 0),
+                 stage_peak_.load());
+    if (expert_arena_)
+      std::fprintf(stderr, "split: experts of trunk layers below %d: %.2f GB on device %d; other weights: %.2f GB on device 0\n",
+                   split_.remote_layers, m.expert_bytes / 1e9, split_.experts_device, (m.bytes - m.expert_bytes) / 1e9);
     std::fprintf(stderr, "front tile order: %d of %d dense matrices\n", front_count_, front_total_);
     if (hc8_)
       std::fprintf(stderr, "HC int8 (CRUCIBLE_HC_WMMA=2): %d sites, fn group %d, up group %d\n", hc8_sites_,
@@ -460,8 +446,55 @@ class Loader {
  private:
   using Task = LoadTask;
 
+  // Two-device split. The card is device 0 and stays current; only the expert arena, the expert tables and the load
+  // tasks of both use the experts' device.
+  void UseSplit(const SplitPlacement& split) {
+#ifdef QWEN4_MODEL_TARGET
+    (void)split;
+    Die("the two-device split has no Qwen4 loader");
+#else
+    if (expert_arena_) Die("a split loader loads one model");
+    if (split.experts_device < 0 || split.remote_layers < 0 || split.remote_layers > kLayers)
+      Die("split placement: experts device " + std::to_string(split.experts_device) + ", remote layers " +
+          std::to_string(split.remote_layers) + " of " + std::to_string(kLayers));
+    // Their expert layout and Huffman copies have no placement here.
+    if (native_fp8_bf16_ || mtp_native_fp8_bf16_) Die("the two-device split needs an EXL3 checkpoint, not native FP8");
+    int current = -1;
+    HIP_OK(hipGetDevice(&current));
+    if (current != split::Runtime::Card()) Die("a split load must start with the card (device 0) current");
+    split_ = split;
+    expert_arena_ = std::make_unique<Arena>(size_t(256) << 20, false, split.experts_device);
+#endif
+  }
+  bool Remote(int layer) const { return layer < split_.remote_layers; }
+
+  // Bytes that ExpectedStaticBytes counts for the shared experts of the remote layers.
+  size_t RemoteSharedBytes() {
+    StaticLayout<st::Checkpoint> shared(ck_);
+    for (int l = 0; l < split_.remote_layers; ++l)
+      for (const char* n : {"gate_proj", "up_proj", "down_proj"})
+        shared.Lin("model.language_model.layers." + std::to_string(l) + ".mlp.shared_expert." + n);
+    return shared.bytes();
+  }
+
   const uint8_t* Src(const std::string& n, size_t* bytes = nullptr) { return ck_.Data(n, bytes); }
   const st::TensorInfo& Info(const std::string& n) { return ck_.Info(n); }
+  // Small values that stay on the host. The fast load checks them against the receipt afterwards.
+  void HostCopy(const std::string& n, void* to, size_t bytes) {
+    std::memcpy(to, Src(n), bytes);
+    host_reads_.push_back(n);
+  }
+
+  // While the fast load runs the tasks of one read, this thread's view says where the checked copy of the mapped bytes is.
+  // A conversion reads its sources only through At. Without a view (the stock load) that is the mapping itself.
+  struct View { const uint8_t* mapped; size_t bytes; const uint8_t* checked; };
+  inline static thread_local const View* view_ = nullptr;
+  static const uint8_t* At(const uint8_t* mapped, size_t bytes) {
+    if (!view_) return mapped;
+    if (mapped < view_->mapped || bytes > view_->bytes || size_t(mapped - view_->mapped) > view_->bytes - bytes)
+      Die("a conversion reads outside the tensors that it lists");
+    return view_->checked + (mapped - view_->mapped);
+  }
 
   uint16_t* EmbedTrellisW(const std::string& p) {
     const auto& ti = Info(p + ".trellis");
@@ -493,7 +526,7 @@ class Loader {
     size_t b;
     const uint8_t* s = Src(n, &b);
     uint8_t* d = active_->Alloc(b);
-    tasks_.push_back({b, d, s, nullptr});
+    tasks_.push_back({b, d, s, nullptr, {n}});
     return d;
   }
 
@@ -506,16 +539,17 @@ class Loader {
       const size_t cnt = b / 4;
       uint8_t* d = active_->Alloc(b);
       if (add == 0.f) {
-        tasks_.push_back({b, d, s, nullptr});
+        tasks_.push_back({b, d, s, nullptr, {n}});
       } else {
         tasks_.push_back({b, d, nullptr, [=](uint8_t* buf) {
                             float* out = reinterpret_cast<float*>(buf);
+                            const uint8_t* in = At(s, b);
                             for (size_t i = 0; i < cnt; ++i) {
                               float v;
-                              std::memcpy(&v, s + i * 4, 4);
+                              std::memcpy(&v, in + i * 4, 4);
                               out[i] = v + add;
                             }
-                          }});
+                          }, {n}});
       }
       return reinterpret_cast<float*>(d);
     }
@@ -525,8 +559,9 @@ class Loader {
     uint8_t* d = active_->Alloc(cnt * 4);
     tasks_.push_back({cnt * 4, d, nullptr, [=](uint8_t* buf) {
                         float* out = reinterpret_cast<float*>(buf);
-                        for (size_t i = 0; i < cnt; ++i) out[i] = ToF(Read16(s, i), bf) + add;
-                      }});
+                        const uint8_t* in = At(s, b);
+                        for (size_t i = 0; i < cnt; ++i) out[i] = ToF(Read16(in, i), bf) + add;
+                      }, {n}});
     return reinterpret_cast<float*>(d);
   }
 
@@ -559,7 +594,7 @@ class Loader {
     size_t off = 0;
     for (size_t i = 0; i < parts.size(); ++i) {
       const auto [s, b] = parts[i];
-      if (s) tasks_.push_back({b, d + off, s, nullptr});
+      if (s) tasks_.push_back({b, d + off, s, nullptr, {names[i]}});
       else {
         auto v = converted[i];
         tasks_.push_back({b, d + off, nullptr, [v](uint8_t* buf) { std::memcpy(buf, v->data(), v->size() * 2); }});
@@ -609,10 +644,11 @@ class Loader {
     const size_t T = TileDwords(K), o = off;  // 8 K dwords; a half width: lane_window.h
     fills.push_back([=](uint8_t* buf) {
       uint32_t* out = reinterpret_cast<uint32_t*>(buf + o);
+      const uint8_t* in = At(src, size_t(A) * B * T * 4);
       for (int b = 0; b < B; ++b)
         for (int a = 0; a < A; ++a) {
           const size_t tile = front_s ? FrontTile(b, a, A, B, front_s) : (size_t)b * A + a;
-          std::memcpy(out + tile * T, src + ((size_t)a * B + b) * T * 4, T * 4);
+          std::memcpy(out + tile * T, in + ((size_t)a * B + b) * T * 4, T * 4);
         }
     });
     off += (size_t)A * B * T * 4;
@@ -625,7 +661,7 @@ class Loader {
     const uint8_t* s = Src(n, &b);
     if (Info(n).dtype != "F16") ck_.Error(n, "expected dtype F16");
     const size_t o = off;
-    fills.push_back([=](uint8_t* buf) { std::memcpy(buf + o, s, b); });
+    fills.push_back([=](uint8_t* buf) { std::memcpy(buf + o, At(s, b), b); });
     off += (b + 255) & ~size_t(255);
   }
 
@@ -658,9 +694,11 @@ class Loader {
       off = (off + 255) & ~size_t(255);
     }
     if (off > total) Die("layout overflow");
+    std::vector<std::string> sources;
+    for (const auto& p : prefixes) for (const char* part : {".trellis", ".suh", ".svh"}) sources.push_back(p + part);
     tasks_.push_back({off, d, nullptr, [fills](uint8_t* buf) {
                         for (auto& f : fills) f(buf);
-                      }});
+                      }, std::move(sources)});
   }
 
   void LoadLin(const std::string& p, Lin& L, int front_s = 0, bool force_bf16 = false) {
@@ -812,7 +850,7 @@ class Loader {
 
   void Fp8ExpertW(const std::string& p, qwen4::Fp8ExpertPtrs& e) {
     Arena* previous = active_;
-    active_ = &arena_;
+    active_ = moe_arena_;
     const char* projs[3] = {"gate_proj", "up_proj", "down_proj"};
     for (int i = 0; i < 3; ++i) {
       const std::string base = p + projs[i];
@@ -824,7 +862,7 @@ class Loader {
 
   void ExpertW(const std::string& p, ExpertPtrs& e) {
     Arena* previous = active_;
-    active_ = &arena_;
+    active_ = moe_arena_;
     Lin g, u, d;
     LinGroup({p + "gate_proj", p + "up_proj", p + "down_proj"}, {&g, &u, &d});
     const Lin* ls[3] = {&g, &u, &d};
@@ -861,6 +899,7 @@ class Loader {
     const int M = h.M;
     const size_t fb = (size_t)M * kWide * 2, ffb = (size_t)(M + 15) / 16 * 16 * kWide * 2;
     const auto fn = HcFn(p, inject);
+    const auto fn_sources = HcFnSources(p, inject);
     uint8_t* uf = active_->Alloc(ub);
     uint8_t* ff = active_->Alloc(ffb);
     uint8_t* uw = arena_.Alloc(ub);
@@ -868,26 +907,28 @@ class Loader {
     if (ubf) {
       tasks_.push_back({ub, uw, nullptr, [=](uint8_t* buf) {
                           _Float16* out = reinterpret_cast<_Float16*>(buf);
+                          const uint8_t* in = At(usrc, ub);
                           const size_t n = (size_t)kWide * kRank;
-                          for (size_t i = 0; i < n; ++i) out[i] = (_Float16)ToF(Read16(usrc, i), true);
-                        }});
+                          for (size_t i = 0; i < n; ++i) out[i] = (_Float16)ToF(Read16(in, i), true);
+                        }, {un}});
       tasks_.push_back({ub, uf, nullptr, [=](uint8_t* buf) {
                           std::vector<_Float16> tmp((size_t)kWide * kRank);
-                          for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = (_Float16)ToF(Read16(usrc, i), true);
+                          const uint8_t* in = At(usrc, ub);
+                          for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = (_Float16)ToF(Read16(in, i), true);
                           HcUpFragOrder(tmp.data(), reinterpret_cast<_Float16*>(buf));
-                        }});
+                        }, {un}});
     } else {
-      tasks_.push_back({ub, uw, usrc, nullptr});
+      tasks_.push_back({ub, uw, usrc, nullptr, {un}});
       tasks_.push_back({ub, uf, nullptr, [=](uint8_t* buf) {
-                          HcUpFragOrder(reinterpret_cast<const _Float16*>(usrc), reinterpret_cast<_Float16*>(buf));
-                        }});
+                          HcUpFragOrder(reinterpret_cast<const _Float16*>(At(usrc, ub)), reinterpret_cast<_Float16*>(buf));
+                        }, {un}});
     }
-    tasks_.push_back({fb, fw, nullptr, fn});
+    tasks_.push_back({fb, fw, nullptr, fn, fn_sources});
     tasks_.push_back({ffb, ff, nullptr, [=](uint8_t* buf) {
                         std::vector<_Float16> w((size_t)M * kWide);
                         fn(reinterpret_cast<uint8_t*>(w.data()));
                         HcFnFragOrder(w.data(), M, reinterpret_cast<_Float16*>(buf));
-                      }});
+                      }, fn_sources});
     h.fn = reinterpret_cast<__half*>(fw);
     h.up = reinterpret_cast<__half*>(uw);
     h.fnf = reinterpret_cast<__half*>(ff);
@@ -895,6 +936,11 @@ class Loader {
     return h;
   }
 
+  static std::vector<std::string> HcFnSources(const std::string& p, bool inject) {
+    std::vector<std::string> names{p + "input_mix_weight_down.weight", p + "hc_norm.weight"};
+    if (inject) names.push_back(p + "block_inject_weight.weight");
+    return names;
+  }
   // fp16 fn = [down; inject] * (1 + w), row-major [M][kWide].
   std::function<void(uint8_t*)> HcFn(const std::string& p, bool inject) {
     const std::string dn = p + "input_mix_weight_down.weight";
@@ -908,11 +954,15 @@ class Loader {
     const int M = kRank + (inject ? kStreams : 0);
     return [=](uint8_t* buf) {
       _Float16* out = reinterpret_cast<_Float16*>(buf);
+      const size_t line = (size_t)kWide * 2;
+      const uint8_t* const down_in = At(down, kRank * line);
+      const uint8_t* const inj_in = inj ? At(inj, kStreams * line) : nullptr;
+      const uint8_t* const nw_in = At(nw, line);
       for (int m = 0; m < M; ++m) {
-        const uint8_t* row = m < kRank ? down + (size_t)m * kWide * 2 : inj + (size_t)(m - kRank) * kWide * 2;
+        const uint8_t* row = m < kRank ? down_in + m * line : inj_in + (m - kRank) * line;
         const bool rbf = m < kRank ? dbf : ibf;
         for (int c = 0; c < kWide; ++c)
-          out[(size_t)m * kWide + c] = (_Float16)(ToF(Read16(row, c), rbf) * (1.f + ToF(Read16(nw, c), nbf)));
+          out[(size_t)m * kWide + c] = (_Float16)(ToF(Read16(row, c), rbf) * (1.f + ToF(Read16(nw_in, c), nbf)));
       }
     };
   }
@@ -931,6 +981,7 @@ class Loader {
     if (ub != (size_t)kWide * kRank * 2) ck_.Error(un, "unexpected HC up size");
     const int M = h.M;
     const auto fn = HcFn(p, inject);
+    const auto fn_sources = HcFnSources(p, inject);
     const size_t fb = Hc8Bytes(M, kWide, kHc8FnGroup), upb = Hc8Bytes(kWide, kRank, kHc8UpGroup);
     uint8_t* fq = active_->Alloc(fb);
     uint8_t* uq = active_->Alloc(upb);
@@ -941,32 +992,34 @@ class Loader {
                         fn(reinterpret_cast<uint8_t*>(w.data()));
                         std::memset(buf, 0, fb);
                         Hc8Quantize(w.data(), M, kWide, kHc8FnGroup, buf, nullptr);
-                      }});
+                      }, fn_sources});
     tasks_.push_back({(size_t)M * kWide * 2, fw, nullptr, [=](uint8_t* buf) {
                         fn(buf);
                         auto* w = reinterpret_cast<_Float16*>(buf);
                         Hc8Quantize(w, M, kWide, kHc8FnGroup, nullptr, w);
-                      }});
+                      }, fn_sources});
     tasks_.push_back({upb, uq, nullptr, [=](uint8_t* buf) {
                         std::memset(buf, 0, upb);
+                        const uint8_t* in = At(usrc, ub);
                         if (ubf) {
                           std::vector<_Float16> tmp((size_t)kWide * kRank);
-                          for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = (_Float16)ToF(Read16(usrc, i), true);
+                          for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = (_Float16)ToF(Read16(in, i), true);
                           Hc8Quantize(tmp.data(), kWide, kRank, kHc8UpGroup, buf, nullptr);
                         } else {
-                          Hc8Quantize(reinterpret_cast<const _Float16*>(usrc), kWide, kRank, kHc8UpGroup, buf, nullptr);
+                          Hc8Quantize(reinterpret_cast<const _Float16*>(in), kWide, kRank, kHc8UpGroup, buf, nullptr);
                         }
-                      }});
+                      }, {un}});
     tasks_.push_back({ub, uw, nullptr, [=](uint8_t* buf) {
                         auto* w = reinterpret_cast<_Float16*>(buf);
+                        const uint8_t* in = At(usrc, ub);
                         if (ubf) {
                           const size_t n = (size_t)kWide * kRank;
-                          for (size_t i = 0; i < n; ++i) w[i] = (_Float16)ToF(Read16(usrc, i), true);
+                          for (size_t i = 0; i < n; ++i) w[i] = (_Float16)ToF(Read16(in, i), true);
                         } else {
-                          std::memcpy(buf, usrc, ub);
+                          std::memcpy(buf, in, ub);
                         }
                         Hc8Quantize(w, kWide, kRank, kHc8UpGroup, nullptr, w);
-                      }});
+                      }, {un}});
     h.fn = reinterpret_cast<__half*>(fw);
     h.up = reinterpret_cast<__half*>(uw);
     h.q8 = {fq, uq};
@@ -983,10 +1036,9 @@ class Loader {
     const std::string PE = p + "ple_embedding.";
     const std::string N = PE + "ngram_embedding.";
     const bool qwen4_meta = ck_.Has(PE + "layer_multipliers");
-    std::memcpy(e.mult, Src(qwen4_meta ? (PE + "layer_multipliers") : (N + "layer_multipliers")), sizeof(e.mult));
-    std::memcpy(e.vocab, Src(qwen4_meta ? (PE + "ngram_heads_vocab_sizes") : (N + "head_vocab_sizes")),
-                sizeof(e.vocab));
-    std::memcpy(e.offset, Src(qwen4_meta ? (PE + "ngram_heads_offsets") : (N + "head_offsets")), sizeof(e.offset));
+    HostCopy(qwen4_meta ? (PE + "layer_multipliers") : (N + "layer_multipliers"), e.mult, sizeof(e.mult));
+    HostCopy(qwen4_meta ? (PE + "ngram_heads_vocab_sizes") : (N + "head_vocab_sizes"), e.vocab, sizeof(e.vocab));
+    HostCopy(qwen4_meta ? (PE + "ngram_heads_offsets") : (N + "head_offsets"), e.offset, sizeof(e.offset));
     if (ck_.Has(N + "head_bias")) e.head_bias = Concat16({N + "head_bias"});
 
     const bool has_exl3 = ck_.Has(N + "trellis") || ck_.Has(N + "shard_0.trellis");
@@ -1092,9 +1144,12 @@ class Loader {
     return d.hc8;
   }
 
-  static bool PleHost() {
+  // The table does not fit on the card, so a split load has the host table as its default and refuses 0.
+  bool PleHost() const {
     try {
-      return RowPolicyInt("CRUCIBLE_PLE_HOST", 0, 0, 1) != 0;
+      const bool host = RowPolicyInt("CRUCIBLE_PLE_HOST", expert_arena_ ? 1 : 0, 0, 1) != 0;
+      if (expert_arena_ && !host) DieSwitch("CRUCIBLE_PLE_HOST=0 does not work with CRUCIBLE_SPLIT");
+      return host;
     } catch (const std::invalid_argument& error) {
       DieSwitch(error.what());
     }
@@ -1112,7 +1167,7 @@ class Loader {
     return 0;
   }
 
-  static const char* PleBf16() {
+  const char* PleBf16() const {
     try {
       return PleBf16Path(crucible::SwitchText("CRUCIBLE_PLE_BF16"), PleHost());
     } catch (const std::invalid_argument& error) {
@@ -1192,16 +1247,31 @@ class Loader {
     // Pieces of a large direct copy go to all workers (a multiple of the stage size).
     constexpr size_t kDirectPiece = 4 * kStage;
     tasks_ = SplitDirectTasks(std::move(tasks_), kDirectPiece);
+    // Two-device split: the card's weights first, then the experts. The destination decides the device, so a task
+    // cannot disagree with its arena. Without a split every task is before first_expert.
+    size_t first_expert = tasks_.size();
+    if (expert_arena_)
+      first_expert = std::stable_partition(tasks_.begin(), tasks_.end(),
+                                           [&](const Task& t) { return !expert_arena_->Owns(t.dst); }) - tasks_.begin();
+    const unsigned stage_flags = expert_arena_ ? hipHostMallocPortable : hipHostMallocDefault;
     std::atomic<size_t> next{0};
     auto work = [&]() {
       uint8_t* stage = nullptr;
       size_t capacity = kStage;
-      HIP_OK(hipHostMalloc(&stage, capacity));
+      HIP_OK(hipHostMalloc(&stage, capacity, stage_flags));
       StageAdded(capacity);
-      hipStream_t st;
-      HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+      // One stream per device; a new thread starts on device 0, the card.
+      hipStream_t card_stream = nullptr, expert_stream = nullptr;
+      HIP_OK(hipStreamCreateWithFlags(&card_stream, hipStreamNonBlocking));
       for (size_t i; (i = next++) < tasks_.size();) {
         Task& t = tasks_[i];
+        std::optional<LoadDeviceScope> scope;
+        hipStream_t st = card_stream;
+        if (i >= first_expert) {
+          scope.emplace(split_.experts_device);
+          if (!expert_stream) HIP_OK(hipStreamCreateWithFlags(&expert_stream, hipStreamNonBlocking));
+          st = expert_stream;
+        }
         if (t.direct) {
           // Chunked through pinned staging: pageable mmap copies are slow.
           const uint8_t* s = static_cast<const uint8_t*>(t.direct);
@@ -1216,16 +1286,18 @@ class Loader {
             HIP_OK(hipHostFree(stage));
             stage_live_.fetch_sub(capacity);
             capacity = t.bytes;
-            HIP_OK(hipHostMalloc(&stage, capacity));
+            HIP_OK(hipHostMalloc(&stage, capacity, stage_flags));
             StageAdded(capacity);
           }
+          if (fast_.sums) std::memset(stage, 0, t.bytes);  // the padding between tensors would hold old bytes
           t.fill(stage);
           HIP_OK(hipMemcpyAsync(t.dst, stage, t.bytes, hipMemcpyHostToDevice, st));
           HIP_OK(hipStreamSynchronize(st));
         }
         ++ndone_;
       }
-      HIP_OK(hipStreamDestroy(st));
+      if (expert_stream) HIP_OK(hipStreamDestroy(expert_stream));
+      HIP_OK(hipStreamDestroy(card_stream));
       HIP_OK(hipHostFree(stage));
       stage_live_.fetch_sub(capacity);
     };
@@ -1452,11 +1524,20 @@ class Loader {
     while (peak < live && !stage_peak_.compare_exchange_weak(peak, live)) {}
   }
 
+#include "fast_run.inc"
+
   std::atomic<size_t> stage_live_{0}, stage_peak_{0};
   const std::string dir_;
+  const fast_load::Options fast_;
+  const fast_load::Trace trace_;
+  std::vector<std::string> host_reads_;
   st::Checkpoint ck_;
   Arena arena_;
   Arena* active_ = &arena_;
+  // Two-device split (UseSplit); without it expert_arena_ is null and moe_arena_ stays &arena_.
+  SplitPlacement split_;
+  std::unique_ptr<Arena> expert_arena_;
+  Arena* moe_arena_ = &arena_;  // the experts of the layer that LayerW loads now
   int front_count_ = 0, front_total_ = 0;
   bool streaming_ = false;
   bool native_fp8_bf16_ = false;

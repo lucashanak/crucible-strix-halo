@@ -1,5 +1,8 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Included by engine.hip after the Engine class (needs Engine, ParseIds, Now).
 #pragma once
+
+#include "../runtime/prefill_lanes.h"
 
 // Loads the checkpoint once and runs prefill configurations back to back:
 // crucible pfbench CKPT --prefill MAX RUN... with
@@ -32,6 +35,13 @@ int PrefillBench(int argc, char** argv) {
     std::stringstream ss; ss << in.rdbuf();
     const std::vector<int> ids = ParseIds(ss.str());
     if (ids.empty() || !ValidTokenIds(ids, kVocab) || ids.size() > 32768) return 2;
+    // The rows of each full launch, and of the last one.
+    for (const int rows : {(int)std::min<size_t>(v[0], ids.size()), (int)((ids.size() - 1) % v[0]) + 1})
+      if (crucible::PrefillLanes::ShortTail(rows, eng.PrefillLaneRows())) {
+        std::fprintf(stderr, "pfbench: a launch of %d rows ends in a lane of 8 rows or fewer (lanes of %d rows)\n", rows,
+                     eng.PrefillLaneRows());
+        return 2;
+      }
     // moe_rm 0 selects the default shapes, which follow the chunk rows.
     const PrefillTiles tiles = v[1] == 0 ? PrefillTiles{} : PrefillTiles{true,
         {std::min(8, ParseRows(v[1])), v[2] != 0}, {ParseRows(v[3]), v[4] != 0},

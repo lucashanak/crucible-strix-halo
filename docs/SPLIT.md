@@ -1,0 +1,209 @@
+# One model on two GPUs
+
+This page describes what my fork adds to [Crucible](https://github.com/jaedync/crucible-strix-halo) v0.61.0.
+The fork is not made or supported by the Crucible authors.
+Please report problems with the split to this fork, not to them.
+
+- [How it works](#how-it-works)
+- [What you need](#what-you-need)
+- [Build](#build)
+- [Start](#start)
+- [CRUCIBLE_SPLIT](#crucible_split)
+- [Fast load](#fast-load)
+- [Measured](#measured)
+- [Limits](#limits)
+- [Changes to Crucible](#changes-to-crucible)
+
+## How it works
+
+The integrated GPU of the Ryzen AI Max computes the MoE experts from system memory.
+The Radeon RX 7900 XTX computes all other layers and holds the K/V cache.
+In every layer the card sends rows to the integrated GPU and gets the expert outputs back, through pinned system memory.
+The code is in [engine/split](../engine/split/README.md).
+With `CRUCIBLE_SPLIT` unset, no split code runs.
+
+Two models work: Mistral 5 Nano (called NemoChonk or Nano in the code) and Flash-Next.
+I use Flash-Next with the Swift 1.5 weights.
+
+## What you need
+
+- A Ryzen AI Max+ 395 with Radeon 8060S (`gfx1151`) and 128 GB of memory. I have not tried less memory.
+- A Radeon RX 7900 XTX (`gfx1100`, 24 GB). Mine is connected over USB4. I have not tried another card.
+- ROCm. My build uses ROCm 10.1.
+- The card at its normal voltage. On my card an undervolt of 50 mV gave wrong sums without an error.
+
+| Model | Folder |
+|---|---|
+| Mistral 5 Nano | the checkpoint, and the `full-k54` trunk ([guide](models/nemochonk.md)) |
+| Swift 1.5 Flash-Next | the EXL3 pack with 4.05 bpw, from `SharkWipf/Swift-1.5-Qwen3.8-Flash-Next-exl3` on Hugging Face |
+
+## Build
+
+The plugins need code for both GPUs, so `GPU_ARCH` has two names.
+The release files of Crucible do not contain the split, and `./crucible update` would replace this build with one of them.
+
+```sh
+cmake -G Ninja -S . -B build/split -DCMAKE_BUILD_TYPE=Release \
+  -DROCM_PATH=/opt/rocm -DHIPCC=/opt/rocm/bin/hipcc -DGPU_ARCH=gfx1151,gfx1100
+ninja -C build/split lib/libcrucible_flashnext.so lib/libcrucible_nemochonk.so
+cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible
+```
+
+I build this way inside a Nix shell with ROCm 10.1. The paths under `/opt/rocm` are the usual ones; I did not test them.
+
+## Start
+
+The card must be HIP device 0 and the integrated GPU device 1.
+On my machine HIP lists them the other way round, so I set `HIP_VISIBLE_DEVICES=1,0`.
+
+Mistral 5 Nano:
+
+```sh
+export HIP_VISIBLE_DEVICES=1,0 CRUCIBLE_PLUGIN_DIR=$PWD/build/split/lib
+export CRUCIBLE_SPLIT=1,order=4
+export CRUCIBLE_NEMO_LOAD=fast,receipt=$HOME/nemo-load.receipt
+rust/target/release/crucible serve --port 8000 --ctx 262144 --streams 8 \
+  --trunk /models/mistral-5-nano-k54 --prefill-interleave 5 /models/mistral-5-nano
+```
+
+Swift 1.5 Flash-Next:
+
+```sh
+export HIP_VISIBLE_DEVICES=1,0 CRUCIBLE_PLUGIN_DIR=$PWD/build/split/lib
+export CRUCIBLE_SPLIT=1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1
+export CRUCIBLE_FN_LOAD=fast,receipt=$HOME/fn-load.receipt
+export CRUCIBLE_PLE_HOST=1 CRUCIBLE_PLE_FETCH=1 CRUCIBLE_COMPACT_STATE=1
+export CRUCIBLE_DRAFT_HEAD=q2 CRUCIBLE_DRAFT_CHAIN=hc8
+rust/target/release/crucible serve --port 8000 --ctx 262144 --streams 8 --kv-cache-dtype q8 \
+  --prefill 4096 --prefill-interleave 5 --no-vision /models/swift-flash-next
+```
+
+The log must have a line `split: dense on device 0 (...), experts on device 1 (...)`.
+
+### Hot experts for Mistral
+
+`hot=FILE` puts a copy of the most used experts on the card. The file is a list of experts for one checkpoint.
+`tools/nemo_hot_experts.py` makes it from your own texts; its help text has the steps.
+My list has 4 GiB of experts. The measured numbers below use it.
+
+## CRUCIBLE_SPLIT
+
+The value is `0` (or unset), or a mode and then keys, with commas and no spaces: `1,chunks=3,copies=own`.
+A key that is unknown, given twice or out of range stops the start with a message.
+A key that the model does not support stops it too.
+
+| Mode | Meaning |
+|---|---|
+| `0` or unset | no split |
+| `1` | card and integrated GPU |
+| `loopback` | both sides on device 0. Only for tests |
+
+| Key | Values, default | Model | Meaning |
+|---|---|---|---|
+| `chunks=N` | 1 to 4; default 2 when `--prefill` allows it | Flash-Next | prompt lanes: parts of a prompt that both GPUs work on in turn. I use 3 |
+| `chunks=N` | 1 or 2 | Nano | the same for Nano. I leave it out |
+| `order=N` | 0 to 4, default 0 | Nano | order of the launches in a decode pass. Same arithmetic in all. I use 4 |
+| `hot=FILE` | default none | Nano | list of experts that the card holds as well. The path must not have a comma |
+| `hotrows=N` | 2 to 16, default 4 | Nano | the smallest decode pass that uses them. Needs `hot` |
+| `draft=POLICY` | default: that of one GPU | Nano | `DEPTHS[:LEAD[:BAR]]`, for example `33332211:2.5:1.2`. My tests found no useful gain, and with four or more users some answers changed |
+| `copies=own` | default off | Flash-Next | each copy direction of a prompt gets its own copy engine. This ended slow prompt launches |
+| `queues=own` | default off | Flash-Next | the bulk copies get the highest stream priority. No clear gain in my test |
+| `wide=N` | 0 or 1, default 0 | Flash-Next | a prompt keeps launches of all lanes beside users that decode. Needs two lanes. Speed not measured |
+| `sched=N` | 0 to 3, default 0 | Flash-Next | 1: collect prompts that come together. 2: a short prompt may pass a long one. 3: both. Speed not measured |
+| `dlanes=N` | 1 or 2, default 1 | Flash-Next | 2: two decode lanes. The card prepares one while the integrated GPU computes the other. [Measured](#decode-lanes) |
+| `dlaneusers=N` | 1 to 8, default 6 | Flash-Next | with more users in a pass, the pass runs as one. Needs `dlanes=2` |
+| `wake=N` | 0 or 1, default 0 | Flash-Next | 1: a small launch keeps the integrated GPU awake during the drafts. About 2 % faster |
+| `local=N` | 0 or more, default 0 | both | this many MoE layers keep their experts on the card. For tests: the card has little room |
+| `timeout=MS` | 100 to 600000, default 10000 | both | how long one GPU waits for the other before the engine stops |
+| `serial` | default off | both | both GPUs wait for each other at every step. Slow, finds ordering faults |
+| `trace=PATH` | default off | both | writes the wait time of each step to a file. Must be the last key |
+| `dlanetest=FILE` | default none | Flash-Next | only for the tests of the decode lanes |
+
+`dlanes=2` does not work with `local=N`, `CRUCIBLE_ROUTE_DUMP`, or `CRUCIBLE_GDN_VERIFY` other than 1.
+`wake=1` does not work with `loopback` or `serial`.
+
+The whole value is part of the identity of stored state. The split refuses a state folder (`--state-dir`) anyway.
+
+## Fast load
+
+`CRUCIBLE_NEMO_LOAD` (Nano) and `CRUCIBLE_FN_LOAD` (Flash-Next) change how the weights are read, never what is loaded.
+Unset or `0` is the normal load. The value is a list with commas:
+
+| Item | Meaning |
+|---|---|
+| `fast` | read with many threads, straight to both GPUs |
+| `threads=N` | 1 to 32, default 12. Turns `fast` on |
+| `receipt=FILE` | file with checksums of all blocks. Needs `fast` |
+| `mirror=DIR` | folder on a second disk with copies of some weight files. Both disks are read at once. Needs `fast` |
+| `trace` | print load times |
+| `sums` | print checksums of the weights in GPU memory |
+
+The first start with a receipt path hashes all weight files with SHA-256 and writes the receipt.
+Later starts compare every block with the receipt. A damaged block stops the start.
+After an update that reads other tensors or has a new receipt format, the next start hashes the files again and replaces the receipt.
+The receipt finds damage. It does not protect against somebody who can change the weights and the receipt.
+Without `receipt`, every start hashes the files.
+
+## Measured
+
+One machine: Ryzen AI Max+ 395 (Radeon 8060S), 128 GB, Radeon RX 7900 XTX over USB4, Linux 7.3.8, ROCm 10.1.
+Date: Dec 28, 2026. Build: v0.61.0 with this split. Mistral ran before the decode lanes and four small fixes of the load and the server were merged in, and so did the four last rows of Flash-Next.
+Settings: those under [Start](#start), for Mistral also `hot=` with 4 GiB.
+Greedy, thinking off, 512 new tokens. Tokens/s for eight users include the time for their prompts.
+
+| | Mistral 5 Nano | Swift 1.5 Flash-Next |
+|---|---:|---:|
+| One user, code, prompt of about 5,000 tokens: decode | 226 tok/s | 134 tok/s |
+| One user, prose, prompt of about 4,000 tokens: decode | not valid (1) | 113 tok/s |
+| Eight users at once, prompts of about 3,000 tokens: all together (2) | 280 and 283 tok/s | 119 and 121 tok/s |
+| Eight users: median time to the first token (2) | 2.7 and 2.6 s | 8.4 and 8.1 s |
+| Prompt of 69,544 tokens: time to the first token | not measured | 21.3 s |
+| Server ready, weights not in the page cache | 8.9 s | 24.6 s |
+| Server ready, weights in the page cache | 7.8 s | 22.0 s |
+| Memory in use on the card | 22,734 MiB | 21,387 MiB |
+
+1. The model stopped after 9 tokens.
+2. Two runs. Other values are one run. In my tests equal runs with eight users differed by up to 15 %.
+
+These numbers are not comparable with the tables of Crucible: the prompts and the machine are different.
+
+I also compared tokens and hashes in fixed test cases with stored runs of older builds of this split.
+`order=4` with the fast load (Nano), `copies=own` with the fast load, and the decode lanes (Flash-Next) gave no difference.
+
+### Decode lanes
+
+Flash-Next, engine without the server, the same requests in one start, equal tokens. All users together:
+
+| Users | One pass | `dlanes=2,wake=1` | |
+|---:|---:|---:|---:|
+| 1, two code prompts | 93 and 113 tok/s | 110 and 132 tok/s | +18 and +17 % |
+| 1, two prose prompts | 81 and 85 tok/s | 96 and 102 tok/s | +19 and +20 % |
+| 2 | 113 tok/s | 143 tok/s | +26 % |
+| 4 | 164 tok/s | 186 tok/s | +13 % |
+| 6 | 181 tok/s | 201 tok/s | +11 % |
+
+Eight users run as one pass with `dlaneusers=6`. A pass of more than 16 rows uses another kernel for some matrices and rounds
+differently, so lanes for eight users would not give the same bits.
+
+## Limits
+
+- Text only. `--vision` is refused for Nano, and I start Flash-Next with `--no-vision`.
+- Two models, one card type, tested on one machine.
+- Nano needs the `full-k54` trunk. It refuses `--dflash`, `--draft-overlay`, `--ablate` and `--state-dir`.
+- Flash-Next refuses, among others, `CRUCIBLE_EXACT=1`, `CRUCIBLE_ABLATE`, `--moe-top-k` and `--state-dir`. The message names the setting.
+- With `--ctx 262144` the card has room for three full contexts of Nano (with 4 GiB of hot experts) or two of Flash-Next. All users share it.
+- When one GPU does not answer within `timeout`, the engine stops. It does not go on with one GPU.
+- `tools/split_fn_*.sh` are my measurement scripts. They need helper scripts that are not in this repository, and paths that fit my machine.
+- The branch does not pass all style rules of Crucible: too many `CRUCIBLE_*` switches, some files too long, README too long.
+
+## Changes to Crucible
+
+The base is Crucible v0.61.0 by jaedync, under the Apache License 2.0. The changes have the same license.
+`LICENSE` and `NOTICE` are unchanged.
+Each changed file of Crucible says so in a comment. `tools/layout_map.tsv` was changed too, but it cannot hold a comment.
+`git diff v0.61.0` shows all changes. In short:
+
+- new: `engine/split/`, the `split_*` files of both models, `engine/exl3/fast_load.h`, their tests and tools
+- changed: loading, memory plan, prompt and decode paths of both models, so that they can use the split
+- changed: the server can send several waiting prompts to the engine in one launch
+- changed: the Messages API accepts `context_management` with `clear_*` edits (and drops nothing) and `defer_loading` on tools

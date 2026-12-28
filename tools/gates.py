@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 """Run all shared gates with new artifacts. Never accept a summary as evidence."""
 import argparse
 import copy
@@ -55,7 +56,7 @@ ORACLE_LOCK = Path('/tmp/crucible-oracle.lock')
 # Do not publish arbitrary environment values. Future prefixes can contain credentials.
 # The CRUCIBLE_* names are the kRecord switches of engine/switches.h (tests/test_switch_lists.py).
 RUNTIME_KNOBS = (
-    'HSA_USERPTR_FOR_PAGED_MEM','HSA_USE_SVM','GPU_PINNED_MIN_XFER_SIZE',
+    'DEBUG_HIP_IGNORE_STREAM_PRIORITY','HSA_USERPTR_FOR_PAGED_MEM','HSA_USE_SVM','GPU_PINNED_MIN_XFER_SIZE',
     'HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES',
     'CRUCIBLE_WARMUP','CRUCIBLE_PROFILE','CRUCIBLE_TUNE_ROWS',
     'CRUCIBLE_FUSE','CRUCIBLE_LOOKAHEAD','CRUCIBLE_LOOKAHEAD_MIB',
@@ -80,6 +81,7 @@ RUNTIME_KNOBS = (
     'CRUCIBLE_ROPE_MODE',
     'CRUCIBLE_ROUTER_BIAS',
     'CRUCIBLE_SPEC_SPAN',
+    'CRUCIBLE_SPLIT',
 
 )
 # Switches that select a non-bitwise path. The engine reads each one through
@@ -92,7 +94,7 @@ NUMERICS_SWITCHES = (
 )
 
 # Cache keys keep the sidecar and BF16 table paths hashed: they name the user's home.
-CACHE_PUBLIC_KNOBS = tuple(name for name in RUNTIME_KNOBS if name not in ('CRUCIBLE_MTP_SIDECAR', 'CRUCIBLE_NEMO_TRUNK', 'CRUCIBLE_PLE_BF16', 'CRUCIBLE_ROUTER_BIAS'))
+CACHE_PUBLIC_KNOBS = tuple(name for name in RUNTIME_KNOBS if name not in ('CRUCIBLE_MTP_SIDECAR', 'CRUCIBLE_NEMO_TRUNK', 'CRUCIBLE_PLE_BF16', 'CRUCIBLE_ROUTER_BIAS', 'CRUCIBLE_SPLIT'))
 
 
 def ple_bf16_public(value):
@@ -117,6 +119,8 @@ def runtime_environment(env):
         out['CRUCIBLE_MTP_SIDECAR'] = 'set (see mtp_sidecar)'
     if out.get('CRUCIBLE_PLE_BF16'):
         out['CRUCIBLE_PLE_BF16'] = ple_bf16_public(out['CRUCIBLE_PLE_BF16'])
+    if out.get('CRUCIBLE_SPLIT'):
+        out['CRUCIBLE_SPLIT'] = out['CRUCIBLE_SPLIT'].split(',trace=')[0]   # the trace file is a path
     return out
 
 

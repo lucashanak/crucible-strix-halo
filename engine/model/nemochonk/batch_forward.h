@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 
 namespace crucible::nemochonk {
@@ -94,13 +95,14 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
   // Direct DecodeBatch callers may still request depth 3. Cap each step to
   // BatchDraftDepth so C=6..8 default mode stays degraded, including rollback --batch.
   const int active=int(rows.size());
+  const auto policy=Drafts();
   for (int step=0;step<3;++step) {
     gpu::Pass p{};
     int active_rows[kMaxSlots];
     for (size_t i=0;i<rows.size();++i) {
       const auto& r=rows[i];
       const auto& w=windows[i];
-      if (w.stopped || step>=BatchProposeDepth(r.depth,active,exact_)) continue;
+      if (w.stopped || step>=BatchProposeDepth(r.depth,active,exact_,policy)) continue;
       auto& s=*slots_[r.slot];
       if (!exact_ && s.prior.Data()) Require(s.prior_valid,"proposal needs a target row");
       active_rows[p.count]=int(i);
@@ -117,9 +119,10 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
     Buffer::Fetch(ids,a_->gpu.target,p.count*sizeof(int));
     std::array<float,kMaxSlots*gpu::kCandidates> scores;
     if (!exact_) Buffer::Fetch(scores.data(),a_->gpu.maxima,p.count*gpu::kCandidates*sizeof(float));
+    CheckDevice();
     for (int i=0;i<p.count;++i) {
       auto& w=windows[active_rows[i]];
-      const auto action=exact_ ? DraftAction::Continue : PlanDraft(step,ScoreLead(scores.data()+i*gpu::kCandidates));
+      const auto action=exact_ ? DraftAction::Continue : PlanDraft(step,ScoreLead(scores.data()+i*gpu::kCandidates),policy);
       w.stopped=action!=DraftAction::Continue;
       if (action==DraftAction::Discard) continue;
       w.feedback=a_->hidden+i*kWidth;
@@ -139,7 +142,7 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
     // provisional rows with teacher-forced keys from this slot only.
     // At the AR crossover no draft KV was written. A later, narrower
     // batch may use it, so include the first row in teacher forcing.
-    for (int j=r.depth>0 && UseBatchDraft(int(rows.size()),exact_);j<w.kept;++j) {
+    for (int j=r.depth>0 && UseBatchDraft(int(rows.size()),exact_,Drafts());j<w.kept;++j) {
       p.source[p.count]=j ? a_->hidden+(w.first+j-1)*kWidth : s.Anchor();
       p.attention[kDsa].Add(s.kv[kDsa],r.pos+j-1);
       p.Append(w.input[j],0,{});
@@ -380,7 +383,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     };
     const bool allow_pair=r.pos+2<cap_;
     const auto window=PlanTree2(r.token,propose_one,propose_pair,r.depth,
-                                std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair);
+                                std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair,Drafts().bar);
     if (route_dump_.Enabled()) {
       struct RestoreDump {
         Network& n;
@@ -411,7 +414,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       w.count+=int(r.lookup.size());
     }
   }
-  if (UseBatchDraft(int(rows.size()),exact_)) ProposeBatch(rows,windows);
+  if (UseBatchDraft(int(rows.size()),exact_,Drafts())) ProposeBatch(rows,windows);
   gpu::Pass p{};
   for (size_t i=0;i<rows.size();++i) {
     const auto& r=rows[i];

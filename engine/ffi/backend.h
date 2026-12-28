@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // The C++ side of the engine C ABI (crucible_c_api.h). crucible_c_api.cc owns handles, argument checks, the owner
 // thread, reentrancy and error codes; a backend owns the engine. Three backends implement LoadEngineBackend: the
 // Flash-Next/Qwen4 engine (engine_ffi.hip, BatchSession<Engine>), the Inkling 2 engine (inkling2_ffi.hip for GPU
@@ -72,6 +73,7 @@ struct EngineInfo {
   bool route_dump = false;
   bool has_dflash = false;
   int max_spec = 0;
+  bool native_routes = false;  // only the checkpoint's own expert count runs (two-device split): no think_moe_top_k
 };
 
 struct SessionConfig {
@@ -102,6 +104,7 @@ struct SessionConfig {
 
 struct SessionInfo {
   int slots = 0, context = 0, pass_rows = 0, full_pass_rows = 0;
+  int pack_rows = 0;  // most rows of one PrefillPacked pass, 0: the session has none
 
   // Both the session and its protocol cursor must use the contention state before verification.
   // Contended chunks without active layer-boundary interleave stay capped at 512 rows.
@@ -183,6 +186,12 @@ class SessionBackend {
   // as cached.
   virtual Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t /*donor*/) { return Open(id, request); }
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
+  // Reads the rest of several longer prompts, in one pass where it can, with decode passes as in Prefill. The tokens of
+  // the prompts come at the end. Only for a session with pack_rows.
+  virtual Events PrefillPacked(const std::vector<uint64_t>&, const std::vector<uint64_t>& /*decoders*/, int /*every*/,
+                               const PartCallback&) {
+    throw Failure(CRUCIBLE_E_REFUSED, "this session has no packed prompt pass");
+  }
   // Row count of an interleaved Prefill (0: the engine grid), set only while an InterleaveRowsScope lives.
   // An engine that ignores it must reject `rows`.
   class InterleaveRowsScope {

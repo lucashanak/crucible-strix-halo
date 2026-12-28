@@ -1,6 +1,8 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 #include "schema.h"
 #include "tree.h"
+#include <array>
 #include <functional>
 #include <span>
 #include <stdexcept>
@@ -21,22 +23,27 @@ inline constexpr int kPackedRows=32;
 // C=8 (8 * 4 = 32). Default mode keeps depth 3 through C=5, then degrades to
 // MTP-2 at C=6..7 and MTP-1 at C=8 so the pass stays inside the 32-row cap
 // (C=6: 18 rows, C=7: 21, C=8: 16). Use the active batch, not the configured slots.
-inline int BatchDraftDepth(int active, bool exact) {
+// The policy holds what was tuned on one device. Only the two-device split can replace it (split_plan.h).
+struct DraftPolicy {
+  std::array<int,9> depth{0,kTreeDepth,3,3,3,3,2,2,1};  // by active decoders
+  float lead=2;  // PlanDraft: least lead of the first proposal
+  float bar=1;   // PlanTree2: factor on every probability bar of the one-decoder tree
+  bool operator==(const DraftPolicy&) const = default;
+};
+inline int BatchDraftDepth(int active, bool exact, const DraftPolicy& policy = {}) {
   if (active<=0 || active>8) return 0;
-  if (exact || active<6) return 3;
-  if (active<=7) return 2;
-  return 1;
+  return exact ? 3 : std::min(policy.depth[size_t(active)],3);
 }
 
 // True when the pass proposes batched MTP drafts.
-inline bool UseBatchDraft(int active, bool exact) {
-  return BatchDraftDepth(active, exact)>0;
+inline bool UseBatchDraft(int active, bool exact, const DraftPolicy& policy = {}) {
+  return BatchDraftDepth(active, exact, policy)>0;
 }
 
 // Depth ProposeBatch may emit for one row. Direct DecodeBatch callers can
 // still pass depth 3; the active-batch cap degrades C=6..8 in default mode.
-inline int BatchProposeDepth(int requested, int active, bool exact) {
-  const int cap=BatchDraftDepth(active, exact);
+inline int BatchProposeDepth(int requested, int active, bool exact, const DraftPolicy& policy = {}) {
+  const int cap=BatchDraftDepth(active, exact, policy);
   if (requested<=0 || cap<=0) return 0;
   return requested<cap ? requested : cap;
 }
@@ -50,8 +57,8 @@ inline int BatchDFlashDepth(int active) {
 // With several streams, a rejected row also costs routed expert reads.
 // Require a larger lead on deeper steps, which depend on all prior draws.
 enum class DraftAction { Discard, Last, Continue };
-inline DraftAction PlanDraft(int step, float lead) {
-  constexpr float first=2.f, continue_lead=3.f;
+inline DraftAction PlanDraft(int step, float lead, const DraftPolicy& policy = {}) {
+  const float first=policy.lead, continue_lead=policy.lead+1;
   if (!(lead>=first+step)) return DraftAction::Discard;
   return step==2 || lead<continue_lead ? DraftAction::Last : DraftAction::Continue;
 }
@@ -65,6 +72,14 @@ struct DecodeRow {
   std::span<const int> lookup{};
   MoeRoute route{};
   bool thinking = false;
+};
+// One prompt of a packed pass: `ids`, the rest of it, at `pos` of `slot`. cut > 0: keep a checkpoint after that many rows.
+struct PackedPrompt {
+  int slot = 0;
+  std::span<const int> ids;
+  int pos = 0, logits = 1;
+  bool mtp = false;
+  int cut = 0;
 };
 struct LayerPause {
   int every = 0;
@@ -166,6 +181,11 @@ class Model {
     return rows;
   }
   virtual void Configure(int, bool) {}
+  // Two-device split. CheckDevice: call after a host wait and before its results (tokens, logits, checkpoints) leave the
+  // engine; throws FatalError(kDevice) when a hop was lost. AbortDevice: call when an exception leaves a pass.
+  virtual void CheckDevice() const {}
+  virtual DraftPolicy Drafts() const { return {}; }
+  virtual void AbortDevice(const char* /*why*/) noexcept {}
   virtual void Select(int) {}
   virtual void LoadDFlash(const std::string& /*dir*/, bool /*tree*/) {
     throw std::runtime_error("NemoChonk: DFlash2 is not supported by this model");
@@ -344,6 +364,20 @@ class Model {
     struct Reset { Model& m; ~Reset() { m.SetMidPassCheckpointRow(0); } } guard{*this};
     SetMidPassCheckpointRow(row);
     run();
+  }
+  // The most rows of a pass that reads prompts of several slots. 0: there is no such pass.
+  virtual int PackRows() const { return 0; }
+  // Reads the prompts in one pass. Each gets the bits of a pass of its own. done(i) runs with the slot of prompt i
+  // selected, its logits in row 0 and its mid-pass checkpoint ready to extract.
+  virtual void PrefillPack(std::span<const PackedPrompt> prompts, const std::function<void(size_t)>& done) {
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      const auto& p = prompts[i];
+      Select(p.slot);
+      WithMidPassCheckpoint(p.cut, [&] {
+        Prefill(p.ids, p.pos, p.logits, p.mtp);
+        done(i);
+      });
+    }
   }
   // Copies the committed recurrent state between slots on the device. False: use the two host transfers above.
   virtual bool CopyGdpState(int /*dst_slot*/, int /*src_slot*/) { return false; }

@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Qwen3.8-Flash-Next model configuration: the layer schedule and the named geometry
 // (docs/FLASHNEXT_FORWARD.md sections 1 and 2), shared by the loader and device code.
 // Compile-time values only: a sibling model changes this file and rebuilds. There is no runtime
@@ -27,7 +28,14 @@ constexpr int kHidden = 2560;
 constexpr int kStreams = 4;                // hyper-connection streams
 constexpr int kWide = kStreams * kHidden;  // 10240
 constexpr int kRank = 320;                 // hyper-connection mixer rank
+#ifdef CRUCIBLE_TEST_LAYERS
+// Test build with the first N trunk layers only (a multiple of 4): deterministic output without meaning, a short load.
+// Every compile, HIP and host, needs the same value: `tools/split_fn_window.sh build NAME LAYERS` passes it.
+constexpr int kLayers = CRUCIBLE_TEST_LAYERS;
+static_assert(kLayers >= 4 && kLayers <= 48);
+#else
 constexpr int kLayers = 48;
+#endif
 constexpr int kVocab = 248320;
 constexpr int kEos = 248044;
 constexpr float kEps = 1e-6f;              // every norm epsilon
