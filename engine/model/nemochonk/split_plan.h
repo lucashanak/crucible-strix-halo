@@ -355,6 +355,23 @@ inline std::string SplitPoolText(std::uint32_t segments, std::uint32_t one, int 
   return hot ? text + ", " + std::to_string(hot) + " hot experts on the card" : text;
 }
 
+// The keys of CRUCIBLE_SPLIT that Nano does not take.
+inline std::vector<std::string> NanoKeyRefusals(const split::Options& o) {
+  std::vector<std::string> out;
+  const auto refuse = [&](bool bad, const char* what) {
+    if (bad) out.push_back(what);
+  };
+  refuse(o.chunks > 2, "CRUCIBLE_SPLIT chunks above 2");
+  refuse(o.own_queues, "CRUCIBLE_SPLIT queues=own (Flash-Next only)");
+  refuse(o.nlanes > 1 && o.card_layers > 0, "CRUCIBLE_SPLIT nlanes=2 with local=N: no launch could run in lanes");
+  refuse(o.own_copies && o.nlanes < 2, "CRUCIBLE_SPLIT copies=own without nlanes=2");
+  refuse(o.wide, "CRUCIBLE_SPLIT wide=1 (Flash-Next only)");
+  refuse(o.sched, "CRUCIBLE_SPLIT sched= (Flash-Next only)");
+  refuse(o.dlanes > 1, "CRUCIBLE_SPLIT dlanes=2 (Flash-Next only)");
+  refuse(o.wake, "CRUCIBLE_SPLIT wake=1 (Flash-Next only)");
+  return out;
+}
+
 // One slot of a hop: ids, weights, rows. Every offset depends on the capacity only, never on the rows of a pass: a stale
 // word can then never reach the id buffer as anything but an id (rule 6 of split.h).
 struct SplitWire {

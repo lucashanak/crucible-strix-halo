@@ -1,5 +1,6 @@
 #pragma once
 #include "model.h"
+#include "prompt_lanes.h"
 #include "weights.h"
 #include "workspace_layout.h"
 #include "ops.h"
@@ -948,10 +949,11 @@ class Cache {
   }
   // Native prefill attention path (Arm 3): compact prefill partials (D), direct BF16 K=4096
   // MX-prepared panel merge (F), larger launches up to 1024 queries (E), and optional pow2 Q scale (H).
+  // launch_pos: the position of the launch when these rows are only a lane of it. Below 0: `pos`.
   template <bool Pow2Q = false>
   void AttendNative(AttentionScratch* a, const float* q, const float* key, const float* value,
                     const float* iq, const float* ik, const float* iw, float* out,
-                    uint16_t* panel_out, int pos, int m, uint16_t* scratch, int max_queries = 256) {
+                    uint16_t* panel_out, int pos, int m, uint16_t* scratch, int max_queries = 256, int launch_pos = -1) {
     HIP_OK(k::launch_dsa_pack_kv(key, value, static_cast<k::DsaKvRow*>(kv_), m, nullptr, dev_page_ids_, pos, dev_kv_segs_));
     const int context = pos + m, count = std::min(context, k::kDsaTopK);
     if (context <= k::kDsaTopK) {
@@ -977,7 +979,7 @@ class Cache {
     static_assert(k::dsa_panel_scratch_panels(kNemoContext, kStreamBatch, kStreamWin) * sizeof(IndexPanelF16) <=
                   sizeof(a->scores));
 
-    const bool wide = scratch != nullptr && pos >= kStreamWindowF16 && context > kStreamWindowF16;
+    const bool wide = scratch != nullptr && StreamedAttention(launch_pos < 0 ? pos : launch_pos, context, kStreamWindowF16);
     const int first = std::max(0, kPanelStart - pos);
     auto* retained_f16 = reinterpret_cast<IndexPanelF16*>(a->retained);
     auto* compact_ws = reinterpret_cast<na::CompactPartial*>(a->partials);

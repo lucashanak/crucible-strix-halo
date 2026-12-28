@@ -53,5 +53,7 @@ add_custom_command(OUTPUT "${NEMO_SPLIT_LIVE}"
   DEPENDS "${NEMO_SPLIT_LIVE_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} crucible_host crucible_constraint crucible_xgr_core
   VERBATIM)
 add_custom_target(nemochonk_split_live DEPENDS "${NEMO_SPLIT_LIVE}")
+add_test(NAME nemo_lanes_window_selftest
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/nemo_lanes_window.py" selftest)
 add_test(NAME nemo_split_check_selftest
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/nemo_split_check.py" selftest)

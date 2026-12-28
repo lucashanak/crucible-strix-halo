@@ -27,6 +27,12 @@
 // --fault-hot is the same for the other direction, which only hot experts have: the experts wait for the card's outputs
 //   (nano_hot). It needs hot= and trace= in CRUCIBLE_SPLIT, and two devices without `serial`. A lost hop ends the runtime,
 //   so a process can lose only one.
+// --lanes: only the cases of the prompt lanes (LaneCases), with --hot behind the others: compare a run with nlanes=2 with
+//   one without. All of them need --slots 8 --context 262144 --kv-segments 5 and real text in --ids. "lanes" of a result counts the launches in lanes.
+// --one FILE: with nlanes=2, one load for both sides. Every lane-* and time-* case runs twice, as one launch (into FILE)
+//   and in lanes (into --out). The two runs have tenants of their own, so none finds the cached pages of the other.
+// --kv-segments N: the least segments of the K/V pool. 0: room for every slot at full context.
+// --fault-lane 1|2: a lost hop of lane A or B inside a prompt launch. It needs nlanes=2 and trace=, and two devices.
 #define MODULAR_SKIP_SHARED_GLOBALS 1  // as in nemochonk_backend.cc
 #include "../../engine/ffi/nemochonk_backend.h"
 #include "../../engine/layers/numerics.h"
@@ -75,14 +81,43 @@ inline hipError_t StallHotOutputs(const float* out, const int* card_ids, std::ui
 }
 }  // namespace crucible::nemochonk::gpu
 
+// --fault-lane: the experts' stream must stop when the block of one lane starts, not before the launch.
+#include "../../engine/model/nemochonk/prompt_lanes.h"
+namespace crucible::nemochonk {
+inline int g_stall_lane = 0;           // 1 or 2: the first block of this lane, once
+inline unsigned g_stall_lane_ms = 0;
+template <class Ops>
+struct StallOps {
+  Ops& ops;
+  void Enter(int lane) {
+    if (g_stall_lane == lane + 1) {
+      g_stall_lane = 0;
+      const auto late = [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(g_stall_lane_ms)); };
+      const split::DeviceScope scope(ops.net.split_->Runtime().Experts());
+      if (hipLaunchHostFunc(nullptr, late, nullptr) != hipSuccess) throw std::runtime_error("hipLaunchHostFunc failed");
+    }
+    ops.Enter(lane);
+  }
+  void Receive(std::size_t i) { ops.Receive(i); }
+  void Layer(std::size_t i) { ops.Layer(i); }
+  void JoinWide(std::size_t i) { ops.JoinWide(i); }
+};
+template <class Ops>
+std::size_t StallLaneBlocks(std::string_view pattern, int lanes, Ops& ops) {
+  return RunLaneBlocks(pattern, lanes, StallOps<Ops>{ops});
+}
+}  // namespace crucible::nemochonk
+
 // The backend makes the network itself and has no field for distinct_groups on purpose: it is not a live option. A
 // derived network sets it on the way in, so the tests run the backend's own load path. Hence Network must not be final
 // in this TU, and its members must be open to run one expert layer. The standard and HIP headers come before the macros.
 #define final
 #define private public
 #define LaunchHotOutputs StallHotOutputs
+#define RunLaneBlocks StallLaneBlocks
 #include "../../engine/model/nemochonk/forward.h"
 #undef LaunchHotOutputs
+#undef RunLaneBlocks
 #undef private
 #undef final
 // The admission and pool rules of the backend are in its source file. This TU takes the place of the plugin's object.
@@ -97,6 +132,8 @@ int g_distinct = 0;
 struct TestNetwork;
 TestNetwork* g_network = nullptr;
 split::Runtime* g_runtime = nullptr;
+int g_checkpoint_row = 0;       // LaneCases: the checkpoint of the first launch that is longer
+std::string g_checkpoint_hash;  // of the saved state and anchor
 
 struct TestNetwork : nemochonk::Network {
   TestNetwork(const std::string& root, int capacity, bool vision = false, const std::string& overlay = {},
@@ -105,6 +142,25 @@ struct TestNetwork : nemochonk::Network {
               bool native_lossless = false, const nemochonk::SplitLoad& split = {})
       : Network(root, capacity, vision, overlay, overlay_sha256, raw_bf16, native_prefill, native_head,
                 native_lossless, Adapt(split)) { g_network = this; }
+
+  // The server puts a checkpoint only behind the last page of a launch. This one can be at the cut of the lanes. The rest
+  // of the launch then runs again from it, so the logits show the saved state.
+  void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+    const int row = g_checkpoint_row;
+    if (!row || int(ids.size()) <= row) return Network::Prefill(ids, pos, logits, mtp);
+    g_checkpoint_row = 0;
+    if (mid_ckpt_.row) throw std::runtime_error("split_live: the launch has a checkpoint of the session");
+    std::vector<uint8_t> bank(nemochonk::kBank + nemochonk::kWidth * sizeof(float));
+    WithMidPassCheckpoint(row, [&] {
+      Network::Prefill(ids, pos, logits, mtp);
+      ExtractMidPassCheckpoint(selected_slot_, bank.data());  // throws when the lanes lost it
+    });
+    Sha256 sha;
+    sha.Update(bank.data(), bank.size());
+    g_checkpoint_hash = sha.HexDigest().substr(0, 16);
+    RestoreGdpCheckpoint(selected_slot_, bank.data());
+    Network::Prefill(ids.subspan(size_t(row)), pos + row, logits, mtp);
+  }
 
   // One expert layer with chosen routes, from the routes to the normalized mixture: the launches of a fused decode pass.
   // `down` and the weights are made up, the experts are real.
@@ -192,6 +248,7 @@ enum class Kind {
   kReuse,  // the first stream, then its follow-up turn, a branch before the end of the prompt and an exact retry
   kFork,   // a second stream copies the slot of the first
   kPack,   // several prompts in one pass against each of them alone
+  kWarm,   // the first `warm` tokens, then the whole prompt behind the cached ones
   kExperts,  // expert layers alone, with chosen routes
 };
 struct Stream {
@@ -207,6 +264,8 @@ struct Case {
   std::string draft;   // --decode: the policy and the launch order, as the keys of CRUCIBLE_SPLIT
   int order = 0;
   int warm = 0;  // kPack: rows of each prompt that an earlier request leaves in the cache
+  bool lanes_first = false;  // --one: the run in lanes before the one without
+  int checkpoint = 0;  // kPlain: a checkpoint behind this row of the first launch, and the rest of the launch from it
   int decoders = 1;  // kPack with every > 0: the first streams, which decode together in every pass until all end
   std::vector<std::pair<int, std::vector<int>>> experts;  // kExperts: group and routes
 
@@ -216,6 +275,7 @@ struct Case {
     if (order || !draft.empty()) f.Add(order), f.Add(draft.data(), draft.size());
     if (warm) f.Add(warm);
     if (decoders != 1) f.Add(decoders);
+    if (checkpoint) f.Add(checkpoint);
     for (const auto& [group, ids] : experts) f.Add(group), f.Add(ids.data(), ids.size() * sizeof(int));
     for (const auto& s : streams) {
       f.Add(s.r.ids.data(), s.r.ids.size() * sizeof(int));
@@ -357,6 +417,63 @@ std::vector<Case> ExactCases(const Text& text) {
       for (int i = 0; i < rows; ++i) c.streams.push_back({Request(prompt(context), 24, 0)});
       out.push_back(std::move(c));
     }
+  return out;
+}
+
+// The prompt lanes of nlanes=2 against one lane. lane-pN: one prompt, on both sides of the shortest launch in lanes and of
+// each cut, then several launches. lane-warm: a launch of 16,384 rows from about 10,000 on, so lane B crosses 16,384, and
+// from 1,200 on. lane-ckptN: a checkpoint at the cut (8,192) and on each side of it. lane-packN: 8K, 12K and 16K rows; in
+// -short lane A has only prompts of up to 2,048 tokens. lane-pack-warm640: prompts that go on behind 640 cached tokens.
+// lane-between: decode passes between the layers of short launches; the rest of the prompt may use lanes once the others end.
+// time-X-a, -b: launch times, with --one in both orders. time-warmup is not for reading.
+std::vector<Case> LaneCases(const Text& text) {
+  std::vector<Case> out;
+  size_t at = 200000;
+  const auto prompt = [&](int n) { return text.Take(at += 977, n); };
+  for (const int n : {8191, 8192, 8193, 8250, 12000, 16384, 16500, 40000, 100000, 250000})
+    out.push_back({"lane-p" + std::to_string(n), {{Request(prompt(n), 24, 5)}}});
+  for (const int cached : {10000, 1200}) {
+    Case warm{"lane-warm" + std::to_string(cached), {{Request(prompt(cached + 16384), 24, 5)}}, Kind::kWarm};
+    warm.streams[0].r.cache_control = "auto";
+    warm.warm = cached;
+    out.push_back(std::move(warm));
+  }
+  const auto same = prompt(16384);
+  for (const int row : {8191, 8192, 8193}) {
+    Case c{"lane-ckpt" + std::to_string(row), {{Request(same, 24, 5)}}};
+    c.checkpoint = row;
+    out.push_back(std::move(c));
+  }
+  const auto pack = [&](const std::string& name, std::initializer_list<int> rows, int every, int cached = 0) {
+    Case c{name, {}, Kind::kPack, true, every};
+    c.warm = cached;
+    if (every) c.streams.push_back({Request(prompt(70), 160, 5)});
+    for (const int n : rows) {
+      c.streams.push_back({Request(prompt(n), 12, 5)});
+      c.streams.back().r.cache_control = "auto";
+    }
+    out.push_back(std::move(c));
+  };
+  pack("lane-pack8k", {4095, 2000, 2200}, 0);
+  pack("lane-pack8k-short", {1025, 1100, 2040, 1100, 3000}, 0);
+  pack("lane-pack12k", {3000, 3000, 3000, 3000}, 0);
+  pack("lane-pack16k", {3300, 1700, 4095, 2700, 4010}, 0);
+  pack("lane-pack-warm640", {3300, 2700, 4095, 4010}, 0, 640);
+  pack("lane-between-pack", {2509, 1500, 4095, 2904}, 5);
+  Case between{"lane-between", {}, Kind::kPlain, true, 5};
+  for (int i = 0; i < 3; ++i) between.streams.push_back({Request(prompt(40 + i), 96, 3)});
+  between.streams.push_back({Request(prompt(18676), 12, 3), 2});
+  out.push_back(std::move(between));
+  // The rows of time-burst are those of eight prompts of the trace of 28 Dec 2026 that filled one launch.
+  out.push_back({"time-warmup", {{Request(prompt(16384), 8, 0)}}});
+  for (const bool lanes_first : {false, true}) {
+    const size_t from = out.size();
+    out.push_back({"time-8k", {{Request(prompt(8192), 24, 0)}}});
+    out.push_back({"time-16k", {{Request(prompt(16384), 24, 0)}}});
+    pack("time-burst", {2557, 2264, 2151, 1614, 1639, 2074, 1870, 1495}, 0);
+    if (lanes_first) out.push_back({"time-100k", {{Request(prompt(100000), 24, 0)}}});
+    for (size_t i = from; i < out.size(); ++i) out[i].name += lanes_first ? "-b" : "-a", out[i].lanes_first = lanes_first;
+  }
   return out;
 }
 
@@ -622,8 +739,10 @@ class Runner {
     logits_ = c.logits;
     finite_ = true;
     widest_ = 0;
-    if (g_network) g_network->split_launches_ = {};
-    prefill_s_ = 0;
+    if (g_network) g_network->split_launches_ = {}, g_network->lane_count_ = {};
+    g_checkpoint_row = c.checkpoint;
+    g_checkpoint_hash.clear();
+    prefill_s_ = packed_s_ = 0;
     parts_ = 0;
     switch (c.kind) {
       case Kind::kPlain: Plain(c); break;
@@ -631,6 +750,18 @@ class Runner {
       case Kind::kFork: Fork(c.streams.at(0).r); break;
       case Kind::kPack: Pack(c); break;
       case Kind::kExperts: Experts(c); break;
+      case Kind::kWarm: {
+        auto head = c.streams.at(0).r;
+        head.ids.resize(size_t(c.warm));
+        Whole(head);
+        Whole(c.streams[0].r);
+        Need(tracks_.back().cached > 0, "a warm prompt found no cached prefix");
+        break;
+      }
+    }
+    if (c.checkpoint) {
+      Need(!g_checkpoint_hash.empty(), "no launch was longer than the row of the checkpoint");
+      tracks_.at(0).rows.push_back(g_checkpoint_hash);
     }
     return Json(c);
   }
@@ -804,7 +935,8 @@ class Runner {
         t.tokens.push_back(e.token);
         if (logits_) t.rows.push_back("-");
       }
-      prefill_s_ += Since(start);
+      packed_s_ = Since(start);
+      prefill_s_ += packed_s_;
       Need(!first || parts_ > 1, "no decode pass ran inside the packed pass");
       for (const uint64_t id : prompts) Need(Find(id).tokens.size() == 1, "a packed prompt gave no token");
       if (first > 1) together();
@@ -873,6 +1005,9 @@ class Runner {
       out += ",\"order\":" + std::to_string(g_network->split_order_) + ",\"launches\":{\"layers\":" + std::to_string(n.layers) +
              ",\"first\":" + std::to_string(n.first) + ",\"hot\":" + std::to_string(n.hot) + ",\"narrow\":" +
              std::to_string(n.narrow) + ",\"up4\":" + std::to_string(n.up4) + "}";
+      const auto& lanes = g_network->lane_count_;
+      out += ",\"lanes\":{\"launches\":" + std::to_string(lanes.launches) + ",\"rows\":" + std::to_string(lanes.rows) +
+             ",\"whole\":" + std::to_string(lanes.whole) + "},\"packed_s\":" + std::to_string(packed_s_);
     }
     for (size_t i = 0; i < step_ms_.size(); ++i) {
       std::snprintf(timing, sizeof(timing), "%s[%d,%.3f]", i ? "," : ",\"passes\":[", step_rows_[i], step_ms_[i]);
@@ -888,7 +1023,7 @@ class Runner {
   std::vector<double> step_ms_;
   std::vector<int> step_rows_;
   uint64_t next_id_ = 0;
-  double prefill_s_ = 0;
+  double prefill_s_ = 0, packed_s_ = 0;  // packed_s_: only the pass of several prompts
   int parts_ = 0;  // decode passes inside the packed pass of a case
   int widest_ = 0;
   bool logits_ = true, finite_ = true;
@@ -896,7 +1031,7 @@ class Runner {
 
 // The receives of the trace that waited for the whole timeout, as "channel way". After the first one the abort word ends
 // all others at once. Complete only after Runtime::Check() has failed: that drains both devices and writes the trace.
-std::vector<std::string> TimedOut() {
+std::vector<std::string> TimedOut(bool with_slot = false) {
   std::vector<std::string> out;
   std::ifstream in(g_runtime->options().trace);
   for (std::string line; std::getline(in, line);) {
@@ -905,7 +1040,7 @@ std::vector<std::string> TimedOut() {
     double slot = 0, serial = 0, wait_us = 0;
     if (!line.starts_with('#') && fields >> channel >> way >> slot >> serial >> wait_us &&
         wait_us >= 990. * g_runtime->options().timeout_ms)
-      out.push_back(channel + " " + way);
+      out.push_back(channel + " " + way + (with_slot ? " slot " + std::to_string(int(slot)) : ""));
   }
   return out;
 }
@@ -913,7 +1048,7 @@ std::vector<std::string> TimedOut() {
 // A hop that does not arrive. Two devices: one stream sleeps longer than the timeout, the experts' stream, or with `hot`
 // the card's, in a pass of four rows. Loopback has one stream and `serial` waits on the host after each hop, so nothing
 // can be late there; the abort word stands in.
-std::string Fault(Runner& runner, SessionBackend& session, const Text& text, bool hot) {
+std::string Fault(Runner& runner, SessionBackend& session, const Text& text, bool hot, int lane) {
   Need(g_runtime, "--fault needs CRUCIBLE_SPLIT");
   const bool one_by_one = g_runtime->Loopback() || g_runtime->options().serial;
   const bool traced = !one_by_one && !g_runtime->options().trace.empty();
@@ -924,13 +1059,17 @@ std::string Fault(Runner& runner, SessionBackend& session, const Text& text, boo
     Need(g_network->HotLayers(4) > 0, "--fault-hot: no layer uses hot experts in a pass of four rows");
     for (int i = 0; i < 4; ++i) ids.push_back(runner.StartOne(Request(text.Take(70 + size_t(i) * 977, 70), 16, 0)));
   } else {
-    ids.push_back(runner.StartOne(Request(text.Take(70, 70), 16, 5)));
+    if (lane) Need(traced && g_runtime->options().nlanes == 2, "--fault-lane needs two devices without serial, nlanes=2 and trace=");
+    // Beside an open stream the session keeps launches of one chunk, which are too short for lanes.
+    if (!lane) ids.push_back(runner.StartOne(Request(text.Take(70, 70), 16, 5)));
   }
   const auto step = [&] { return hot ? session.Step(ids) : session.VerifyStep(ids); };
   static unsigned sleep_ms = 0;
   sleep_ms = g_runtime->options().timeout_ms + 1500;
   if (hot) {
     nemochonk::gpu::g_stall_hot_ms = sleep_ms;
+  } else if (lane) {
+    nemochonk::g_stall_lane = lane, nemochonk::g_stall_lane_ms = sleep_ms;
   } else if (g_runtime->Loopback() || g_runtime->options().serial) {
     g_runtime->Abort("split_live --fault");
   } else {
@@ -941,12 +1080,14 @@ std::string Fault(Runner& runner, SessionBackend& session, const Text& text, boo
   const auto start = Clock::now();
   std::string message;
   try {
-    step();
+    if (lane) (void)runner.StartOne(Request(text.Take(5000, 9000), 4, 0));
+    else step();
   } catch (const FatalError& e) {
     Need(e.Kind() == FatalKind::kDevice, std::string("a lost hop gave another error: ") + e.what());
     message = e.what();
   }
   const double seconds = Since(start);
+  Need(!nemochonk::g_stall_lane, "the prompt launch had no lanes");
   Need(!hot || !nemochonk::gpu::g_stall_hot_ms, "the pass of four rows launched no hot experts");
   Need(!message.empty(), "a pass with a lost hop returned a token");
   Need(g_runtime->Lost() && session.Poisoned(), "a lost hop left the session usable");
@@ -959,9 +1100,11 @@ std::string Fault(Runner& runner, SessionBackend& session, const Text& text, boo
   Need(seconds < sleep_ms / 1e3 + 5, "the device error came too late");
   std::string lost;
   if (traced) {
-    const auto hops = TimedOut();
+    const auto hops = TimedOut(lane != 0);
     for (const auto& hop : hops) lost += (lost.empty() ? "" : ", ") + hop;
-    const std::string wanted = hot ? "nano_hot out" : "nano_decode back";
+    // Lane A has the first slot of a launch, lane B the second.
+    const std::string wanted = lane ? "nano_prompt back slot " + std::to_string(lane - 1)
+                                    : hot ? "nano_hot out" : "nano_decode back";
     Need(lost == wanted, "the hop that timed out was not " + wanted + " but: " + (lost.empty() ? "none" : lost));
   }
   char out[64];
@@ -990,10 +1133,11 @@ std::vector<Device> Devices() {
 }
 
 struct Args {
-  std::string checkpoint, out, ids, cases, routes, prompts, overlay, hot;
+  std::string checkpoint, out, one, ids, cases, routes, prompts, overlay, hot;
   std::vector<int> orders;
   int distinct = 0, slots = 8, context = 40960, cache_mib = 2048;
-  bool list = false, speed = false, decode = false, fault = false, fault_hot = false;
+  bool list = false, speed = false, decode = false, fault = false, fault_hot = false, lanes = false;
+  int fault_lane = 0, kv_segments = 0;
 };
 Args Parse(int argc, char** argv) {
   Args a;
@@ -1004,6 +1148,7 @@ Args Parse(int argc, char** argv) {
       return std::string(argv[++i]);
     };
     if (k == "--out") a.out = value();
+    else if (k == "--one") a.one = value();
     else if (k == "--ids") a.ids = value();
     else if (k == "--prompts") a.prompts = value();
     else if (k == "--orders") {
@@ -1025,6 +1170,9 @@ Args Parse(int argc, char** argv) {
     else if (k == "--speed") a.speed = true;
     else if (k == "--decode") a.decode = true;
     else if (k == "--fault") a.fault = true;
+    else if (k == "--lanes") a.lanes = true;
+    else if (k == "--fault-lane") a.fault_lane = std::stoi(value());
+    else if (k == "--kv-segments") a.kv_segments = std::stoi(value());
     else if (k == "--fault-hot") a.fault_hot = true;
     else if (!k.starts_with("--") && a.checkpoint.empty()) a.checkpoint = k;
     else Fail("unknown argument " + k);
@@ -1033,17 +1181,25 @@ Args Parse(int argc, char** argv) {
   Need(a.distinct >= 0 && a.distinct <= nemochonk::kMoe && a.slots >= 1 && a.slots <= nemochonk::kMaxSlots,
        "--distinct or --slots is out of range");
   Need(a.orders.empty() || (a.decode && !a.prompts.empty()), "--orders needs --decode and --prompts");
-  Need(!a.fault || !a.fault_hot, "--fault and --fault-hot need a process each");
+  Need(int(a.fault) + int(a.fault_hot) + int(a.fault_lane != 0) <= 1, "each kind of --fault needs a process of its own");
+  Need(a.fault_lane >= 0 && a.fault_lane <= nemochonk::kMaxPromptLanes && a.kv_segments >= 0, "--fault-lane takes 1 or 2");
+  Need(!a.lanes || (!a.decode && !a.speed), "--lanes goes with the exact cases only");
+  Need(a.one.empty() || (a.lanes && a.routes.empty()), "--one needs --lanes");
   return a;
 }
 
 int Main(int argc, char** argv) {
   const Args args = Parse(argc, argv);
   const Text text(args.ids);
-  auto cases = !args.decode ? ExactCases(text) : args.prompts.empty() ? DecodeCases(text) :
+  auto cases = args.lanes && args.hot.empty() ? LaneCases(text) :
+               !args.decode ? ExactCases(text) : args.prompts.empty() ? DecodeCases(text) :
                args.orders.empty() ? DraftCases(args.prompts) : OrderCases(args.prompts, args.orders);
   if (!args.hot.empty() && !args.decode) {
     auto more = HotCases(text, nemochonk::HotExperts::Parse(nemochonk::ReadText(args.hot), args.hot));
+    std::move(more.begin(), more.end(), std::back_inserter(cases));
+  }
+  if (args.lanes && !args.hot.empty()) {  // the cases with a stored reference, then those of the lanes
+    auto more = LaneCases(text);
     std::move(more.begin(), more.end(), std::back_inserter(cases));
   }
   if (args.speed) {
@@ -1071,6 +1227,8 @@ int Main(int argc, char** argv) {
   }
   std::ofstream out(args.out, std::ios::trunc);
   Need(bool(out), "cannot write " + args.out);
+  std::ofstream one;
+  if (!args.one.empty()) one.open(args.one, std::ios::trunc), Need(bool(one), "cannot write " + args.one);
 
   FatalScope fatal(FatalMode::kThrow);
   g_distinct = args.distinct;
@@ -1088,6 +1246,7 @@ int Main(int argc, char** argv) {
   // Counted for all slots together: a segment for each slot would not leave the room for hot experts.
   config.kv_min_segments =
       uint32_t((args.slots * (args.context / 64 + 2) + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
+  if (args.kv_segments) config.kv_min_segments = uint32_t(args.kv_segments);
   auto session = engine->CreateSession(config);
   const double load_s = Since(start);
 
@@ -1108,6 +1267,10 @@ int Main(int argc, char** argv) {
     std::printf("device %zu %s %s: %s GiB\n", d, after[d].name.c_str(), after[d].arch.c_str(), size);
   }
   out << meta << "]}}" << std::endl;
+  if (one.is_open()) {
+    Need(g_runtime && g_runtime->options().nlanes == 2, "--one needs nlanes=2");
+    one << meta << "]}}" << std::endl;
+  }
   std::printf("loaded in %.1f s, CRUCIBLE_SPLIT=%s\n", load_s, env("CRUCIBLE_SPLIT").c_str());
   std::fflush(stdout);
   // All 28 groups take 44 GiB. A loader that ignores the reduction would give a valid but expensive run.
@@ -1115,7 +1278,7 @@ int Main(int argc, char** argv) {
 
   Runner runner(*engine, *session);
   RouteTail routes(args.routes);
-  for (const auto& c : cases) {
+  const auto run = [&](const Case& c, std::ofstream& to, const char* note) {
     const auto t = Clock::now();
     if (g_runtime && args.decode) g_network->SetSplitDecode(nemochonk::ParseDraftPolicy(c.draft), c.order);
     const auto epoch = [] {
@@ -1123,13 +1286,27 @@ int Main(int argc, char** argv) {
     };
     const auto from = epoch();
     const auto fields = runner.Run(c);
-    out << "{\"case\":" << Quote(c.name) << ",\"input\":\"" << c.Digest() << "\",\"at\":[" << from << "," << epoch() << "]"
-        << fields << routes.Json() << "}" << std::endl;
-    std::printf("%-16s %6.2f s\n", c.name.c_str(), Since(t));
+    to << "{\"case\":" << Quote(c.name) << ",\"input\":\"" << c.Digest() << "\",\"at\":[" << from << "," << epoch() << "]"
+       << fields << routes.Json() << "}" << std::endl;
+    std::printf("%-20s %6.2f s%s\n", c.name.c_str(), Since(t), note);
     std::fflush(stdout);
+  };
+  // The runtime reads nlanes again at each prompt launch. Its slots and copy engines stay those of two lanes.
+  const auto run_as_one = [&](Case c) {
+    int& nlanes = const_cast<split::Options&>(g_runtime->options()).nlanes;
+    for (auto& s : c.streams) s.r.tenant.fill(1);
+    nlanes = 1;
+    run(c, one, " as one");
+    nlanes = 2;
+  };
+  for (const auto& c : cases) {
+    const bool twice = one.is_open() && (c.name.starts_with("lane-") || c.name.starts_with("time-"));
+    if (twice && !c.lanes_first) run_as_one(c);
+    run(c, out, "");
+    if (twice && c.lanes_first) run_as_one(c);
   }
-  if (args.fault || args.fault_hot) {
-    const auto line = Fault(runner, *session, text, args.fault_hot);
+  if (args.fault || args.fault_hot || args.fault_lane) {
+    const auto line = Fault(runner, *session, text, args.fault_hot, args.fault_lane);
     out << line << std::endl;
     std::printf("fault: %s\n", line.c_str());
   }
@@ -1139,6 +1316,7 @@ int Main(int argc, char** argv) {
     engine.reset();
   }
   out << "{\"end\":true}" << std::endl;
+  if (one.is_open()) one << "{\"end\":true}" << std::endl;
   Need(bool(out), "short write to " + args.out);
   return 0;
 }

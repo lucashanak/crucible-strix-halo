@@ -29,6 +29,7 @@ void Engine::SetSplitSwitches() {
   refuse(pad_h && !is(pad_h, "1"), "CRUCIBLE_PF_PAD_H=0");
   refuse(NumericsOn("CRUCIBLE_PF_EXACT_SPLIT"), "CRUCIBLE_PF_EXACT_SPLIT");
   refuse(split_->options().card_layers > kLayers, "local=N above the number of layers");
+  refuse(split_->options().nlanes > 1, "nlanes=2 (Nano only)");
   refuse(split_->options().order || !split_->options().draft.empty(), "order= and draft= (Nano only)");
   refuse(!split_->options().hot.empty(), "hot= (Nano only)");
   refuse(split_->options().wake && (split_->Loopback() || split_->options().serial), "wake=1 with loopback or serial");

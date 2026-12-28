@@ -92,13 +92,8 @@ NemoSplit::NemoSplit(const ffi::LoadConfig& cfg) : runtime(split::Runtime::Open(
   refuse(!cfg.dflash_dir.empty(), "--dflash");
   refuse(SwitchText("CRUCIBLE_ABLATE") != nullptr, "CRUCIBLE_ABLATE");
   refuse(SwitchText("CRUCIBLE_ROUTER_BIAS") != nullptr, "CRUCIBLE_ROUTER_BIAS");
-  refuse(options.chunks > kMaxPromptParts, "CRUCIBLE_SPLIT chunks above 2");
-  refuse(options.own_queues, "CRUCIBLE_SPLIT queues=own (Flash-Next only)");
-  refuse(options.own_copies, "CRUCIBLE_SPLIT copies=own (Flash-Next only)");
-  refuse(options.wide, "CRUCIBLE_SPLIT wide=1 (Flash-Next only)");
-  refuse(options.sched, "CRUCIBLE_SPLIT sched= (Flash-Next only)");
-  refuse(options.dlanes > 1, "CRUCIBLE_SPLIT dlanes=2 (Flash-Next only)");
-  refuse(options.wake, "CRUCIBLE_SPLIT wake=1 (Flash-Next only)");
+  static_assert(kMaxPromptParts == 2);
+  for (const std::string& what : NanoKeyRefusals(options)) refuse(true, what.c_str());
   if (!refused.empty())
     throw ffi::Failure(CRUCIBLE_E_CONFIG, "NemoChonk: the two-device split (CRUCIBLE_SPLIT) does not support: " + refused);
   try {
@@ -121,7 +116,8 @@ NemoSplit::NemoSplit(const ffi::LoadConfig& cfg) : runtime(split::Runtime::Open(
   load.later = SessionNeeds(cfg.context, 1, false, SegmentsForContext(cfg.context), 0);
   // RunLayerPause saves three FP16 rows and up to two FP32 rows of the model width for each prompt position.
   load.later.push_back({"pause stash", true, uint64_t(kPromptRows) * kWidth * (3 * sizeof(uint16_t) + 2 * sizeof(float))});
-  const auto experts = SplitExperts::Needs(kPromptRows, std::max(1, options.chunks), bool(load.hot));
+  const auto experts = SplitExperts::Needs(kPromptRows, std::max(1, options.chunks), bool(load.hot),
+                                           options.nlanes, options.own_copies);
   load.later.insert(load.later.end(), experts.begin(), experts.end());
 }
 

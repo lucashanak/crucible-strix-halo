@@ -6,14 +6,18 @@
 
 | Measured on Dec 28, 2026 (Ryzen AI Max+ 395, 128 GB, RX 7900 XTX over USB4) | Mistral 5 Nano | Swift 1.5 Flash-Next |
 |---|---:|---:|
-| One user, code, decode | 226 tok/s | 134 tok/s |
-| Eight users, all together, with their prompts | 280 to 283 tok/s | 119 to 121 tok/s |
-| Eight users, median first token | 2.6 to 2.7 s | 8.1 to 8.4 s |
+| One user, code, decode | 227 tok/s | 134 tok/s |
+| Prompt of 16,384 tokens, engine only | 2.01 s | not measured |
+| Prompt of 249,761 tokens, first token | 38.6 s | not measured |
+| Eight users, all together, with their prompts | 288 to 293 tok/s | 119 to 121 tok/s |
+| Eight users, median first token | 2.1 to 2.7 s | 8.1 to 8.4 s |
 | Server ready, weights not in the page cache | 8.9 s | 24.6 s |
+
+**New:** `nlanes=2` reads long Mistral prompts in two lanes, one on each GPU in turn. Reading takes 16 to 24 % less time and the tokens stay the same. It has no effect while another user decodes. [Numbers](docs/SPLIT.md#prompt-lanes).
 
 The numbers come from my own prompts, so do not compare them with the tables below. [Details](docs/SPLIT.md#measured).
 
-**Settings:** `CRUCIBLE_SPLIT` turns the split on. I use `1,order=4,hot=FILE` for Mistral and `1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1` for Swift. `CRUCIBLE_NEMO_LOAD` and `CRUCIBLE_FN_LOAD` turn on a faster load. [All settings](docs/SPLIT.md#crucible_split).
+**Settings:** `CRUCIBLE_SPLIT` turns the split on. I use `1,order=4,hot=FILE,nlanes=2,copies=own` for Mistral and `1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1` for Swift. `CRUCIBLE_NEMO_LOAD` and `CRUCIBLE_FN_LOAD` turn on a faster load. [All settings](docs/SPLIT.md#crucible_split).
 
 **Build and start** (short form, [complete commands](docs/SPLIT.md#build)):
 

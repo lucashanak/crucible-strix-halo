@@ -13,6 +13,7 @@
 #include "../../split/split.h"
 #include "gpu_forward.h"
 #include "kernels/native_expert_sparse.h"
+#include "prompt_hops.h"
 #include "split_hot.h"
 #include "split_plan.h"
 #include "split_route.h"
@@ -26,8 +27,9 @@ class SplitExperts {
   SplitExperts(split::Runtime&, const SplitTables&, int pass_rows);
   SplitExperts(const SplitExperts&) = delete;
   SplitExperts& operator=(const SplitExperts&) = delete;
-  // Scratch of both devices, for split::BudgetRefusal. hot: with hot experts.
-  static std::vector<split::Need> Needs(int pass_rows, int chunks, bool hot = false);
+  // Scratch of both devices, for split::BudgetRefusal. hot: with hot experts. lanes, own_copies: nlanes= and copies=own.
+  static std::vector<split::Need> Needs(int pass_rows, int chunks, bool hot = false, int lanes = 1,
+                                        bool own_copies = false);
 
   // Decode and verify, 1..kSplitDecodeRows rows. `group` is ExpertWeights::moe_index.
   //   hop = Open(); then Route (the scan or pack kernel sends) or Send (own launch); then Run; card work that does not
@@ -47,26 +49,24 @@ class SplitExperts {
   void Finish(const split::Hop&, float* mixture, int m);
 
   // Prompt passes, 1..pass_rows rows. The card buffers belong to this class because the mixer between SendPrompt and
-  // FinishPrompt reuses the phase memory of the workspace. One pass is open at a time.
+  // FinishPrompt reuses the phase memory of the workspace. One pass is open at a time; with nlanes=2 one hop a lane.
   struct Stage {
     int* ids;           // pass_rows x kTop
     float* weights;     // pass_rows x kTop
     void* rows;         // BF16 [m][kLatent] for kLongPanel, else FP32 [m][kLatent]
     const void* mixture;  // result: BF16 panel (128-row blocks), or FP32 [m][kLatent] for kRows
   };
-  Stage PromptStage() const;
-  struct Prompt {
-    PromptCuts cuts{};  // parts == 0: nothing is open
-    std::array<split::Hop, kMaxPromptParts> hop{};
-    PromptForm form = PromptForm::kRows;
-    int group = -1;
-  };
+  Stage PromptStage(int first = 0) const;  // the BF16 rows of a lane from row `first` on; 0: every form
+  using Prompt = PromptHop;
   // The caller has enqueued the kernels that fill ids, weights and rows of PromptStage() on the default stream. Enqueues
   // for every part: DMA out, the experts, DMA back. The stage must not change until FinishPrompt.
-  Prompt SendPrompt(int group, int m, PromptForm);
+  // `first`: the row of the stage where a lane starts, a multiple of 128. `note`: columns of the trace.
+  Prompt SendPrompt(int group, int m, PromptForm, int first = 0, split::HopNote note = {});
   // The default stream waits for all parts; then PromptStage().mixture is valid for the dense work enqueued after it,
   // until the next SendPrompt. Closes the hops and sets cuts.parts = 0.
   void FinishPrompt(Prompt&);
+  // Before the first card copy of a launch in lanes, with no open hop. Nothing without copies=own.
+  void ClaimCopies();
 
   split::Runtime& Runtime() const noexcept { return *runtime_; }
 
@@ -88,17 +88,6 @@ inline int PromptParts(int chunks) {
     SwitchFatal("CRUCIBLE_SPLIT: chunks=" + std::to_string(chunks) + " is not supported by Nemochonk; use 1 to " +
                 std::to_string(kMaxPromptParts));
   return std::max(chunks, 1);
-}
-
-// Rows of one slot of the prompt channel: the longest part of any pass, in whole blocks of the panel. The FP32 rows of
-// the short forms take twice the bytes of a BF16 row.
-inline int PromptSlotRows(int pass_rows, int chunks) {
-  int rows = 2 * kSplitShortRows;
-  for (int m = 1; m <= pass_rows; ++m) {
-    const PromptCuts cuts = CutPrompt(m, PromptForm::kLongPanel, chunks);
-    for (int p = 0; p < cuts.parts; ++p) rows = std::max(rows, cuts.at[p + 1] - cuts.at[p]);
-  }
-  return kernels::g64::PanelRows(rows);
 }
 
 inline int StageRows(int pass_rows) { return kernels::g64::PanelRows(std::max(pass_rows, 2 * kSplitShortRows)); }
@@ -145,7 +134,7 @@ struct SplitExperts::State {
         pass_rows(pass),
         chunks(split_detail::PromptParts(rt.options().chunks)),
         decode_wire{kSplitDecodeRows},
-        prompt_wire{split_detail::PromptSlotRows(pass, chunks)},
+        prompt_wire{PromptSlotRows(pass, chunks)},
         ids(rt.Experts(), std::size_t(prompt_wire.rows) * SplitWire::kIdBytes, true),
         weights(rt.Experts(), std::size_t(prompt_wire.rows) * SplitWire::kWeightBytes, true),
         arena(rt.Experts(), split_detail::kArenaBytes),
@@ -155,8 +144,10 @@ struct SplitExperts::State {
         stage_mixture(rt.Card(), std::size_t(split_detail::StageRows(pass)) * SplitWire::kBf16Row),
         decode(rt, {"nano_decode", decode_wire.OutBytes(SplitWire::kFp32Row),
                     std::uint32_t(kSplitDecodeRows) * SplitWire::kFp32Row, 1, false}),
-        prompt(rt, {"nano_prompt", prompt_wire.OutBytes(SplitWire::kBf16Row),
-                    std::uint32_t(prompt_wire.rows) * SplitWire::kBf16Row, chunks, true}) {
+        prompt(rt, prompt_wire, pass, chunks, rt.options().nlanes,
+               {stage_ids.Data(), stage_weights.Data(), stage_rows.Data(), stage_mixture.Data(), ids.Data(), weights.Data(),
+                reinterpret_cast<std::uint8_t*>(Rows()), reinterpret_cast<std::uint8_t*>(Down()),
+                reinterpret_cast<std::uint8_t*>(Mixture())}) {
     if (tables.hot) hot = std::make_unique<Hot>(rt, tables);
     runtime.OnExperts([&] {
       HIP_OK(kernels::linear::InitActivationTable(Scratch()->activation, Scratch()->dense_activation));
@@ -167,7 +158,7 @@ struct SplitExperts::State {
   State& operator=(const State&) = delete;
   ~State() {
     // An open hop has a waiter without a producer: release it at once, not after the timeout.
-    if (decode_open || prompt_open) runtime.Abort("the Nemochonk experts were closed with an open hop");
+    if (decode_open || prompt.Open()) runtime.Abort("the Nemochonk experts were closed with an open hop");
     runtime.Drain();
   }
 
@@ -224,9 +215,10 @@ struct SplitExperts::State {
   split::DeviceMemory ids, weights, arena;
   // Card.
   split::DeviceMemory stage_ids, stage_weights, stage_rows, stage_mixture;
-  split::Channel decode, prompt;
+  split::Channel decode;
+  PromptHops prompt;
   std::unique_ptr<Hot> hot;  // null: no hot experts
-  bool decode_open = false, prompt_open = false;
+  bool decode_open = false;
 };
 
 inline SplitExperts::SplitExperts(split::Runtime& runtime, const SplitTables& tables, int pass_rows)
@@ -236,20 +228,18 @@ inline SplitExperts::SplitExperts(split::Runtime& runtime, const SplitTables& ta
   state_ = std::make_shared<State>(runtime, tables, pass_rows);
 }
 
-inline std::vector<split::Need> SplitExperts::Needs(int pass_rows, int chunks, bool hot) {
+inline std::vector<split::Need> SplitExperts::Needs(int pass_rows, int chunks, bool hot, int lanes,
+                                                   bool own_copies) {
   split_detail::Check(pass_rows > 0 && pass_rows <= kChunk, "invalid prompt pass size");
   chunks = split_detail::PromptParts(chunks);
-  const SplitWire decode{kSplitDecodeRows}, prompt{split_detail::PromptSlotRows(pass_rows, chunks)};
+  const SplitWire prompt{PromptSlotRows(pass_rows, chunks)};
   constexpr std::uint64_t kRoutes = SplitWire::kIdBytes + SplitWire::kWeightBytes;
-  const std::uint64_t pinned =
-      decode.OutBytes(SplitWire::kFp32Row) + std::uint64_t(decode.rows) * SplitWire::kFp32Row +
-      chunks * (prompt.OutBytes(SplitWire::kBf16Row) + std::uint64_t(prompt.rows) * SplitWire::kBf16Row) +
-      (hot ? kHotBytes : 0);
   std::vector<split::Need> needs{
       {"prompt stage of the experts", true,
        std::uint64_t(split_detail::StageRows(pass_rows)) * (kRoutes + 2 * SplitWire::kBf16Row)},
-      {"expert scratch", false, split_detail::kArenaBytes + prompt.rows * kRoutes},
-      {"expert hops (pinned)", false, pinned}};
+      {"expert scratch", false, split_detail::kArenaBytes + prompt.rows * kRoutes}};
+  const auto hops = HopNeeds(pass_rows, chunks, lanes, hot, own_copies, 2 * split::Channel::kClaimBytes);
+  needs.insert(needs.end(), hops.begin(), hops.end());
   if (hot) needs.push_back({"scratch of the hot experts", true, split_detail::kHotScratch});
   return needs;
 }
@@ -350,71 +340,25 @@ inline void SplitExperts::Finish(const split::Hop& hop, float* mixture, int m) {
   s.decode_open = false;
 }
 
-inline SplitExperts::Stage SplitExperts::PromptStage() const {
+inline SplitExperts::Stage SplitExperts::PromptStage(int first) const {
   const auto& s = *state_;
-  return {s.stage_ids.As<int>(), s.stage_weights.As<float>(), s.stage_rows.Data(), s.stage_mixture.Data()};
+  split_detail::Check(first >= 0 && first < s.pass_rows && first % PromptPack::kPanel == 0, "invalid first row of a lane");
+  const std::size_t row = std::size_t(first);
+  return {s.stage_ids.As<int>(row * SplitWire::kIdBytes), s.stage_weights.As<float>(row * SplitWire::kWeightBytes),
+          s.stage_rows.Data() + row * SplitWire::kBf16Row, s.stage_mixture.Data() + row * SplitWire::kBf16Row};
 }
 
-inline SplitExperts::Prompt SplitExperts::SendPrompt(int group, int m, PromptForm form) {
+inline SplitExperts::Prompt SplitExperts::SendPrompt(int group, int m, PromptForm form, int first, split::HopNote note) {
   auto& s = *state_;
   s.CheckGroup(group);
-  split_detail::Check(!s.prompt_open, "a prompt hop is already open");
-  split_detail::Check(m > 0 && m <= s.pass_rows, "invalid width of a prompt pass");
-  split_detail::Check((form == PromptForm::kLongPanel) == (m > kSplitShortRows),
-                      "only a prompt pass of more than 1,024 rows has the long form");
-  split_detail::Check(form != PromptForm::kShortPanel || m > 8, "a prompt pass of up to 8 rows has no panel");
-  using split::Way;
-  Prompt prompt{CutPrompt(m, form, s.chunks), {}, form, group};
-  const auto& at = prompt.cuts.at;
-  const SplitWire& wire = s.prompt_wire;
-  const std::uint32_t out_row = form == PromptForm::kLongPanel ? SplitWire::kBf16Row : SplitWire::kFp32Row;
-  void* const rows_in = form == PromptForm::kLongPanel ? static_cast<void*>(s.Rows()) : s.Down();
-
-  split::AbortGuard guard(s.runtime, "the launches of a prompt hop failed");
-  s.prompt_open = true;
-  // All parts leave the card first, so that the copy of the second part runs beside the experts of the first one.
-  for (int p = 0; p < prompt.cuts.parts; ++p) {
-    const std::uint32_t first = at[p], n = at[p + 1] - at[p];
-    prompt.hop[p] = s.prompt.Begin();
-    s.prompt.SendBulk(prompt.hop[p], Way::kOut,
-                      {{s.stage_ids.As<int>(std::size_t(first) * SplitWire::kIdBytes), wire.Ids(), n * SplitWire::kIdBytes},
-                       {s.stage_weights.As<float>(std::size_t(first) * SplitWire::kWeightBytes), wire.Weights(),
-                        n * SplitWire::kWeightBytes},
-                       {s.stage_rows.Data() + std::size_t(first) * out_row, wire.Rows(), n * out_row}});
-  }
-  for (int p = 0; p < prompt.cuts.parts; ++p) {
-    const split::Hop& hop = prompt.hop[p];
-    const int first = at[p], n = at[p + 1] - at[p];
-    s.prompt.ReceiveBulk(hop, Way::kOut,
-                         {{s.ids.As<int>(), wire.Ids(), n * SplitWire::kIdBytes},
-                          {s.weights.As<float>(), wire.Weights(), n * SplitWire::kWeightBytes},
-                          {rows_in, wire.Rows(), n * out_row}});
-    s.runtime.OnExperts([&] {
-      if (form == PromptForm::kRows) s.Launch(group, n, ExpertMode::kPrompt);
-      else s.LaunchPanel(group, n);
-    });
-    // A part starts at a block of the panel, so its panel is a contiguous range of the panel of the pass.
-    const std::uint32_t back = form == PromptForm::kRows ? n * SplitWire::kFp32Row
-                                                         : kernels::g64::PanelRows(n) * SplitWire::kBf16Row;
-    s.prompt.SendBulk(hop, Way::kBack, {{s.Mixture(), 0, back}});
-    s.prompt.ReceiveBulk(hop, Way::kBack,
-                         {{s.stage_mixture.Data() + std::size_t(first) * SplitWire::kBf16Row, 0, back}});
-  }
-  guard.Done();
-  return prompt;
+  return s.prompt.Send(group, first, m, form, note, [&](int n) {
+    if (form == PromptForm::kRows) s.Launch(group, n, ExpertMode::kPrompt);
+    else s.LaunchPanel(group, n);
+  });
 }
 
-inline void SplitExperts::FinishPrompt(Prompt& prompt) {
-  auto& s = *state_;
-  split_detail::Check(s.prompt_open && prompt.cuts.parts > 0, "no prompt hop is open");
-  split::AbortGuard guard(s.runtime, "the end of a prompt hop failed");
-  for (int p = 0; p < prompt.cuts.parts; ++p) {
-    s.prompt.Join(prompt.hop[p]);
-    s.prompt.End(prompt.hop[p]);
-  }
-  prompt.cuts.parts = 0;
-  s.prompt_open = false;
-  guard.Done();
-}
+inline void SplitExperts::FinishPrompt(Prompt& prompt) { state_->prompt.Finish(prompt); }
+
+inline void SplitExperts::ClaimCopies() { state_->prompt.Claim(); }
 
 }  // namespace crucible::nemochonk

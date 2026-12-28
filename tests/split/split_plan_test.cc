@@ -46,6 +46,11 @@ static void Grammar() {
   CHECK(!plain.wide && ParseOptions("1,wide=1,draft=x").wide && !ParseOptions("1,wide=0").wide);
   for (const char* bad : {"1,wide", "1,wide=", "1,wide=2", "1,wide=own", "1,wide=1,wide=1"})
     CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",wide=N") != std::string::npos);
+  CHECK(plain.nlanes == 1 && ParseOptions("1,nlanes=1,chunks=2").nlanes == 1 && ParseOptions("1,chunks=1,nlanes=2").nlanes == 2);
+  CHECK(ParseOptions("1,nlanes=2,copies=own,trace=/tmp/a").nlanes == 2);
+  for (const char* bad : {"1,nlanes", "1,nlanes=", "1,nlanes=0", "1,nlanes=3", "1,nlanes=2,nlanes=2", "1,nlanes=2,chunks=2",
+                          "1,chunks=3,nlanes=2"})
+    CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",nlanes=N (1..2)") != std::string::npos);
   CHECK(plain.dlanes == 1 && plain.dlane_users == 6 && ParseOptions("1,dlanes=1").dlanes == 1);
   CHECK(ParseOptions("1,dlanes=2,trace=/tmp/a").dlanes == 2 && ParseOptions("1,dlanes=2").dlane_users == 6);
   CHECK(ParseOptions("1,dlaneusers=1,dlanes=2").dlane_users == 1 && ParseOptions("loopback,dlanes=2,dlaneusers=8").dlane_users == 8);

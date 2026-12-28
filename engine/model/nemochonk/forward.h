@@ -23,6 +23,7 @@
 #include "split_experts.h"
 #endif
 #include "split_plan.h"
+#include "prompt_lanes.h"
 
 namespace crucible::nemochonk {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
@@ -927,6 +928,8 @@ class Network final : public Model {
     Require(!verifying_ || pass_ || m <= (dflash_wide_verify_ ? dflash::kBlockRows : kLookupRows),
             "invalid verify span");
     if (split_) CheckSplitTarget(m);
+    const LaneCut lane_cut=PlanPromptLanes(m);
+    if (lane_cut) split_->ClaimCopies();  // before the upload of the tokens takes a copy engine
     gdp_mapped_verify_ = verifying_ && FuseDecode(m) && !pass_ && !dflash_wide_verify_;
     if ((!FuseDecode(m) || dflash_wide_verify_) && !pass_) MaterializeLive(*slot_);
     if (FuseDecode(m)) {
@@ -968,8 +971,12 @@ class Network final : public Model {
     const int skipped=UnreadFinalRows(m);
     kernels::native_wide::HeldUpdate held{};  // Local: a layer pause can run another pass.
     const OpenHopGuard hops{*this};
+    kernels::native_wide::WideOutLayout joined{};
+    const size_t start=lane_cut ? RunPromptLanes(lane_cut,m,pos,&joined) : 0;  // the first layer of the whole launch
+#else
+    constexpr size_t start=0;
 #endif
-    for (size_t i=0;i<kPattern.size();++i) {
+    for (size_t i=start;i<kPattern.size();++i) {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
       if (capture::Complete()) return;  // Two-sublayer pilot. No readout or commit.
 #endif
@@ -985,7 +992,8 @@ class Network final : public Model {
       // The previous writer and both readers use the same three streams.
       // Read the shortcut before this mixer changes the streams.
       kernels::native_wide::WideOutLayout wr{};
-      if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
+      if (start && i==start) wr=joined;  // the lanes did this read
+      else if (!FuseDecode(m) || (i && kPattern[i-1]!='E' && kPattern[i-1]!='-'))
         wr=Wide(a_->x,l.first,l.shortcut,m,i,tap_slot<0,update_fmt,pos,&held);
       input_panel = (wr.x == kernels::native_wide::BufFormat::kPanelRaw);
       const bool prep_panel = (wr.x == kernels::native_wide::BufFormat::kPanelPrepared);
@@ -1316,14 +1324,15 @@ class Network final : public Model {
   void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat* = nullptr, int = 0);
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
-  void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr);
+  void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr,
+                     MixturePart = MixturePart::kWhole);
   void FallbackRecurrentChunked(const RecurrentWeights&, int, int, bool);
   void FallbackAttentionChunked(const AttentionWeights&, int, int, int);
   void NativeHead(const float*, int, bool);
   // Two-device split, only when split_ is set. Defined in split_decode.h, the prompt pair in split_prefill.h.
   void InitSplit(const SplitLoad&), CheckSplitTarget(int m) const;
   bool RemoteExperts(const ExpertWeights& w) const { return split_ && !w_.ExpertsOnCard(w.moe_index); }  // trunk layers only
-  bool HopOpen() const noexcept { return split_hop_.slot>=0 || split_prompt_.cuts.parts!=0; }
+  bool HopOpen() const noexcept { return split_hop_.slot>=0 || LaneHopOpen(lanes_); }
   void RequireNoHop(const char* where) const;
   struct OpenHopGuard { Network& net; ~OpenHopGuard(); };  // Aborts the devices when an exception leaves a hop open.
   gpu::SplitRouting SplitOpenDecode(const ExpertWeights& next, int m);
@@ -1971,7 +1980,7 @@ class Network final : public Model {
   ) {
 #ifdef __HIPCC__
     if (!draft && RemoteExperts(w))  // The experts of a prompt pass left before the mixer. NativeMixture joins their hop.
-      return split_prompt_.cuts.parts ? NativeMixture(w,m,shortcut_panel,input_panel,out_fmt) : SplitBatchMixture(w,m);
+      return lane_->hop.cuts.parts ? NativeMixture(w,m,shortcut_panel,input_panel,out_fmt) : SplitBatchMixture(w,m);
     if (!draft && (UseNativeBf16(m) || UseNativeMx8(m))) return NativeMixture(w, m, shortcut_panel, input_panel, out_fmt);
     if (!draft && UsePanels(m)) {
       auto* packed=reinterpret_cast<uint16_t*>(shortcut_panel ? a_->shortcut : a_->gpu.prepared);
@@ -2257,7 +2266,6 @@ class Network final : public Model {
   int split_order_=0;  // split_decode.h
   SplitLaunches split_launches_;
   split::Hop split_hop_{};              // the open decode hop
-  SplitExperts::Prompt split_prompt_{};  // the open prompt hop; closed at every layer pause
   Buffer split_pause_stash_;             // RunLayerPause at the full pass width, allocated at load in split mode
   mutable Buffer packed_logits_;
   Buffer metadata_, screen_;
@@ -2276,6 +2284,7 @@ class Network final : public Model {
   struct MidCkptState { int row = 0; int copied_layers = 0; bool valid = false; } mid_ckpt_{};
   struct PackState;  // packed_prefill.h
   PackState* pack_ = nullptr;
+#include "split_lane_members.inc"
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
   PassWait<StreamEvent> pass_wait_;
@@ -2460,4 +2469,5 @@ class Network final : public Model {
 #include "native_prefill_forward.h"
 #include "split_decode.h"
 #include "split_prefill.h"
+#include "split_lanes.h"
 #endif

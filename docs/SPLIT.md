@@ -60,7 +60,7 @@ Mistral 5 Nano:
 
 ```sh
 export HIP_VISIBLE_DEVICES=1,0 CRUCIBLE_PLUGIN_DIR=$PWD/build/split/lib
-export CRUCIBLE_SPLIT=1,order=4
+export CRUCIBLE_SPLIT=1,order=4,nlanes=2,copies=own
 export CRUCIBLE_NEMO_LOAD=fast,receipt=$HOME/nemo-load.receipt
 rust/target/release/crucible serve --port 8000 --ctx 262144 --streams 8 \
   --trunk /models/mistral-5-nano-k54 --prefill-interleave 5 /models/mistral-5-nano
@@ -102,11 +102,12 @@ A key that the model does not support stops it too.
 |---|---|---|---|
 | `chunks=N` | 1 to 4; default 2 when `--prefill` allows it | Flash-Next | prompt lanes: parts of a prompt that both GPUs work on in turn. I use 3 |
 | `chunks=N` | 1 or 2 | Nano | the same for Nano. I leave it out |
+| `nlanes=N` | 1 or 2, default 1 | Nano | 2: a prompt launch of 8,192 rows or more runs as two lanes. The card prepares one while the integrated GPU computes the other. Not together with `chunks=2`. I use 2, see [Prompt lanes](#prompt-lanes) |
 | `order=N` | 0 to 4, default 0 | Nano | order of the launches in a decode pass. Same arithmetic in all. I use 4 |
 | `hot=FILE` | default none | Nano | list of experts that the card holds as well. The path must not have a comma |
 | `hotrows=N` | 2 to 16, default 4 | Nano | the smallest decode pass that uses them. Needs `hot` |
 | `draft=POLICY` | default: that of one GPU | Nano | `DEPTHS[:LEAD[:BAR]]`, for example `33332211:2.5:1.2`. My tests found no useful gain, and with four or more users some answers changed |
-| `copies=own` | default off | Flash-Next | each copy direction of a prompt gets its own copy engine. This ended slow prompt launches |
+| `copies=own` | default off | Flash-Next; Nano only with `nlanes=2` | each copy direction of a prompt gets its own copy engine. This ended slow prompt launches of Flash-Next |
 | `queues=own` | default off | Flash-Next | the bulk copies get the highest stream priority. No clear gain in my test |
 | `wide=N` | 0 or 1, default 0 | Flash-Next | a prompt keeps launches of all lanes beside users that decode. Needs two lanes. Speed not measured |
 | `sched=N` | 0 to 3, default 0 | Flash-Next | 1: collect prompts that come together. 2: a short prompt may pass a long one. 3: both. Speed not measured |
@@ -120,6 +121,10 @@ A key that the model does not support stops it too.
 | `dlanetest=FILE` | default none | Flash-Next | only for the tests of the decode lanes |
 
 `dlanes=2` does not work with `local=N`, `CRUCIBLE_ROUTE_DUMP`, or `CRUCIBLE_GDN_VERIFY` other than 1.
+With `nlanes=2` a launch still runs as one below 8,192 rows, when no prompt of a pack starts with 4,096 rows on each side,
+when decode passes run between its layers, and with `CRUCIBLE_ROUTE_DUMP`. `local=N` is refused. The log says `first prompt
+launch in two lanes` once, the reason of the first launch of 8,192 rows or more that ran as one, and the counts at the end. In a trace the lanes are 1 and 2. The lanes take 49.25 MiB more pinned
+memory and, with `copies=own`, 128 KiB on the card.
 `wake=1` does not work with `loopback` or `serial`.
 
 The whole value is part of the identity of stored state. The split refuses a state folder (`--state-dir`) anyway.
@@ -147,17 +152,18 @@ Without `receipt`, every start hashes the files.
 ## Measured
 
 One machine: Ryzen AI Max+ 395 (Radeon 8060S), 128 GB, Radeon RX 7900 XTX over USB4, Linux 7.3.8, ROCm 10.1.
-Date: Dec 28, 2026. Build: v0.61.0 with this split. Mistral ran before the decode lanes and four small fixes of the load and the server were merged in, and so did the four last rows of Flash-Next.
+Date: Dec 28, 2026. Build: v0.61.0 with this split. Mistral ran with the prompt lanes; its two rows about the start are from the build before them. The four last rows of Flash-Next are from the build before the decode lanes.
 Settings: those under [Start](#start), for Mistral also `hot=` with 4 GiB.
 Greedy, thinking off, 512 new tokens. Tokens/s for eight users include the time for their prompts.
 
 | | Mistral 5 Nano | Swift 1.5 Flash-Next |
 |---|---:|---:|
-| One user, code, prompt of about 5,000 tokens: decode | 226 tok/s | 134 tok/s |
+| One user, code, prompt of about 5,000 tokens: decode | 227 tok/s | 134 tok/s |
 | One user, prose, prompt of about 4,000 tokens: decode | not valid (1) | 113 tok/s |
-| Eight users at once, prompts of about 3,000 tokens: all together (2) | 280 and 283 tok/s | 119 and 121 tok/s |
-| Eight users: median time to the first token (2) | 2.7 and 2.6 s | 8.4 and 8.1 s |
+| Eight users at once, prompts of about 3,000 tokens: all together (2) | 288 and 293 tok/s | 119 and 121 tok/s |
+| Eight users: median time to the first token (2) | 2.7 and 2.1 s | 8.4 and 8.1 s |
 | Prompt of 69,544 tokens: time to the first token | not measured | 21.3 s |
+| Prompt of 249,761 tokens: time to the first token | 38.6 s | not measured |
 | Server ready, weights not in the page cache | 8.9 s | 24.6 s |
 | Server ready, weights in the page cache | 7.8 s | 22.0 s |
 | Memory in use on the card | 22,734 MiB | 21,387 MiB |
@@ -168,7 +174,23 @@ Greedy, thinking off, 512 new tokens. Tokens/s for eight users include the time 
 These numbers are not comparable with the tables of Crucible: the prompts and the machine are different.
 
 I also compared tokens and hashes in fixed test cases with stored runs of older builds of this split.
-`order=4` with the fast load (Nano), `copies=own` with the fast load, and the decode lanes (Flash-Next) gave no difference.
+`order=4` with the fast load and the prompt lanes (Nano), `copies=own` with the fast load, and the decode lanes (Flash-Next) gave no difference.
+
+### Prompt lanes
+
+Mistral 5 Nano, engine without the server, the same prompts in one start, equal tokens and logits:
+
+| Prompt | One launch | `nlanes=2,copies=own` | Time |
+|---:|---:|---:|---:|
+| 8,192 tokens | 1.38 s | 1.16 s | -16 % |
+| 16,384 tokens | 2.64 s | 2.01 s | -24 % |
+| 100,000 tokens | 16.7 s | 13.7 s | -18 % |
+| eight short prompts in one launch | 2.85 s | 2.25 s | -21 % |
+
+In the server, a prompt of 249,761 tokens got its first token after 38.6 s, before that 45.5 s. The prompt of
+100,000 tokens and the server are one run each, the other rows are the median of two runs.
+Beside a user who decodes, the server reads a prompt in launches of 2,048 rows. They are too short for lanes, so nothing changes there.
+Decode speed did not change.
 
 ### Decode lanes
 

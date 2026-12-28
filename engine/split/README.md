@@ -20,16 +20,19 @@ A line of `trace=FILE` is `channel way slot serial wait_us start_us units`. `sta
 that waits: compare it only between receives of the same way. `units` is the number that `Publish(kOut)` got for this hop
 (the rows of a decode pass), on both ways, or 0. `tools/split_fn_trace.py` reads the decode passes of Flash-Next.
 A hop whose `Begin` got a `HopNote` has two more columns, `lane users`: the decode lane (0: the whole pass) and the
-number of users in the pass. Flash-Next notes them only with `dlanes=2`.
+number of users in the pass. Flash-Next notes them only with `dlanes=2`, Nano only for prompt launches in lanes (`nlanes=2`).
 
 A `bulk` channel has two streams of its own on the card. HIP may put them on the hardware queue of the dense stream,
 which costs the overlap. `queues=own` (Flash-Next) gives them the highest stream priority, which has queues of its own.
-`copies=own` (Flash-Next) gives each of the two its own copy engine, see `Channel::Claim`.
+`copies=own` (Flash-Next, and Nano with `nlanes=2`) gives each of the two its own copy engine, see `Channel::Claim`.
 The start stops when the card has no priority above normal, or `DEBUG_HIP_IGNORE_STREAM_PRIORITY` is set.
 
 Decode lanes (`dlanes=2`, Flash-Next, `runtime/decode_lanes.h`) cut a decode pass in two, so the card computes lane B
 while the experts of lane A run. Their channel has two slots. One user's rows are cut in the middle; two to
 `dlaneusers=N` users are dealt whole. A pass with more users, one row or a local layer runs as one.
+
+Prompt lanes of Nano (`nlanes=2`, `model/nemochonk/prompt_lanes.h`) cut a prompt launch in two. The host launches the
+blocks A0 B0 A1 B1 and so on, one block for each layer with experts. The prompt channel has two slots.
 
 `wake=1` (Flash-Next, `runtime/split_wake.h`) starts a small launch on the experts' device after the last hop of a decode
 pass, so the device does not go idle during the drafts. It ends at the next pass's first hop, before a prompt chunk, on an

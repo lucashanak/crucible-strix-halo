@@ -5,7 +5,13 @@ target_include_directories(split_fake_hip_test PRIVATE tests/split/fake)
 # The test includes the HIP source as plain C++.
 set_property(SOURCE tests/split/split_fake_hip_test.cc APPEND PROPERTY OBJECT_DEPENDS
   "${CMAKE_SOURCE_DIR}/engine/split/split.hip")
-foreach(name IN ITEMS split_plan_test split_fake_hip_test)
+# The prompt lanes of Nano: engine/model/nemochonk/split_lanes.h in a small network on the same fake HIP.
+add_executable(split_nano_lanes_test tests/split/split_nano_lanes_test.cc)
+target_include_directories(split_nano_lanes_test PRIVATE tests/split/fake)
+target_compile_options(split_nano_lanes_test PRIVATE -O2)
+set_property(SOURCE tests/split/split_nano_lanes_test.cc APPEND PROPERTY OBJECT_DEPENDS
+  "${CMAKE_SOURCE_DIR}/engine/split/split.hip;${CMAKE_SOURCE_DIR}/engine/model/nemochonk/split_lane_members.inc")
+foreach(name IN ITEMS split_plan_test split_fake_hip_test split_nano_lanes_test)
   target_compile_options(${name} PRIVATE -UNDEBUG)
   add_test(NAME ${name} COMMAND ${name})
 endforeach()

@@ -34,12 +34,12 @@ inline PromptForm SplitPrefillOps::Form(const Network& n, int m) {
 }
 
 inline void Network::SplitPromptRoute(const ExpertWeights& next, int m, bool shortcut_panel) {
-  if (!split_ || exact_ || pass_ || !prefill_ || split_prompt_.cuts.parts != 0)
+  if (!split_ || exact_ || pass_ || !prefill_ || lane_->hop.cuts.parts != 0)
     throw std::logic_error("NemoChonk: a prompt hop opened outside a prompt pass or before the last one was closed");
   if (!RemoteExperts(next)) return;  // local=N: NativeMixture runs this layer as on one device
   const PromptForm form = SplitPrefillOps::Form(*this, m);
   const float* const bias = UniformBiasPtr(next, m, false);
-  const SplitExperts::Stage stage = split_->PromptStage();
+  const SplitExperts::Stage stage = split_->PromptStage(lane_->base);
   auto* prof = native_prefill_.profile;
   if (form == PromptForm::kLongPanel) {
     SplitPrefillOps::DownAndGate(*this, next, m, shortcut_panel, a_->down, a_->routing);
@@ -55,7 +55,7 @@ inline void Network::SplitPromptRoute(const ExpertWeights& next, int m, bool sho
   }
 
   split::AbortGuard guard(split_->Runtime(), "a prompt hop failed while it was sent");
-  split_prompt_ = split_->SendPrompt(next.moe_index, m, form);
+  lane_->hop = split_->SendPrompt(next.moe_index, m, form, lane_->base, lane_->note);
   if (RouteDumpActive()) {
     // The dump reads a_->indices. It waits for the card, so a run with a dump has less overlap.
     Buffer::Copy(a_->indices, stage.ids, size_t(m) * kTop * sizeof(int));
@@ -68,13 +68,15 @@ inline void Network::SplitPromptRoute(const ExpertWeights& next, int m, bool sho
 inline const void* Network::SplitPromptFinish(const ExpertWeights& w, int m, bool* panel) {
   if (!split_) throw std::logic_error("NemoChonk: a prompt hop without a second device");
   split::AbortGuard guard(split_->Runtime(), "a prompt hop failed while it was received");
-  const auto& cuts = split_prompt_.cuts;
-  if (cuts.parts < 1 || cuts.at[size_t(cuts.parts)] != m || split_prompt_.group != w.moe_index)
+  PromptHop& hop = lane_->hop;
+  const auto& cuts = hop.cuts;
+  if (cuts.parts < 1 || cuts.at[size_t(cuts.parts)] != m || hop.group != w.moe_index ||
+      hop.first != lane_->base)
     throw std::logic_error("NemoChonk: the open prompt hop does not belong to this expert layer");
-  if (panel) *panel = split_prompt_.form != PromptForm::kRows;
-  split_->FinishPrompt(split_prompt_);
+  if (panel) *panel = hop.form != PromptForm::kRows;
+  split_->FinishPrompt(hop);
   guard.Done();
-  return split_->PromptStage().mixture;
+  return split_->PromptStage(lane_->base).mixture;
 }
 
 }  // namespace crucible::nemochonk

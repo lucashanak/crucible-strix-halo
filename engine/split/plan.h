@@ -28,6 +28,7 @@ struct Options {
   bool own_queues = false;           // queues=own: the card's bulk streams never share a hardware queue with the dense one
   bool own_copies = false;           // copies=own: each bulk stream takes its copy engine before the dense stream asks for one
   bool wide = false;                 // wide=1: a prompt keeps launches of all lanes beside running decoders (Flash-Next)
+  int nlanes = 1;                    // prompt lanes of Nano, 1..2 (nemochonk/prompt_lanes.h). Not with chunks above 1
   int dlanes = 1;                    // decode lanes, 1..2 (Flash-Next, runtime/decode_lanes.h): 2 needs a second slot
   int dlane_users = 6;               // dlaneusers=N, 1..8: a decode pass with more users runs as one. Needs dlanes=2
   bool wake = false;                 // wake=1: a small launch keeps the experts' device awake during the drafts (Flash-Next)
@@ -40,9 +41,9 @@ struct Options {
 //                = "1"[,key...]         -> kTwoGpu
 //                = "loopback"[,key...]  -> kLoopback: both sides on device 0
 // keys: serial | local=N | chunks=N | timeout=MS | order=N | sched=N | hot=FILE | hotrows=N | queues=own | copies=own |
-//       wide=N | dlanes=N | dlaneusers=N | dlanetest=FILE | wake=N | draft=POLICY | trace=PATH
+//       wide=N | nlanes=N | dlanes=N | dlaneusers=N | dlanetest=FILE | wake=N | draft=POLICY | trace=PATH
 //       (trace must be last; its PATH may hold commas, the FILE of hot may not; hotrows needs hot;
-//       dlaneusers and dlanetest need dlanes=2)
+//       dlaneusers and dlanetest need dlanes=2; nlanes=2 needs chunks=1)
 // Anything else throws std::invalid_argument with the accepted forms.
 Options ParseOptions(const char* text);
 
@@ -104,7 +105,7 @@ inline Options ParseOptions(const char* text) {
     throw std::invalid_argument("CRUCIBLE_SPLIT='" + std::string(all) + "': " + why +
                                 ". Accepted: 0, or 1 or loopback, then any of ,serial ,local=N (0 or more) ,chunks=N (1..4) "
                                 ",timeout=MS (100..600000) ,order=N (0..4) ,sched=N (0..3) ,hot=FILE ,hotrows=N (2..16) "
-                                ",queues=own ,copies=own ,wide=N (0..1) ,dlanes=N (1..2) ,dlaneusers=N (1..8) ,dlanetest=FILE ,wake=N (0..1) ,draft=POLICY ,trace=PATH (last)");
+                                ",queues=own ,copies=own ,wide=N (0..1) ,nlanes=N (1..2) ,dlanes=N (1..2) ,dlaneusers=N (1..8) ,dlanetest=FILE ,wake=N (0..1) ,draft=POLICY ,trace=PATH (last)");
   };
   std::string_view rest = all;
   const auto word = [&] {
@@ -159,6 +160,7 @@ inline Options ParseOptions(const char* text) {
       o.own_copies = true;
     }
     else if (key == "wide") o.wide = number(0, 1) != 0;
+    else if (key == "nlanes") o.nlanes = static_cast<int>(number(1, 2));
     else if (key == "dlanes") o.dlanes = static_cast<int>(number(1, 2));
     else if (key == "dlaneusers") o.dlane_users = static_cast<int>(number(1, 8));
     else if (key == "wake") o.wake = number(0, 1) != 0;
@@ -173,6 +175,7 @@ inline Options ParseOptions(const char* text) {
     else refuse("unknown key '" + std::string(item) + "'");
   }
   if (o.hot_rows && o.hot.empty()) refuse("hotrows needs hot=FILE");
+  if (o.nlanes > 1 && o.chunks > 1) refuse("nlanes=2 does not go with chunks above 1");
   if (o.dlanes < 2 && std::find(seen.begin(), seen.end(), "dlaneusers") != seen.end()) refuse("dlaneusers needs dlanes=2");
   if (o.dlanes < 2 && !o.dlane_test.empty()) refuse("dlanetest needs dlanes=2");
   return o;
