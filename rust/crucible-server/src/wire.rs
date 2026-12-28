@@ -21,6 +21,7 @@ pub struct Wire {
 }
 
 pub const CANARY_HEADER: &str = "X-Crucible-Rust";
+pub const QUEUE_WAIT_HEADER: &str = "X-Crucible-Queue-Wait-Ms";
 
 impl Wire {
     pub fn send_response(&mut self, code: u16) {
@@ -158,6 +159,10 @@ impl OutView {
 
 /// The writer of another API's shapes in place of the chat chunks (output_sink.Sink).
 pub trait Sink: Send {
+    /// Hand off buffering to the parser so the response only counts deltas that reach the client.
+    fn delegate_input_buffering(&mut self) -> Option<&std::collections::HashSet<String>> {
+        None
+    }
     fn chunk(&mut self, wire: &mut Wire, body: &Dict, out: &OutView) -> Res<()>;
     fn done(&mut self, wire: &mut Wire, out: &OutView) -> Res<()>;
     fn reply(&mut self, body: &Value, out: &OutView) -> Value;

@@ -1811,8 +1811,12 @@ class Engine {
     Reset();
     std::vector<DeviceSpan> spans = m_.buffers;
     spans.insert(spans.end(), buffers_.begin(), buffers_.end());
+#ifdef QWEN4_MODEL_TARGET
+    WarmDeviceBuffers(spans);
+#else
     // Each wait takes at least 3 s. The fast load waits once, after the pages of both devices were touched.
     WarmDeviceBuffers(spans, !(split_ && FastLoadOptions().fast));
+#endif
     WarmSplitExperts();
     warming_ = false;
   }

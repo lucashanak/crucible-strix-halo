@@ -1,6 +1,6 @@
 # One model on two GPUs
 
-This page describes what my fork adds to [Crucible](https://github.com/jaedync/crucible-strix-halo) v0.61.0.
+This page describes what my fork adds to [Crucible](https://github.com/jaedync/crucible-strix-halo) v0.62.0.
 The fork is not made or supported by the Crucible authors.
 Please report problems with the split to this fork, not to them.
 
@@ -176,6 +176,20 @@ These numbers are not comparable with the tables of Crucible: the prompts and th
 I also compared tokens and hashes in fixed test cases with stored runs of older builds of this split.
 `order=4` with the fast load and the prompt lanes (Nano), `copies=own` with the fast load, and the decode lanes (Flash-Next) gave no difference.
 
+### Check with v0.62.0
+
+The numbers above are from builds on v0.61.0. After the update to v0.62.0 I ran a short check of the server, also on Dec 28, 2026:
+
+| | Mistral 5 Nano | Swift 1.5 Flash-Next |
+|---|---:|---:|
+| 16 fixed texts against the build on v0.61.0 | equal | equal |
+| One user, code, decode | 226 tok/s | 134 tok/s |
+| One user, prose, decode | not valid (1) | 114 tok/s |
+| Eight users, all together (2) | 290 and 292 tok/s | 127 and 129 tok/s |
+| Eight users, median time to the first token (2) | 2.2 and 2.2 s | 7.4 and 6.4 s |
+
+I did not repeat the long exactness runs, the stress test and the conversation of 250,000 tokens on v0.62.0.
+
 ### Prompt lanes
 
 Mistral 5 Nano, engine without the server, the same prompts in one start, equal tokens and logits:
@@ -220,12 +234,14 @@ differently, so lanes for eight users would not give the same bits.
 
 ## Changes to Crucible
 
-The base is Crucible v0.61.0 by jaedync, under the Apache License 2.0. The changes have the same license.
+The base is Crucible v0.62.0 by jaedync, under the Apache License 2.0. The changes have the same license.
 `LICENSE` and `NOTICE` are unchanged.
 Each changed file of Crucible says so in a comment. `tools/layout_map.tsv` was changed too, but it cannot hold a comment.
-`git diff v0.61.0` shows all changes. In short:
+`git diff v0.62.0` shows all changes. In short:
 
 - new: `engine/split/`, the `split_*` files of both models, `engine/exl3/fast_load.h`, their tests and tools
 - changed: loading, memory plan, prompt and decode paths of both models, so that they can use the split
+- new: `CRUCIBLE_NEMO_PROMPT_ROWS` for Nano, also without the split: 2048, 4096, 8192 or 16384 rows in one idle prompt pass
+  ([NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md)). Below 8192, `nlanes=2` never runs
 - changed: the server can send several waiting prompts to the engine in one launch
 - changed: the Messages API accepts `context_management` with `clear_*` edits (and drops nothing) and `defer_loading` on tools

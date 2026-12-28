@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -380,7 +381,7 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   opts.state_disk_gib = 1;
   opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
-  opts.spill_identity = "glm5next-spill-v1|exact=0|mtp=1";
+  opts.spill_identity = "glm5next-spill-v2|exact=0|mtp=1";
 
   Glm5NextPagedKvManager mgr(tiny, storage, opts);
   mgr.SetNvmeTempOverrideForTest(45.0);
@@ -2006,6 +2007,25 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, true, "auto") == 500u);
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, false, "bypass") == 500u);
 
+  // A yield can fall inside an image, but a checkpoint cannot. Cover the watchdog-sized prompt too.
+  const std::vector<ImageSpanDesc> wide{{4080, 4144, 64, 64, {}}};
+  for (const bool exact : {false, true}) {
+    constexpr size_t length = 65536;
+    constexpr size_t rows = 4096;
+    size_t pos = 0;
+    for (size_t end = rows; end <= length; end += rows) {
+      while (pos < end) {
+        const auto next = Glm5NextPagedKvManager::NextPrefillCapture(pos, length, 0, 0, {}, 768, wide, exact, "auto");
+        CHECK(next <= 4080 || next >= 4144);
+        const auto step = PlanGlm5NextPrefillStep(pos, length, rows, end, next);
+        CHECK(step.rows > 0 && pos + step.rows <= end);
+        pos += step.rows;
+        CHECK(step.should_yield_after == (pos == end && end < length));
+      }
+      CHECK(pos == end);
+    }
+  }
+
   // H1: cooperative yield every <= chunk rows even when prefill_checkpoint_interval < pass_rows.
   for (const int interval : {1024, 768, 64}) {
     constexpr size_t kPrompt = 5000;
@@ -2019,7 +2039,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
       while (pos < kPrompt) {
         const size_t next_cap =
             Glm5NextPagedKvManager::NextPrefillCapture(pos, kPrompt, 0, 0, {}, interval, {}, false, "auto");
-        const auto step = crucible::ffi::glm5next::PlanGlm5NextPrefillStep(pos, kPrompt, kChunk, yield_at, next_cap, false);
+        const auto step = PlanGlm5NextPrefillStep(pos, kPrompt, kChunk, yield_at, next_cap);
         CHECK(step.rows > 0 && pos + step.rows <= yield_at);
         pos += step.rows;
         if (pos == next_cap && pos < kPrompt) captured.push_back(pos);
@@ -2114,6 +2134,12 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   SessionConfig sc_got;
   CapturingEngine* eng_ptr = nullptr;
   std::vector<std::string> lines;
+  // A positive interval is valid only in default mode. Exercise both CLI contracts
+  // regardless of the caller's mode and restore it for the remaining tests.
+  const char* mode = std::getenv("CRUCIBLE_EXACT");
+  const bool configured = mode != nullptr;
+  const std::string original = mode ? mode : "";
+  CHECK(setenv("CRUCIBLE_EXACT", "0", 1) == 0);
   ServeConfig scfg{ckpt_dir.string(), {"--streams", "1", "--ctx", "512", "--prefill-checkpoint-interval", "256"}};
   Glm5NextHostServe srv(scfg, [&](std::string_view l) { lines.emplace_back(l); }, [&](const LoadConfig&) {
     auto e = std::make_unique<CapturingEngine>();
@@ -2139,7 +2165,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     } catch (const ServeEnded&) { threw = true; }
     CHECK(threw);
   }
-  setenv("CRUCIBLE_EXACT", "1", 1);
+  CHECK(setenv("CRUCIBLE_EXACT", "1", 1) == 0);
   {
     bool threw = false;
     try {
@@ -2148,7 +2174,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     } catch (const ServeEnded&) { threw = true; }
     CHECK(threw);
   }
-  unsetenv("CRUCIBLE_EXACT");
+  CHECK(setenv("CRUCIBLE_EXACT", "0", 1) == 0);
   // M2: non-paged Glm5NextHostServe must reject positive --prefill-checkpoint-interval.
   {
     struct NonPagedSession final : Glm5NextSessionBase {
@@ -2184,6 +2210,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     }
     CHECK(rejected);
   }
+  CHECK((configured ? setenv("CRUCIBLE_EXACT", original.c_str(), 1) : unsetenv("CRUCIBLE_EXACT")) == 0);
   fs::remove_all(ckpt_dir);
 }
 

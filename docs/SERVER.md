@@ -24,8 +24,10 @@ Use a complete checkpoint from the [install guide](../README.md#install-and-serv
 crucible serve "$CKPT" --ctx 32768
 ```
 
-Without `--ctx`, the default context depends on the model family: `1,048,576` tokens on NemoChonk, `32,768` tokens on Hy4, and `262,144` tokens on all other families.
-The `262,144`-token non-YaRN native RoPE ceiling applies to Flash-Next and Hy4; the other six families support `1,048,576` native positions without YaRN.
+Without `--ctx`, NemoChonk and Hy4.1-flash default to `1,048,576` tokens.
+The older Hy4-flash defaults to `32,768` tokens. All other families default to `262,144` tokens.
+Without YaRN, Flash-Next and the older Hy4-flash support `262,144` native RoPE positions.
+All other families support `1,048,576` native positions.
 Qwen4 and Flash-Next share prefixes in the paged KV pool. The separate host cache defaults to 0 MiB.
 With `--serial`, fixed short slots or `CRUCIBLE_LOOP_ADAPTER`, the default is 2048 MiB instead.
 Use `--conversation-cache-mib N` to set the budget explicitly.
@@ -514,8 +516,9 @@ By default, the server reserves tokens for the final answer so thinking models e
   The server then writes the budget sentence and `</think>`.
   Flash-Next adds two trailing newlines after `</think>`. Qwen4 and DeepSeek V4.1 add no trailing newlines.
   GLM-5.3 writes only `</think>`, with no budget sentence. These tokens count against `max_tokens`.
-- Mistral 5 Nano (NemoChonk) uses the same reserve when thinking is on. The server writes the budget sentence as ordinary text
-  and then the `[/THINK]` control token.
+- Mistral 5 Nano (NemoChonk) uses the same reserve and budget when thinking is on. The server writes the budget sentence
+  as ordinary text and then the `[/THINK]` control token. `reasoning_effort` still selects the effort word; a budget
+  closes the block earlier without a change of effort.
   On each family, the close text uses at most half of the tokens that remain. In a smaller room, the server writes only the end tag.
   A reserve of 1 counts as 2: the end token and one answer token. A call that the model opened in its thought stays open, because it can be the real call.
   When `--min-thinking-tokens` skips thinking on Mistral 5 Nano, the server renders the empty `[THINK][/THINK]` close pair and gives all tokens to the answer. Use `reasoning_effort` to select the amount of thinking when thinking is on.
@@ -601,7 +604,7 @@ The template replays assistant `reasoning_content` inside `<think>` for every tu
 The server renders the checkpoint's real chat template.
 It accepts system, user, assistant, and tool messages.
 It also accepts text content blocks, assistant `reasoning_content` (or `reasoning`, its alias), and assistant `tool_calls`.
-When vision is active (enabled by default for multimodal checkpoints), it also accepts image content parts. See [Image input](#image-input).
+When vision is active, it also accepts image content parts. See [Image input](#image-input).
 It rejects video, unsupported sampling controls, and unknown fields. By default (`--lenient-fields on`), it ignores an
 allow-list of fields that cannot change the tokens and refuses all other unknown fields (see `docs/OPENAI_CLIENTS.md`,
 "Lenient request fields"). `--lenient-fields off` (or `CRUCIBLE_LENIENT_FIELDS=0`) refuses every unknown field.
@@ -630,9 +633,19 @@ On NemoChonk (Mistral 5 Nano) and under zero-config `crucible serve`, omitting `
 `--serial` selects the serial worker. Do not use `--serial` with `--streams`. The serial worker has a FIFO queue with a limit of 64 waiting requests.
 The batch worker refuses `draft_head` `full`, `draft_adapt` 1 and `draft_q` 0 with HTTP 400. Only `--serial` accepts them.
 A full queue returns HTTP 503.
-A streamed request gets its HTTP 200 headers when the server accepts it, before the prefill starts.
-A request that waits for a tool-tail extension (`--extend-tool-tails`, at most 120 seconds) gets them after that wait.
-After the headers, the server sends the SSE comment `: keepalive` every 10 seconds without a body write.
+
+For most streams, the server sends HTTP 200 headers when it accepts the request, before prefill.
+With `--extend-tool-tails`, the server first waits up to 120 seconds for a tool-tail extension.
+If `response_format`, a strict tool or a forced tool call requires a grammar, the server sends headers with the first event.
+The server sends no keepalive before that event.
+
+A non-streaming HTTP 200 reply has the header `X-Crucible-Queue-Wait-Ms`.
+It gives the time in the queue as a whole number of milliseconds.
+With `n` above 1, it gives the longest wait of all choices.
+Streamed replies and error replies do not have this header.
+The server omits it when it has no valid time.
+
+After the stream headers, the server sends the SSE comment `: keepalive` every 10 seconds without a body write.
 This includes prefill and the time that the parser waits for complete tool arguments.
 SSE clients ignore comments, and the comments keep body timers (for example undici's 300 s timer) from firing.
 An error after the headers ends the stream with an error chunk and `data: [DONE]`.
@@ -844,9 +857,18 @@ MTP and lookup can run at all thinking widths. A change of route or sampling set
 
 ## Image input
 
-Vision is enabled by default for multimodal checkpoints that have a runnable vision tower and fit in UMA memory.
-This covers Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano.
-Text-only checkpoints such as Inkling-2-Mini and Hy4-flash start silently in text-only mode.
+The server checks the vision tower at startup for Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, Mistral 5 Nano and Hy4.1-flash.
+It enables image input by default if the tower can run and fits in UMA memory.
+
+Muse-Glimmer starts in text mode by default. Use `--vision --streams 1` or more streams for still images.
+The server requires `has_vision: true` in the engine's `batch-v1` ready event.
+Send OpenAI `image_url` parts to `/v1/chat/completions` or Anthropic base64 `image` blocks to `/v1/messages`.
+The server uses the RGB channels of each image. It discards alpha and applies EXIF orientation before it selects the grid.
+It uses Lanczos to resize the RGB8 image on a 28-pixel grid.
+Each grid cell uses one patch token. The limits are 4,096 patch tokens per image and 16,384 per prompt.
+The full prompt and output must fit the session context.
+
+Inkling-2-Mini and the older Hy4-flash accept text only. Hy4.1-flash also accepts images.
 If UMA memory cannot fit the vision tower during automatic startup, the server logs one line and degrades to text-only mode.
 Use `--no-vision` to disable image input and reclaim RAM.
 Use `--vision` to require image input and fail at startup if the checkpoint lacks a runnable vision tower or cannot fit in memory.
@@ -868,16 +890,18 @@ Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
   next image.
 - The server gives the engine each resized image as a private file (mode 0600) in a private directory
   (mode 0700) under `/dev/shm`. The server deletes the files when the engine has finished with the request.
-  The engine reads only the files of images that it encodes; a cached image is not read.
+  Muse-Glimmer checks each file at open, including files for cached images.
 - The server does not fetch `http` or `https` URLs. Send the pixels in the request.
-- The server resizes each image as Halogen does: both sides become multiples of 32,
+- For Qwen4 and Flash-Next, the server resizes each image as Halogen does: both sides become multiples of 32,
   with at least 256x256 and at most 2560x1440 pixels. `--vision-max-pixels N` (65536 to 4194304) changes the maximum.
-- An image of H x W pixels after the resize uses (H/32) x (W/32) prompt tokens.
+  An image of H x W pixels after the resize uses (H/32) x (W/32) prompt tokens.
   A 1280x800 screenshot uses 1,000 tokens.
-- A bad image gets HTTP 400 with the reason: not base64, not decodable, aspect ratio above 200:1,
-  or above four times the maximum pixel count before the resize.
-- The conversation cache keys each image by a SHA-256 of its resized pixels.
-  Two different images never share a cache entry. A cached image is not encoded again.
+- The server returns HTTP 400 for invalid base64, a decode error, or more than four times the pixel limit before resize.
+  Qwen4 and Flash-Next also reject an aspect ratio above 200:1.
+- The conversation cache uses a SHA-256 digest of each resized image.
+  The engine skips image encoding when it reuses a prefix that includes the image.
+  Muse-Glimmer requires the same images in the same order at the same token offsets.
+  If you add a screenshot, Muse-Glimmer computes the full prefix again, including the earlier images.
 - Text-only requests give the same tokens with vision on or off (`--no-vision`).
 - Video parts are not supported.
 
@@ -956,8 +980,11 @@ no tool is strict. This call syntax needs no setting:
 - The model selects the arguments. The schema of a tool that is not strict has no effect here, and cannot fail the request.
 - A `"` without an escape ends a JSON string. If the model writes one inside code, the call stays valid JSON, but the
   string can end too early.
-- The request runs without the syntax if it has `ignore_eos`, or if the engine cannot open the grammar (a full compile
-  queue, a compile limit, or a compile of more than 1 second). A fault of this grammar thus never fails the request.
+- The server skips this grammar with `ignore_eos` or if the engine cannot open it.
+  Causes include a full compile queue, a compile limit or a compile time above 1 second.
+- If this automatic grammar permits no next token, the batch worker reopens the request once without the grammar.
+  It keeps the tokens already generated and continues the reply.
+  This retry does not apply to a grammar that the client requested.
 - The first request with a new set of tools waits until the grammar is compiled, and a free slot stays reserved for it.
   After a compile of more than 1 second, new requests do not wait until a grammar opens again. The engine keeps the last
   64 grammars.
@@ -967,6 +994,8 @@ no tool is strict. This call syntax needs no setting:
 
 The joined argument text of a valid call is byte-equal to the non-streamed `arguments`.
 Use `--stream-tool-calls off` to send all calls when the output ends.
+On `/v1/messages`, set `eager_input_streaming: false` on a tool to hold its `tool_use` block until the call closes.
+The server sends its input in one `input_json_delta`. Other tools can still stream their inputs.
 
 Without a grammar, the server also reads these call forms, which other models and quantized checkpoints write:
 
@@ -1136,17 +1165,19 @@ otherwise run to `max_tokens`.
 - It acts on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with and without `stream`. It covers each call
   that waits for its end: a reply without `stream`, `--stream-tool-calls off`, a call without a grammar, and a native
   JSON call. In a live stream with a grammar, it covers each argument that goes out when it closes: a list or an
-  object, and each GLM-5.3 and DeepSeek V4.1 argument.
+  object, and each GLM-5.3 and DeepSeek V4.1 argument. On `/v1/messages` it also covers calls to tools with
+  `eager_input_streaming: false`, even with `--stream-tool-calls on`.
 - It does not act on thinking, on answer text, or on a string argument that goes out as the model writes it. A
   DeepSeek V4.1 block that ordinary tokens spell is text until the reply ends, so the guard leaves it alone.
 - It triggers on an exact cycle of 1 to 256 tokens with 16 or more copies in a row. The copies must take 2,048 or more
   tokens. A cycle with fewer than 8 different tokens (zeros, padding, a tile map) needs 8,192 tokens. One different
   token starts the count again. So does a new call. An end tag of a call inside an argument can count as a new call.
 - A correct argument with that many equal lines ends too. Use `--tool-loop-guard off` for a client that writes such files.
-- When it triggers, the server cancels the engine job at once. The client gets the text of the call as content, with
-  `tool_call_fallback: true` and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on
-  `/v1/messages`, `incomplete` on `/v1/responses`), because the call has no end. Valid calls before it stand. A `stop`
-  string in the text of a native call cuts that text, and the finish reason is then `stop`.
+- When the guard triggers, the server cancels the engine job at once. The fallback reports `tool_call_fallback: true`
+  and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on `/v1/messages`,
+  `incomplete` on `/v1/responses`). A `stop` string in a native call cuts its text and changes the reason to `stop`.
+- The fallback normally returns the text of the call as content. If a stream with a grammar already sent a tool
+  header or arguments, the server omits the raw tool markup. Earlier valid calls stand.
 - With `--tool-call-retry`, the call gets the one retry under the rules above. The new job starts after the reasoning
   and has no token of the loop. If the retry loops or fails too, the client gets the first reply with `tool_call_loop`.
 - With `n` above 1, the guard ends only the choice that loops.
@@ -1216,8 +1247,13 @@ The input limit per line follows the context: 8 bytes for each context token + 1
 With `--vision 1`, a request can add `"images"` (at most 256): a list of objects with `offset` (first image token),
 `height`, `width`, `digest` (64 hex characters), and `path` (an absolute path to a regular file of
 height x width x 3 RGB bytes, not a symbolic link). The digest is the SHA-256 of the little-endian `uint32` pair
-(height, width) followed by the pixels. The engine reads a file only when the image needs an encoder pass,
-and it refuses pixels that do not match the digest. The engine never deletes the file; the caller does.
+(height, width) followed by the pixels. The engine refuses pixels that do not match the digest. The caller deletes the file.
+
+Muse-Glimmer checks the file during `open`. Each `<|patch|>` expands to `200080`, then (height/28) x (width/28) copies of `200092`, then `200081`.
+The zero-based `offset` points to the first `200092`. The server adds no row separators.
+The engine reads packed RGB8 in row order and applies normalization.
+
+For Qwen4 and Flash-Next, the engine reads the file only when the image needs an encoder pass.
 In batch mode, a file that fails its check after the open ends only its request: the `prefill` command returns
 `{"event":"error","request_id":...,"slot_generation":...,"error":...,"recoverable":true}`, and the slot is free.
 Each image needs (height/32) x (width/32) image pad tokens (`248056`) at its offset.

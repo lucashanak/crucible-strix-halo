@@ -205,6 +205,8 @@ The draft uses the last committed row of its own slot.
 
 With multiple slots, default builds (`NEMOCHONK_PREFILL_16K=ON`) process up to 16,384 prompt rows when no other slot decodes.
 Configure with `-DNEMOCHONK_PREFILL_16K=OFF` for 4,096 rows, or `-DNEMOCHONK_PREFILL_16K=OFF -DNEMOCHONK_WIDE_PREFILL=ON` for 8,192 rows.
+In this fork, `CRUCIBLE_NEMO_PROMPT_ROWS=4096` (or `2048`, `8192`) limits the pass at startup without another build.
+Short prompts then wait less beside a long prompt, and the long prompt takes longer. Exact mode ignores it. Unset, nothing changes.
 With an active decoder, it processes up to 512 rows. Exact mode limits both sizes to 256 rows.
 An interleaved command runs one decode pass before that chunk. It never interrupts a speculative update.
 

@@ -151,6 +151,20 @@ int main() {
   }
   unsetenv("CRUCIBLE_NEMO_REUSE_REPLY");
   unsetenv("CRUCIBLE_EXACT");
+  // CRUCIBLE_NEMO_PROMPT_ROWS: unset keeps the size of the build, a value never grows it, exact mode ignores it.
+  assert(NemoPromptRowsFromEnv(16384) == 16384);
+  for (const int rows : {2048, 4096, 8192, 16384}) {
+    setenv("CRUCIBLE_NEMO_PROMPT_ROWS", std::to_string(rows).c_str(), 1);
+    assert(NemoPromptRowsFromEnv(16384) == rows && NemoPromptRowsFromEnv(256) == 256);
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    assert(NemoPromptRowsFromEnv(16384) == 16384);
+    unsetenv("CRUCIBLE_EXACT");
+  }
+  for (const char* bad : {"0", "1", "512", "4095", "4096 ", "32768", "auto"}) {
+    setenv("CRUCIBLE_NEMO_PROMPT_ROWS", bad, 1);
+    Reject([] { ValidateNumericsSwitches(); });
+  }
+  unsetenv("CRUCIBLE_NEMO_PROMPT_ROWS");
   ValidateNumericsSwitches();
   return 0;
 }

@@ -213,6 +213,8 @@ pub struct MessagesSink {
     calls: HashMap<i64, i64>,
     omit_thinking: bool,
     buffered_tools: HashSet<String>,
+    /// A standalone sink also accepts partial chat deltas without a tool parser.
+    parser_buffers_input: bool,
     pending_input: Option<String>,
     started: bool,
     reason: Value,
@@ -229,6 +231,7 @@ impl MessagesSink {
             calls: HashMap::new(),
             omit_thinking: false,
             buffered_tools: HashSet::new(),
+            parser_buffers_input: false,
             pending_input: None,
             started: false,
             reason: Value::Null,
@@ -292,6 +295,11 @@ impl MessagesSink {
 }
 
 impl Sink for MessagesSink {
+    fn delegate_input_buffering(&mut self) -> Option<&HashSet<String>> {
+        self.parser_buffers_input = true;
+        (!self.buffered_tools.is_empty()).then_some(&self.buffered_tools)
+    }
+
     fn chunk(&mut self, wire: &mut Wire, body: &Dict, out: &OutView) -> Res<()> {
         self.start(wire, out)?;
         let choice = match body.get("choices") {
@@ -336,7 +344,8 @@ impl Sink for MessagesSink {
             let function = call.get("function").filter(|v| v.truthy()).unwrap_or(&empty);
             if let Some(id) = call.get("id") {
                 let name = function.get("name").cloned().unwrap_or(Value::Null);
-                let buffered = name.as_str().is_some_and(|n| self.buffered_tools.contains(n));
+                let buffered =
+                    !self.parser_buffers_input && name.as_str().is_some_and(|n| self.buffered_tools.contains(n));
                 let block = dict! {"type" => "tool_use", "id" => id.clone(), "name" => name, "input" => Dict::new(),
                 "caller" => dict! {"type" => "direct"}};
                 let index = self.open_block(wire, BlockKind::ToolUse, block)?;

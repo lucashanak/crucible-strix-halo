@@ -472,6 +472,26 @@ fn cancel_and_pause_in_a_gathered_launch_end_as_today() {
     assert_eq!(b.sent().last().map(|c| (c.op.clone(), c.ids.clone())), Some(("prefill".into(), vec![6])));
 }
 
+/// The grammar of one prompt of a launch reaches a dead end at the first token: that prompt opens again, the others go on.
+#[test]
+fn an_implicit_dead_end_in_a_gathered_launch_reopens_that_prompt_only() {
+    let mut s = lane_backend(&[3000, 2000, 2500]);
+    s.batch.prefill_lane_gather = true;
+    let payload = d(r#"{"ids": [1, 2, 3], "max_tokens": 9, "constraint": {"kind": "structural_tag"}, "constraint_from": 2}"#);
+    let mut parts = crate::sched::job::JobParts::new(payload, 0.0);
+    parts.implicit_constraint = true;
+    let job = SchedJob::from_parts(parts);
+    s.batch.active[&2].job = job.clone();
+    let free = s.batch.free_contexts.len();
+    let text = crate::sched::constraint::DEAD_END_TEXT;
+    let dead = crate::dict! {"event" => "error", "request_id" => 2i64, "slot_generation" => 2i64, "error" => text, "recoverable" => true};
+    s.link.push([token(1, 1, 5), Value::Dict(dead), token(3, 3, 6), batch_end("prefill_batch")]);
+    s.batch.prefill_batch(&[1, 2, 3], &[]).expect("lane batch");
+    assert!(s.batch.active[&1].ready && s.batch.active[&3].ready && !s.batch.active.contains_key(&2));
+    assert_eq!((s.batch.paused.len(), s.batch.free_contexts.len()), (1, free + 1));
+    assert!(job.constraint_dropped() && super::state_order_tests::events(&job).is_empty());
+}
+
 #[test]
 fn a_refused_or_cancelled_prompt_does_not_hold_the_gather() {
     // The jobs come through the queue. The engine refuses the second open.

@@ -1,17 +1,19 @@
 # Crucible, two-GPU split fork
 
-> **This is a fork.** It adds a two-GPU split to [Crucible](https://github.com/jaedync/crucible-strix-halo) `v0.61.0`: the integrated GPU of a Ryzen AI Max and a Radeon RX 7900 XTX over USB4 work on one model. I made it for Mistral 5 Nano and Swift 1.5 Flash-Next. It is unofficial, and the Crucible authors do not support it. I changed many files; [docs/SPLIT.md](docs/SPLIT.md#changes-to-crucible) says which. Everything below this block is the original README.
+> **This is a fork.** It adds a two-GPU split to [Crucible](https://github.com/jaedync/crucible-strix-halo) `v0.62.0`: the integrated GPU of a Ryzen AI Max and a Radeon RX 7900 XTX over USB4 work on one model. I made it for Mistral 5 Nano and Swift 1.5 Flash-Next. It is unofficial, and the Crucible authors do not support it. I changed many files; [docs/SPLIT.md](docs/SPLIT.md#changes-to-crucible) says which. Everything below this block is the original README.
 
 **Limits:** text only, tested on one machine. The install and update commands below fetch the original Crucible, without the split.
 
 | Measured on Dec 28, 2026 (Ryzen AI Max+ 395, 128 GB, RX 7900 XTX over USB4) | Mistral 5 Nano | Swift 1.5 Flash-Next |
 |---|---:|---:|
-| One user, code, decode | 227 tok/s | 134 tok/s |
+| One user, code, decode | 226 tok/s | 134 tok/s |
 | Prompt of 16,384 tokens, engine only | 2.01 s | not measured |
 | Prompt of 249,761 tokens, first token | 38.6 s | not measured |
-| Eight users, all together, with their prompts | 288 to 293 tok/s | 119 to 121 tok/s |
-| Eight users, median first token | 2.1 to 2.7 s | 8.1 to 8.4 s |
+| Eight users, all together, with their prompts | 290 to 292 tok/s | 127 to 129 tok/s |
+| Eight users, median first token | 2.2 s | 6.4 to 7.4 s |
 | Server ready, weights not in the page cache | 8.9 s | 24.6 s |
+
+The rows for users are from v0.62.0, the other rows from builds on v0.61.0.
 
 **New:** `nlanes=2` reads long Mistral prompts in two lanes, one on each GPU in turn. Reading takes 16 to 24 % less time and the tokens stay the same. It has no effect while another user decodes. [Numbers](docs/SPLIT.md#prompt-lanes).
 
@@ -29,7 +31,7 @@ cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-serve
 
 # Crucible
 
-Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.61.0` stops [tool call loops](docs/SERVER.md#tool-calls) and speeds up [GLM-5.3-Flash](docs/GLM5.md) prefill.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). In `v0.62.0`, [Muse-Glimmer](docs/models/muse-glimmer.md) accepts still images. DeepSeek-V4.1 and GLM-5.3 encode images faster.
 
 | Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
@@ -61,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.61.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.62.0 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```

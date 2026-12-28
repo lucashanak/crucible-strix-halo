@@ -31,6 +31,7 @@
 #include <cmath>
 #include <deque>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <optional>
 #include <span>
@@ -349,7 +350,7 @@ class NemoSession final : public ffi::SessionBackend {
     return admission_->TryAdmitFront(kv_->NowClock());
   }
   ffi::SessionInfo Info() const override {
-    const int rows = model_.PassRows();
+    const int rows = std::min(model_.PassRows(), prompt_rows_limit_);
     const int contended_cap = model_.SupportsLayerInterleave() ? 2048 : 512;
     return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,contended_cap),rows,
             model_.PackRows()};
@@ -2257,6 +2258,7 @@ class NemoSession final : public ffi::SessionBackend {
     model_.BindSlotPages(s.index, {});
   }
   Model& model_;
+  const int prompt_rows_limit_ = NemoPromptRowsFromEnv(std::numeric_limits<int>::max());
   const bool native_routes_;  // two-device split: only the stock router runs
   const bool spec_stats_ = SwitchText("CRUCIBLE_SPEC_STATS") != nullptr;
   PrefixCache cache_;

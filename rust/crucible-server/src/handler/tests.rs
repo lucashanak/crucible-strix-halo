@@ -17,6 +17,7 @@ mod held;
 mod jobs;
 mod lenient_calls;
 mod models;
+mod muse_vision;
 mod native_calls;
 mod native_close;
 mod pd;
@@ -163,7 +164,9 @@ impl Tokenizer for Script {
             return Ok(vec![1]);
         }
         // A reversible ID per prompt byte makes a change in the rendered prompt observable.
-        Ok(self.render_chat(req)?.bytes().map(i64::from).collect())
+        // The batch fixture counts up from the last prompt ID. Tekken discards text for control IDs.
+        let base = if self.family == "nemochonk" { i64::from(crucible_chat::nemochonk::SPECIALS) } else { 0 };
+        Ok(self.render_chat(req)?.bytes().map(|byte| base + i64::from(byte)).collect())
     }
     fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
         unreachable!()

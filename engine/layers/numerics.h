@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Numerics mode. CRUCIBLE_EXACT=1 selects option A: every
 // switch that selects a non-bitwise path reads as unset, so the output is
 // bitwise equal to the named baseline whatever the per-change switches say.
@@ -8,6 +9,7 @@
 // NUMERICS_SWITCHES must match it (tests/test_numerics_switch.py and
 // tests/test_switch_lists.py).
 #pragma once
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -43,6 +45,15 @@ inline bool NumericsOn(SwitchName name) {
   throw std::invalid_argument(std::string(name.text()) + " needs 0 or 1");
 }
 
+// CRUCIBLE_NEMO_PROMPT_ROWS: 0 when unset. The sizes are whole steps of the serve grid (512) that hold the 2,048 rows
+// of a pass beside decoders.
+inline int ParseNemoPromptRows(const char* value) {
+  if (!value || !*value) return 0;
+  for (const int rows : {2048, 4096, 8192, 16384})
+    if (std::to_string(rows) == value) return rows;
+  throw std::invalid_argument("CRUCIBLE_NEMO_PROMPT_ROWS needs 2048, 4096, 8192 or 16384");
+}
+
 // The text rules of the two QSA storage switches, for the startup check of every family. The resolvers in cache_storage.h
 // (Flash-Next and Qwen4) refuse the same text with the same message; tests/cache_storage_test.cpp compares them.
 inline void CheckQsaPoolBf16Text(const char* value) {
@@ -71,6 +82,10 @@ inline void ValidateNumericsSwitches() {
     if (std::string_view(info.name) == "CRUCIBLE_NEMO_REUSE_REPLY") {
       if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
       throw std::invalid_argument("CRUCIBLE_NEMO_REUSE_REPLY needs 0 or 1");
+    }
+    if (std::string_view(info.name) == "CRUCIBLE_NEMO_PROMPT_ROWS") {
+      (void)ParseNemoPromptRows(v);
+      continue;
     }
     if (std::string_view(info.name) == "CRUCIBLE_HEAD_SCREEN") {
       (void)ResolveHeadScreenMode(v, false);
@@ -144,5 +159,12 @@ inline bool HeadScreenFromEnv(bool* forced = nullptr) {
 inline bool NemoReuseReplyFromEnv() {
   ValidateNumericsSwitches();
   return NumericsDefaultOn("CRUCIBLE_NEMO_REUSE_REPLY");
+}
+// The prompt rows of one Nano pass while no slot decodes: the build's own size `rows`, or less with
+// CRUCIBLE_NEMO_PROMPT_ROWS. Exact mode keeps `rows`.
+inline int NemoPromptRowsFromEnv(int rows) {
+  ValidateNumericsSwitches();
+  const int limit = ParseNemoPromptRows(NumericsEnv("CRUCIBLE_NEMO_PROMPT_ROWS"));
+  return limit ? std::min(rows, limit) : rows;
 }
 }  // namespace crucible

@@ -395,7 +395,7 @@ impl CompletionResponse {
         }
     }
 
-    fn send_json(&mut self, wire: &mut Wire, body: Value) -> Res<()> {
+    fn send_json(&mut self, wire: &mut Wire, body: Value, queue_wait_ms: Option<u64>) -> Res<()> {
         let reply = if let Some(mut sink) = self.sink.take() {
             let mut view = self.view();
             view.call_sites = self.call_sites().to_vec();
@@ -406,8 +406,14 @@ impl CompletionResponse {
         } else {
             body
         };
-        let header = self.adapted.take().map(|value| (ADAPTED_HEADER.into(), value));
-        wire.send_json(200, &reply, header.as_slice())
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if let Some(value) = self.adapted.take() {
+            headers.push((ADAPTED_HEADER.into(), value));
+        }
+        if let Some(ms) = queue_wait_ms {
+            headers.push((crate::wire::QUEUE_WAIT_HEADER.into(), ms.to_string()));
+        }
+        wire.send_json(200, &reply, &headers)
     }
 
     /// Send the stream's HTTP 200 headers (at admission).
@@ -431,11 +437,19 @@ impl CompletionResponse {
         Ok(())
     }
 
+    fn configure_tool_stream(&mut self) {
+        let Some(stream) = self.tools.as_mut().and_then(|tools| tools.stream.as_mut()) else { return };
+        if let Some(names) = self.sink.as_mut().and_then(|sink| sink.delegate_input_buffering()) {
+            stream.buffer_tools(names);
+        }
+    }
+
     pub fn start(&mut self, wire: &mut Wire) -> Res<()> {
         if !self.request.stream {
             return Ok(());
         }
         self.headers(wire)?;
+        self.configure_tool_stream();
         if self.request.kind == "chat" {
             self.chunk(wire, Value::Dict(dict! {"role" => "assistant", "content" => ""}), None, None, None, false)?;
         }
@@ -916,7 +930,7 @@ impl CompletionResponse {
                 d.insert("content".into(), Value::Null);
             }
         } else if let Some(tools) = self.tools.as_mut() {
-            tools.feed(&tail).map_err(tool_fail)?;
+            tools.feed_tail(&tail).map_err(tool_fail)?;
             tools.stopped = self.stop_filter.stopped;
             (message, deltas, reason) = tools.finish(&reason).map_err(tool_fail)?;
         } else {
@@ -1058,8 +1072,12 @@ impl CompletionResponse {
                 choice.insert("logprobs".into(), scoring_field(&self.request, first, &scores)?);
             }
             choice.extend(self.own_fields());
+            let queue_wait = match wire.first_turn() {
+                Value::Dict(turn) => crate::handler::queue_wait::queue_wait_ms(&turn, event),
+                _ => None,
+            };
             if let Some(place) = &mut self.place {
-                place.end = Some(ChoiceEnd { choice: Value::Dict(choice), usage });
+                place.end = Some(ChoiceEnd { choice: Value::Dict(choice), usage, queue_wait_ms: queue_wait });
                 return Ok(());
             }
             let mut body = self.base.clone();
@@ -1069,7 +1087,7 @@ impl CompletionResponse {
             if let Some(t) = timing {
                 body.extend(t);
             }
-            self.send_json(wire, Value::Dict(body))
+            self.send_json(wire, Value::Dict(body), queue_wait)
         }
     }
 
@@ -1111,7 +1129,7 @@ impl CompletionResponse {
         let empty = if self.request.kind == "chat" { Value::Dict(Dict::new()) } else { Value::str("") };
         self.chunk(wire, empty, Some(reason), None, last.as_ref(), true)?;
         if let Some(place) = &mut self.place {
-            place.end = Some(ChoiceEnd { choice: Value::Null, usage });
+            place.end = Some(ChoiceEnd { choice: Value::Null, usage, queue_wait_ms: None });
             return Ok(());
         }
         if self.request.include_usage {

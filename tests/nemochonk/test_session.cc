@@ -1032,6 +1032,39 @@ void CheckUncontendedMultiSlotPrefill() {
   assert(session.Prefill(3,{},0,{}).empty() && model.banks[model.selected].end==full);
   assert(session.Prefill(3,{},0,{}).back().kind==CRUCIBLE_EVENT_DONE && model.banks[model.selected].end==full+150);
 }
+// CRUCIBLE_NEMO_PROMPT_ROWS: the idle pass shrinks, the pass beside a decoder and the tokens stay.
+void CheckPromptRowsSwitch() {
+  struct Wide : Packed {
+    int PassRows() const override { return 16384; }
+    bool SupportsLayerInterleave() const override { return true; }
+  };
+  const auto passes = [](int slots) {
+    Wide model;
+    NemoSession session(model, 40000, true, 0, true, slots);
+    const auto info = session.Info();
+    assert(info.pass_rows == (slots == 1 ? info.full_pass_rows : 2048));
+    assert(info.PrefillChunkRows(true) == info.pass_rows);
+    OpenRequest r;
+    r.ids.assign(20000, 25);
+    r.max_tokens = 1;
+    session.Open(1, r);
+    std::vector<int> ends;
+    Events events;
+    while (events.empty()) {
+      events = session.Prefill(1, {}, 0, {});
+      ends.push_back(model.banks[0].end);
+    }
+    return std::pair{ends, events.front().token};
+  };
+  for (const int slots : {1, 8}) {
+    const auto stock = passes(slots);
+    assert((stock.first == std::vector<int>{16384, 20000}));
+    setenv("CRUCIBLE_NEMO_PROMPT_ROWS", "4096", 1);
+    const auto small = passes(slots);
+    unsetenv("CRUCIBLE_NEMO_PROMPT_ROWS");
+    assert((small.first == std::vector<int>{4096, 8192, 12288, 16384, 20000}) && small.second == stock.second);
+  }
+}
 void CheckBoundedClose() {
   struct Replay : Packed {
     bool NeedsRebase() const override { return true; }
@@ -5190,6 +5223,7 @@ int main(int argc,char** argv) {
   CheckPackedPrompts();
   CheckSharedFixedPool();
   CheckUncontendedMultiSlotPrefill();
+  CheckPromptRowsSwitch();
   CheckBoundedClose();
   CheckLiveChoice();
   CheckSharedCache();
