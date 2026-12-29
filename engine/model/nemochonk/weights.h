@@ -408,11 +408,11 @@ inline std::vector<split::Need> SplitWeightNeeds(Layout schema, const ExpertPlac
   for (const auto& [name, t] : schema) if (PacksGrouped(name, t)) packed.push_back(name.substr(0, name.size() - 7));
   for (const auto& key : packed) drop(key);
 
-  uint64_t dense = 0, card_experts = 0, hot = 0, experts = 0;
+  uint64_t dense = 0, card_experts = 0, hot = 0, experts = 0, tower = 0;
   for (const auto& [key, t] : schema) {
     if (!t.resident || key.ends_with(".weight_scale")) continue;
     const auto bytes = Aligned(t.Bytes());
-    if (placement.OnExperts(key)) experts += bytes;
+    if (placement.OnExperts(key)) (schema::IsVisionTensor(key) ? tower : experts) += bytes;
     if (!placement.OnCard(key)) continue;
     const auto id = SplitExpertGroup(key);
     (key.find(".experts.") == std::string::npos ? dense : id && !placement.OnCard(*id) ? hot : card_experts) += bytes;
@@ -429,6 +429,11 @@ inline std::vector<split::Need> SplitWeightNeeds(Layout schema, const ExpertPlac
   add("head screen and prompt tiles", true, kNetworkTables);
   add("trunk experts", false, experts);
   add("trunk expert scales and tables", false, ScaleSlabBytes(scales(remote)) + kTables);
+  if (tower) {
+    add("vision tower", false, tower);
+    add("vision scratch", false, kVisionWorkspaceBytes);
+    add("image rows", true, kSplitOverrideBytes);
+  }
   return needs;
 }
 
@@ -619,6 +624,13 @@ class Weights {
   }
   const uint16_t* Bf(const std::string& key) const {
     return reinterpret_cast<const uint16_t*>(address_.at(key));
+  }
+  // A tensor of the vision tower, on the device that encodes the images: with two devices the experts' one.
+  const uint16_t* VisionBf(const std::string& key) const {
+#ifdef __HIPCC__
+    if (runtime_) return reinterpret_cast<const uint16_t*>(remote_address_.at(key));
+#endif
+    return Bf(key);
   }
   const float* Float(const std::string& key) const {
     return reinterpret_cast<const float*>(address_.at(key));
@@ -1247,7 +1259,7 @@ class Weights {
       if (const auto it=scale_bytes_.find(key);it!=scale_bytes_.end()) return it->second;
       return size_t(schema.at(key).Bytes())*(ExpandedScalar(key) ? 2 : 1);
     };
-    for (const auto& [key,p] : remote_address_) add("experts device",key,true,p,size(key));
+    for (const auto& [key,p] : remote_address_) add(schema::IsVisionTensor(key) ? "vision tower" : "experts device",key,true,p,size(key));
     for (const auto& [key,p] : address_) add("card tensors",key,false,p,size(key));
     for (const auto& [key,m] : grouped_) add("card grouped",key,false,m.values,GroupedBytes(m));
     for (const auto& [key,m] : native_gdp_) add("card prompt GDP",key,false,m.values,GroupedBytes(m));
@@ -1481,24 +1493,24 @@ struct WeightPlan {
     draft_experts = Experts(p,kMoe);
     if (w.HasVision()) {
       vision.loaded = true;
-      vision.patch_conv = w.Bf("vision_encoder.patch_conv.weight");
-      vision.ln_pre = w.Bf("vision_encoder.ln_pre.weight");
-      vision.pre_mm_projector_norm = w.Bf("pre_mm_projector_norm.weight");
-      vision.patch_merger = w.Bf("patch_merger.merging_layer.weight");
-      vision.adapter_w_in = w.Bf("vision_language_adapter.w_in.weight");
-      vision.adapter_w_out = w.Bf("vision_language_adapter.w_out.weight");
+      vision.patch_conv = w.VisionBf("vision_encoder.patch_conv.weight");
+      vision.ln_pre = w.VisionBf("vision_encoder.ln_pre.weight");
+      vision.pre_mm_projector_norm = w.VisionBf("pre_mm_projector_norm.weight");
+      vision.patch_merger = w.VisionBf("patch_merger.merging_layer.weight");
+      vision.adapter_w_in = w.VisionBf("vision_language_adapter.w_in.weight");
+      vision.adapter_w_out = w.VisionBf("vision_language_adapter.w_out.weight");
       for (int i = 0; i < kVisionLayers; ++i) {
         const std::string lp = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
         vision.layers[i] = {
-            w.Bf(lp + "attention_norm.weight"),
-            w.Bf(lp + "ffn_norm.weight"),
-            w.Bf(lp + "attention.wq.weight"),
-            w.Bf(lp + "attention.wk.weight"),
-            w.Bf(lp + "attention.wv.weight"),
-            w.Bf(lp + "attention.wo.weight"),
-            w.Bf(lp + "feed_forward.w1.weight"),
-            w.Bf(lp + "feed_forward.w2.weight"),
-            w.Bf(lp + "feed_forward.w3.weight"),
+            w.VisionBf(lp + "attention_norm.weight"),
+            w.VisionBf(lp + "ffn_norm.weight"),
+            w.VisionBf(lp + "attention.wq.weight"),
+            w.VisionBf(lp + "attention.wk.weight"),
+            w.VisionBf(lp + "attention.wv.weight"),
+            w.VisionBf(lp + "attention.wo.weight"),
+            w.VisionBf(lp + "feed_forward.w1.weight"),
+            w.VisionBf(lp + "feed_forward.w2.weight"),
+            w.VisionBf(lp + "feed_forward.w3.weight"),
         };
       }
     }

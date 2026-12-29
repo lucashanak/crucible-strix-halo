@@ -66,6 +66,8 @@ rust/target/release/crucible serve --port 8000 --ctx 262144 --streams 8 \
   --trunk /models/mistral-5-nano-k54 --prefill-interleave 5 /models/mistral-5-nano
 ```
 
+Add `--vision` for image input. Without the flag this start is text only, unlike a start on one GPU. See [Images](#images).
+
 Swift 1.5 Flash-Next:
 
 ```sh
@@ -221,9 +223,27 @@ Flash-Next, engine without the server, the same requests in one start, equal tok
 Eight users run as one pass with `dlaneusers=6`. A pass of more than 16 rows uses another kernel for some matrices and rounds
 differently, so lanes for eight users would not give the same bits.
 
+### Images
+
+Mistral 5 Nano with `--vision`, on v0.62.0, Dec 29, 2026. The vision tower runs on the integrated GPU.
+It takes 3.6 GiB more system memory and 12 MiB on the card. The room for contexts stayed the same.
+
+| Time to the first token | Split | Integrated GPU alone |
+|---|---:|---:|
+| Scan of a delivery note | 2.19 s | 2.46 s |
+| Photo, prompt of 1,893 tokens | 4.55 s | 5.01 s |
+| Two images in a prompt of about 18,300 tokens | 8.7 s | 13.1 s |
+| Second question about the same photo | 0.24 s | 0.26 s |
+| Two users, each with a new image, at once | 4.57 and 9.21 s | not measured |
+
+Each value is one run. The answers named the right contents. 16 fixed texts were equal to those of the build without images, and decode stayed at 227 tok/s.
+The second question uses the stored state of the first turn. Its answer had slightly different words than a cold start, with the same facts.
+
 ## Limits
 
-- Text only. `--vision` is refused for Nano, and I start Flash-Next with `--no-vision`.
+- Images: only Nano, and only with `--vision`. I start Flash-Next with `--no-vision`.
+- While the integrated GPU encodes a new image, no user gets a token. That was 7.5 seconds for an image of 1540 x 1540 pixels.
+- Prompts with images are not packed with other prompts into one launch. That is the same on one GPU.
 - Two models, one card type, tested on one machine.
 - Nano needs the `full-k54` trunk. It refuses `--dflash`, `--draft-overlay`, `--ablate` and `--state-dir`.
 - Flash-Next refuses, among others, `CRUCIBLE_EXACT=1`, `CRUCIBLE_ABLATE`, `--moe-top-k` and `--state-dir`. The message names the setting.

@@ -22,6 +22,7 @@
 #include <string>
 
 #include "../../engine/model/nemochonk/prompt_hops.h"
+#include "../../engine/model/nemochonk/split_vision.h"
 
 namespace crucible::nemochonk {
 namespace kernels::native_wide {
@@ -144,6 +145,7 @@ class Network {
     Enqueue(nullptr, [this, ids = std::vector<int>(tokens.begin(), tokens.end())] {
       for (size_t r = 0; r < ids.size(); ++r) Put(ws.streams.data + r * 3 * kWidth, kStream, Hash(ids[r]));
     });
+    if (!override_rows.empty()) Scatter();
     struct Guard {
       Network& net;
       ~Guard() {
@@ -174,6 +176,26 @@ class Network {
     if (!pack_ && mid_ckpt_.row > 0 && mid_ckpt_.row < m && mid_ckpt_.copied_layers == kGdp) mid_ckpt_.valid = true;
   }
   bool HopOpen() const noexcept { return LaneHopOpen(lanes_); }
+
+  // gpu::ScatterEmbedOverrides with the slices and the buffer of the split.
+  void Scatter() {
+    if (!vision) vision = std::make_unique<SplitVision>(split_->runtime);
+    const OverrideStage stage = vision->Stage();
+    stage.Slices(int(override_rows.size()), [&](int first, int n) {
+      CHECK(n > 0 && n <= stage.capacity);
+      ++override_slices;
+      split::Upload(0, stage.rows, override_rows.data() + first, size_t(n) * sizeof(int));
+      split::Upload(0, stage.embeds, override_embeds.data() + size_t(first) * kWidth, size_t(n) * kFp32);
+      Enqueue(nullptr, [=, this] {
+        for (int i = 0; i < n; ++i)
+          Put(ws.streams.data + size_t(stage.rows[i]) * 3 * kWidth, kStream, Hash(Get(stage.embeds + size_t(i) * kWidth, kFp32)));
+      });
+    });
+  }
+  std::vector<int> override_rows;
+  std::vector<float> override_embeds;
+  std::unique_ptr<SplitVision> vision;
+  int override_slices = 0;
 
   struct MidCkptState { int row = 0; int copied_layers = 0; bool valid = false; } mid_ckpt_{};
   struct PackState {
@@ -463,6 +485,7 @@ struct Job {
   std::vector<int> cuts{};    // the checkpoint of each prompt, from its start; empty: none
   int pos = 0;                // of one prompt. Above 0: its first `pos` tokens are in the cache
   int seed = 1;
+  std::pair<int, int> image{};  // of one prompt: first row of an image and the row after it, in this launch
 };
 struct Result {
   std::vector<uint64_t> values;
@@ -471,7 +494,7 @@ struct Result {
   std::vector<int> slots;
   std::vector<bool> paths;
   std::uint64_t launches = 0, whole = 0;
-  int most_open = 0, claims = 0;
+  int most_open = 0, claims = 0, slices = 0;
 };
 
 Result Run(const char* value, const Job& job) {
@@ -492,6 +515,11 @@ Result Run(const char* value, const Job& job) {
         for (int p = 0; p < job.pos; ++p) net.kv[k][size_t(p)] = Hash(k, all[size_t(p)]), net.pages[k][size_t(p)] = Hash(k, p);
       net.mid_ckpt_ = {job.cuts.empty() ? 0 : job.cuts[0]};
       total = job.rows[0];
+      for (int r = job.image.first; r < job.image.second; ++r) {
+        net.override_rows.push_back(r);
+        net.override_embeds.resize(net.override_embeds.size() + kWidth);
+        Put(&net.override_embeds[net.override_embeds.size() - kWidth], kFp32, Hash(r, 99));
+      }
       net.Target(std::span(all).subspan(size_t(job.pos)), job.pos);
       out.valid.push_back(net.mid_ckpt_.valid);
       CHECK(net.mid_ckpt_.row == (job.cuts.empty() ? 0 : job.cuts[0]));
@@ -531,7 +559,7 @@ Result Run(const char* value, const Job& job) {
     for (const auto& s : net.kv) out.values.push_back(std::accumulate(s.begin(), s.end(), uint64_t(1), Mix));
     out.log = net.log, out.slots = net.slots, out.paths = net.paths;
     out.launches = net.lane_count_.launches, out.whole = net.lane_count_.whole;
-    out.most_open = net.most_open, out.claims = net.split_->claims;
+    out.most_open = net.most_open, out.claims = net.split_->claims, out.slices = net.override_slices;
   }
   return out;
 }
@@ -659,6 +687,58 @@ void TestSame() {
     CHECK(two.paths == std::vector<bool>({pos >= 16384, pos >= 16384}));
   }
   Same({{8192}, {}, 10000}, true);  // lane B starts at 14,096 and ends above 16,384
+}
+
+// Image rows before, across and behind the cut of the lanes, in slices of the small buffer on the card.
+void TestImages() {
+  const Result text = Run(kLanes, {{8192}});
+  for (const auto& [from, to] : {std::pair{4095, 4097}, {3000, 6025}, {0, 1024}, {5167, 8192}, {4096, 5121}}) {
+    const Result two = Same({{8192}, {}, 0, 1, {from, to}}, true);
+    CHECK(two.values != text.values && two.log == text.log);
+    CHECK(two.slices == (to - from + kSplitOverrideRows - 1) / kSplitOverrideRows);
+  }
+  Same({{16384}, {8200}, 10000, 2, {7000, 10025}}, true);  // with a checkpoint inside the image, behind cached tokens
+  Same({{2048}, {}, 0, 1, {0, 2048}}, false);              // the launch beside decoders: a part of an image only
+}
+
+// The tower runs on the experts' device. The card is current again, also after an exception.
+void TestEncode() {
+  for (const char* value : {"1", "loopback"}) {
+    const auto runtime = Open(value);
+    const int experts = runtime->Experts();
+    {
+      const SplitVision vision(*runtime);
+      const OverrideStage stage = vision.Stage();
+      CHECK(world.current == 0 && vision.scratch.Device() == experts && vision.stage.Device() == 0);
+      CHECK(vision.scratch.Bytes() == kVisionWorkspaceBytes && vision.stage.Bytes() == kSplitOverrideBytes);
+      CHECK(world.Owner(stage.embeds, size_t(stage.capacity) * kFp32) == 0);
+      CHECK(world.Owner(stage.rows, size_t(stage.capacity) * sizeof(int)) == 0);
+      const int in[2] = {3, 4};
+      const auto encode = [&](bool fail) {
+        return vision.Encode([&] {
+          CHECK(world.current == experts);
+          int* const at = vision.scratch.As<int>();
+          CHECK(hipMemcpy(at, in, sizeof in, hipMemcpyHostToDevice) == hipSuccess);
+          Enqueue(nullptr, [=] { at[0] += at[1]; });
+          if (fail) throw std::runtime_error("a launch failed");
+          std::vector<int> out(1);
+          CHECK(hipMemcpy(out.data(), at, sizeof(int), hipMemcpyDeviceToHost) == hipSuccess);
+          return out;
+        });
+      };
+      CHECK(encode(false) == std::vector<int>{7} && world.current == 0);
+      bool thrown = false;
+      try {
+        encode(true);
+      } catch (const std::runtime_error&) {
+        thrown = true;
+      }
+      CHECK(thrown && world.current == 0);
+      CHECK(encode(false) == std::vector<int>{7} && world.current == 0);
+      runtime->Check();
+    }
+    CHECK(world.current == 0);
+  }
 }
 
 void TestCheckpoints() {
@@ -812,6 +892,8 @@ int main() {
   TestOrder();
   TestTraceColumns();
   TestSame();
+  TestImages();
+  TestEncode();
   TestCheckpoints();
   TestPacks();
   TestFailures();

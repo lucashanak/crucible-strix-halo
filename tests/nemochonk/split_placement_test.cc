@@ -56,13 +56,21 @@ void Placement(const Layout& schema) {
   std::vector<int> all(kMoe);
   for (int g = 0; g < kMoe; ++g) all[g] = g;
   assert(!integrated.Split() && !integrated.Reduced() && integrated.CardRows() == all && two.CardRows().empty());
+  // A start with images reads other payloads but lists the same tensors, so it takes the load receipt of a text start.
+  const Layout with_tower = Schema(true);
+  assert(with_tower.size() == schema.size());
+  for (const auto& [key, t] : with_tower) {
+    assert(schema.at(key).Bytes() == t.Bytes() && schema.at(key).shape == t.shape);
+    assert(schema.at(key).resident == (t.resident && !schema::IsVisionTensor(key)));
+  }
   uint64_t remote = 0;
   for (const auto& [key, t] : schema) {
     assert(integrated.OnCard(key) && !integrated.OnExperts(key));
-    // Every tensor on exactly one device; only trunk experts leave the card.
+    // Every tensor on exactly one device; only trunk experts and the vision tower leave the card.
+    const bool tower = schema::IsVisionTensor(key);
     assert(two.OnCard(key) != two.OnExperts(key));
-    assert(two.OnExperts(key) == (IsExpert(key) && key.starts_with("layers.")));
-    if (two.OnExperts(key) && !key.ends_with("_scale")) remote += Aligned(t.Bytes());
+    assert(two.OnExperts(key) == (tower || (IsExpert(key) && key.starts_with("layers."))));
+    if (two.OnExperts(key) && !tower && !key.ends_with("_scale")) remote += Aligned(t.Bytes());
   }
   // Two matrices of 4,096 x 768 four-bit codes per expert.
   assert(remote == uint64_t(kMoe) * kExperts * 2 * (4096 * 768 / 2));
@@ -194,7 +202,9 @@ void HotPlacement(const Layout& schema) {
   for (const auto& [key, t] : schema) {
     const auto id = SplitExpertOf(key);
     const bool is_hot = id && hot.Has(id->group, id->expert);
-    assert(p.OnExperts(key) == id.has_value() && p.OnCard(key) == (!id || is_hot));  // the experts' device keeps them all
+    const bool tower = schema::IsVisionTensor(key);
+    assert(p.OnExperts(key) == (id.has_value() || tower));  // the experts' device keeps them all
+    assert(p.OnCard(key) == (is_hot || (!id && !tower)));
     copies += is_hot;
   }
   assert(copies == 9 * 4);
@@ -242,6 +252,21 @@ void Budget(const Layout& schema) {
   std::erase_if(with, [](const auto& n) { return n.what == "hot trunk experts on the card"; });
   assert(with.size() == needs.size());
   for (size_t i = 0; i < needs.size(); ++i) assert(with[i].what == needs[i].what && with[i].bytes == needs[i].bytes);
+
+  // The vision tower: three lines more, no other line moves. The card gets only the buffer of the image rows.
+  auto images = SplitWeightNeeds(Schema(true), ExpertPlacement(true, 0, 0), trunk::NativePrefill::kAll, kTrunkScratch);
+  assert(Find(images, "vision tower") == kVisionResident && Find(images, "vision scratch") == kVisionWorkspaceBytes);
+  assert(Find(images, "image rows") == 1024 * (3072 * 4 + 4));
+  for (const auto& n : images)
+    if (n.what == "vision tower" || n.what == "vision scratch") assert(!n.card);
+    else if (n.what == "image rows") assert(n.card);
+  // Of a card that has just room for the text plan, images need the 12 MiB and no more.
+  uint64_t more = 0;
+  for (const auto& n : images) more += n.card ? n.bytes : 0;
+  assert(more == card + kSplitOverrideBytes);
+  std::erase_if(images, [](const auto& n) { return n.what.starts_with("vision ") || n.what == "image rows"; });
+  assert(images.size() == needs.size());
+  for (size_t i = 0; i < needs.size(); ++i) assert(images[i].what == needs[i].what && images[i].bytes == needs[i].bytes);
 
   // The stock trunk keeps its projections in the grouped arena.
   const auto stock = SplitWeightNeeds(schema, ExpertPlacement(true, 0, 0), trunk::NativePrefill::kOff, 0);

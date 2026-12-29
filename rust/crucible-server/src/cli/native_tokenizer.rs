@@ -1398,7 +1398,7 @@ impl Tokenizer for NativeTokenizer {
         if self.flag("nemochonk") {
             let prefix = nemochonk_cache_prefix_tokens(ids);
             return Ok(Value::Int(if super::nemochonk::split_active() {
-                split_cache_prefix(prefix, ids.len() as i64)
+                split_cache_prefix(prefix, ids.len() as i64, !request.images.is_empty())
             } else {
                 prefix
             }));
@@ -1651,8 +1651,10 @@ const SPLIT_MIN_SHARED_PREFIX: i64 = 512;
 /// makes the engine read each prompt alone, and the pair in a pass of its own. A prompt that fits a packed pass keeps no
 /// cut: the engine saves the state after the last full page (64 tokens) in the same pass, and the next turn reads at most
 /// 63 rows more. The pair must lie behind that page, or the next turn could not use the saved state.
-fn split_cache_prefix(prefix: i64, len: i64) -> i64 {
-    if (1025..=4095).contains(&len) && len / 64 * 64 <= prefix { len } else { prefix }
+/// A prompt with images never shares a pass, so it keeps its cut. Its last full page can also end inside an image, where
+/// the engine saves no state: the next turn would then read everything again, with the vision tower.
+fn split_cache_prefix(prefix: i64, len: i64, images: bool) -> i64 {
+    if !images && (1025..=4095).contains(&len) && len / 64 * 64 <= prefix { len } else { prefix }
 }
 
 fn nemochonk_shared_prefix_tokens(ids: &[i64]) -> i64 {
@@ -2173,8 +2175,11 @@ pub(crate) mod tests {
         assert_eq!(nemochonk_cache_prefix_tokens(&[think]), 1);
         // 2,560 is a full page: one or no row of the pair lies behind it at 2,561 and 2,560.
         for (len, cut) in [(1024, 1022), (1026, 1026), (2560, 2558), (2561, 2559), (2562, 2562), (4095, 4095), (4096, 4094)] {
-            assert_eq!(split_cache_prefix(len - 2, len), cut, "{len}");
-            assert_eq!(split_cache_prefix(len, len), len);
+            assert_eq!(split_cache_prefix(len - 2, len, false), cut, "{len}");
+            for images in [false, true] {
+                assert_eq!(split_cache_prefix(len, len, images), len);
+            }
+            assert_eq!(split_cache_prefix(len - 2, len, true), len - 2, "{len}");
         }
     }
 

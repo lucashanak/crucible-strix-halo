@@ -5025,6 +5025,95 @@ struct ForkVision final : HotPathPagedMock {
                             std::span<const float>) override { Prefill(ids, pos, logits, mtp); }
 };
 
+// The turns of a chat with a picture whose last rows lie behind the last full page of the prompt: rows 13 to 1868 of 1893,
+// page 1856. The prompt ends with an empty [THINK][/THINK] pair that the next turn does not have.
+static void CheckPictureTurns() {
+  struct Vision final : HotPathPagedMock {
+    int encoded = 0;
+    int PassRows() const override { return 16384; }
+    bool HasVision() const override { return true; }
+    bool NeedsRebase() const override { return true; }
+    std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
+      ++encoded;
+      std::vector<float> out(size_t(h / kVisionUnit) * (w / kVisionUnit) * kWidth);
+      for (size_t i = 0; i < out.size() / kWidth; ++i) out[i * kWidth] = float(rgb[0] * 31 + i % 97);
+      return out;
+    }
+    // The state depends on every row of the picture.
+    void PrefillWithOverrides(std::span<const int> ids, int pos, int logits, bool mtp, std::span<const int> rows,
+                              std::span<const float> embeds) override {
+      std::vector<int> seen(ids.begin(), ids.end());
+      for (size_t i = 0; i < rows.size(); ++i) seen[size_t(rows[i])] = int(embeds[i * kWidth]);
+      Prefill(seen, pos, logits, mtp);
+    }
+  };
+  constexpr int kHeight = 980, kPicWidth = 1456, kOffset = 13, kLen = 1893;
+  std::array<std::string, 2> path, digest;
+  for (int i = 0; i < 2; ++i) {
+    path[i] = "/tmp/nemochonk_test_turns" + std::to_string(i) + "_" + std::to_string(getpid()) + ".rgb";
+    const std::vector<uint8_t> rgb(size_t(kHeight) * kPicWidth * 3u, uint8_t(40 + i));
+    std::ofstream(path[i], std::ios::binary).write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
+    digest[i] = ComputeImageDigest(kHeight, kPicWidth, rgb.data(), rgb.size());
+  }
+  const auto prompt = [&](int picture, int len, int cut) {
+    OpenRequest r;
+    r.ids.resize(size_t(len));
+    for (int i = 0; i < len; ++i) r.ids[size_t(i)] = 14 + i % 17;
+    r.images = {{kOffset, kHeight, kPicWidth, digest[picture], path[picture]}};
+    const auto image = ToImageInputs(r.images)[0];
+    assert(image.End() == 1868);
+    for (int i = kOffset; i < image.End(); ++i)
+      r.ids[size_t(i)] = i + 1 == image.End() ? 13 : (i - kOffset) % 53 == 52 ? 12 : 10;
+    r.ids[size_t(len) - 2] = 34;
+    r.ids[size_t(len) - 1] = 35;
+    r.max_tokens = 9;
+    r.default_stop = false;
+    r.cache_prefix_tokens = cut;
+    return r;
+  };
+  uint64_t id = 0;
+  const auto turn = [&](NemoSession& session, const OpenRequest& r) {
+    const auto cached = session.Open(++id, r).front().cached_tokens;
+    std::vector<int> tokens;
+    for (bool done = false; !done;)
+      for (const auto& e : tokens.empty() ? session.Prefill(id, {}, 16384, {}) : session.Step({id})) {
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) tokens.push_back(e.token);
+        done = done || e.kind == CRUCIBLE_EVENT_DONE;
+      }
+    return std::pair{int(cached), tokens};
+  };
+  const auto cold = [&](const OpenRequest& r) {
+    Vision model;
+    NemoSession session(model, 4096, true, 256, true, 8);
+    const auto [cached, tokens] = turn(session, r);
+    assert(!cached && model.encoded == 1);
+    return tokens;
+  };
+  // The cut before the pair: the next turns start there, without the tower, and write what a cold start writes.
+  {
+    Vision model;
+    NemoSession session(model, 4096, true, 256, true, 8);
+    const auto first = prompt(0, kLen, kLen - 2), second = prompt(0, 2022, 2020), third = prompt(0, 2100, 2098);
+    assert(turn(session, first) == std::pair(0, cold(first)));
+    assert(turn(session, second) == std::pair(kLen - 2, cold(second)));
+    assert(turn(session, third) == std::pair(2020, cold(third)));
+    assert(model.encoded == 1);
+    // Another picture of the same size has the same tokens.
+    const auto other = prompt(1, 2022, 2020);
+    assert(other.ids == second.ids && turn(session, other) == std::pair(0, cold(other)) && model.encoded == 2);
+    assert(cold(other) != cold(second));
+  }
+  // Without that cut the only state is the one at the last full page. It lies inside the picture, so there is none.
+  {
+    Vision model;
+    NemoSession session(model, 4096, true, 256, true, 8);
+    turn(session, prompt(0, kLen, kLen));
+    assert(turn(session, prompt(0, 2022, 2020)).first == 0 && model.encoded == 2);
+  }
+  for (const auto& p : path) std::remove(p.c_str());
+  std::puts("NemoChonk turns with a picture test passed");
+}
+
 static void CheckForkImages() {
   std::array<std::string, 2> path, digest;
   for (int i = 0; i < 2; ++i) {
@@ -5115,6 +5204,7 @@ static void CheckFork() {
   CheckForkFailures();
   CheckForkRoutes();
   CheckForkImages();
+  CheckPictureTurns();
   CheckForkSpeculation();
 }
 

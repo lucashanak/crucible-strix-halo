@@ -73,7 +73,6 @@ namespace crucible::nemochonk {
 // protect a direct user of Network: each of them would otherwise skip a projection or read the experts on the card.
 inline void Network::InitSplit(const SplitLoad& split) {
   Require(!exact_, "the two-device split needs fast numerics");
-  Require(!plan_.vision.loaded, "the two-device split does not support vision");
   // Two streams that differ in the bias share a pass. It then needs the dynamic routes.
   Require(!router_bias_active_, "the two-device split does not support CRUCIBLE_ROUTER_BIAS");
   for (size_t i=0;i<kPattern.size();++i) {

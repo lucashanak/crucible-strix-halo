@@ -540,7 +540,8 @@ impl Admission<'_> {
 
     /// The memory plan of the two-device split: (card, host). Mirrors SplitWeightNeeds (weights.h) and SessionNeeds
     /// (nemochonk_backend.cc), rounded up. The engine makes the exact check. `hot`: experts that the card holds as well.
-    fn split_budgets(&self, streams: i64, hot: u64) -> Result<(UmaBudget, UmaBudget), String> {
+    /// `vision`: the tower and its scratch, both on the iGPU, and the buffer of the image rows on the card.
+    fn split_budgets(&self, streams: i64, hot: u64, vision: bool) -> Result<(UmaBudget, UmaBudget), String> {
         check_streams(streams)?;
         if !(1..=MAX_CONTEXT).contains(&self.ctx) {
             return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
@@ -559,15 +560,15 @@ impl Admission<'_> {
         }
         let card = UmaBudget {
             weights: SPLIT_CARD_WEIGHTS + if hot > 0 { hot * SPLIT_HOT_EXPERT + SPLIT_HOT_SCRATCH } else { 0 },
-            state_and_scratch: SPLIT_CARD_SCRATCH + slots,
+            state_and_scratch: SPLIT_CARD_SCRATCH + slots + if vision { SPLIT_CARD_IMAGE_ROWS } else { 0 },
             kv: segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES,
             kv_label: "shared KV pool (1x ctx)",
             cache: 0,
             reserve: SPLIT_CARD_RESERVE,
         };
         let host = UmaBudget {
-            weights: SPLIT_EXPERT_WEIGHTS,
-            state_and_scratch: SPLIT_EXPERT_SCRATCH + n * (64 * ctx + MIB),
+            weights: SPLIT_EXPERT_WEIGHTS + if vision { VISION_WEIGHTS } else { 0 },
+            state_and_scratch: SPLIT_EXPERT_SCRATCH + n * (64 * ctx + MIB) + if vision { VISION_WORKSPACE } else { 0 },
             kv: 0,
             kv_label: "KV pool",
             cache: super::memory_fit::checkpoint_peak(self.cache_mib as u64 * MIB, GDP_CHECKPOINT),
@@ -578,11 +579,11 @@ impl Admission<'_> {
 
     /// The highest stream count that fits on both devices, and its device bytes. Without a reading of the card
     /// (`card_free` is None) only the host is checked here.
-    fn select_split(&self, explicit: Option<i64>, card_free: Option<u64>, hot: u64) -> Result<(i64, u64), String> {
+    fn select_split(&self, explicit: Option<i64>, card_free: Option<u64>, hot: u64, vision: bool) -> Result<(i64, u64), String> {
         let host_free = self.available()?;
         let mut last_err = String::new();
         for streams in self.candidates(explicit) {
-            let (card, host) = self.split_budgets(streams, hot)?;
+            let (card, host) = self.split_budgets(streams, hot, vision)?;
             let layout = |device| format!("NemoChonk split memory fit refused on the {device}: --streams {streams}, --ctx {}", self.ctx);
             if card_free.is_some_and(|free| card.total() > free) {
                 last_err = card.refusal(&layout("card"), card_free.unwrap_or(0));
@@ -605,6 +606,8 @@ const SPLIT_CARD_SCRATCH: u64 = 3344 * MIB;
 const SPLIT_HOT_EXPERT: u64 = 2 * 1536 * 1024 + 71_680;
 // The last slab of scales (16) and the scratch of the hot experts (4).
 const SPLIT_HOT_SCRATCH: u64 = 20 * MIB;
+// 1,024 rows of 3,072 floats and their row numbers (kSplitOverrideBytes in nemochonk split_plan.h), rounded up.
+const SPLIT_CARD_IMAGE_ROWS: u64 = 13 * MIB;
 const SPLIT_CARD_RESERVE: u64 = 1536 * MIB;
 // 28 groups of 1,536 MiB, and their packed scales with a quarter more for escapes.
 const SPLIT_EXPERT_WEIGHTS: u64 = (28 * 1536 + 1008) * MIB;
@@ -675,7 +678,7 @@ impl SplitStart {
     }
 
     /// One message with every setting that the split does not support.
-    fn check(&self, args: &Args, trunk: Option<&std::ffi::OsStr>, exact: bool, vision: VisionMode) -> Result<(), String> {
+    fn check(&self, args: &Args, trunk: Option<&std::ffi::OsStr>, exact: bool) -> Result<(), String> {
         let spec = trunk.and_then(std::ffi::OsStr::to_str).unwrap_or("");
         let is_option = |s: &str| s == "native_prefill" || s.starts_with("native_prefill=");
         let (dir, option) = match spec.rsplit_once(',') {
@@ -687,7 +690,6 @@ impl SplitStart {
             (exact, "CRUCIBLE_EXACT=1"),
             (dir.is_empty(), "a start without the full-k54 trunk (--trunk DIR)"),
             (!matches!(option, "" | "native_prefill" | "native_prefill=all"), "native_prefill other than all"),
-            (vision == VisionMode::On, "--vision"),
             (args.str("dflash").is_some(), "--dflash"),
             (args.str("draft_overlay").is_some(), "--draft-overlay"),
             (args.str("state_dir").is_some(), "--state-dir"),
@@ -874,16 +876,19 @@ fn preflight_with_env(
     let mode = if split.mode == SplitMode::Off {
         mode
     } else {
-        split.check(args, effective_trunk, exact_mode()?, mode)?;
-        VisionMode::Off
+        split.check(args, effective_trunk, exact_mode()?)?;
+        // Text only unless the start asks for images: the tower never comes by itself, so the free memory of the moment
+        // does not decide what the server can do.
+        if mode == VisionMode::On { VisionMode::On } else { VisionMode::Off }
     };
     let native_overlay = Some(parse_native_prefill_overlay(effective_trunk, exact_mode()?)?);
     let fit = Admission {
         host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash, native_overlay,
     };
     let (streams, device, vision, vision_degraded) = if split.mode == SplitMode::TwoGpu {
-        let (streams, device) = fit.select_split(explicit_streams, split.card_free, split.hot)?;
-        (streams, device, false, false)
+        let vision = mode == VisionMode::On;
+        let (streams, device) = fit.select_split(explicit_streams, split.card_free, split.hot, vision)?;
+        (streams, device, vision, false)
     } else {
         // In loopback one device holds everything, as in the integrated run.
         fit.select(explicit_streams, mode)?
@@ -976,25 +981,25 @@ mod tests {
             min_segments, dflash: None, native_overlay: None };
         // The contract sums 18.15 GiB for the measured parts with four whole contexts. This plan rounds up, by less than
         // 0.6 GiB, and holds one context.
-        let (card, experts) = fit(0).split_budgets(4, 0).unwrap();
+        let (card, experts) = fit(0).split_budgets(4, 0, false).unwrap();
         let gib = (card.device() + 12 * 1024 * PAGE_BUDGET_BYTES) as f64 / GIB as f64;
         assert!((18.15..18.75).contains(&gib), "{gib}");
         assert_eq!(card.kv, 4 * 1024 * PAGE_BUDGET_BYTES);
-        assert_eq!(fit(0).split_budgets(8, 0).unwrap().0.kv, card.kv);
+        assert_eq!(fit(0).split_budgets(8, 0, false).unwrap().0.kv, card.kv);
         assert_eq!(experts.reserve, SPLIT_EXPERT_RESERVE);
-        assert_eq!(fit(20).split_budgets(4, 0).unwrap().0.kv, 20 * 1024 * PAGE_BUDGET_BYTES);
+        assert_eq!(fit(20).split_budgets(4, 0, false).unwrap().0.kv, 20 * 1024 * PAGE_BUDGET_BYTES);
         // Without --streams the largest count that fits wins.
-        assert_eq!(fit(0).select_split(None, Some(24 * GIB), 0).unwrap().0, 8);
-        assert_eq!(fit(0).select_split(None, Some(16 * GIB), 0).unwrap().0, 4);
-        assert!(fit(0).select_split(None, Some(10 * GIB), 0).is_err());
+        assert_eq!(fit(0).select_split(None, Some(24 * GIB), 0, false).unwrap().0, 8);
+        assert_eq!(fit(0).select_split(None, Some(16 * GIB), 0, false).unwrap().0, 4);
+        assert!(fit(0).select_split(None, Some(10 * GIB), 0, false).is_err());
         // 1,284 hot experts (4 GiB of the route tool) come off the card and off nothing else.
-        let (hot, same) = fit(0).split_budgets(8, 1284).unwrap();
-        let plain = fit(0).split_budgets(8, 0).unwrap();
+        let (hot, same) = fit(0).split_budgets(8, 1284, false).unwrap();
+        let plain = fit(0).split_budgets(8, 0, false).unwrap();
         assert_eq!(hot.device() - plain.0.device(), 1284 * SPLIT_HOT_EXPERT + SPLIT_HOT_SCRATCH);
         assert_eq!((hot.kv, same.total()), (card.kv, plain.1.total()));
         // Eight slots, one full context and the hot set of 5 GiB fit on a card of 24 GB.
-        assert_eq!(fit(0).select_split(Some(8), Some(23 * GIB + 800 * MIB), 1606).unwrap().0, 8);
-        let refused = fit(0).select_split(Some(8), Some(23 * GIB + 800 * MIB), 2600).unwrap_err();
+        assert_eq!(fit(0).select_split(Some(8), Some(23 * GIB + 800 * MIB), 1606, false).unwrap().0, 8);
+        let refused = fit(0).select_split(Some(8), Some(23 * GIB + 800 * MIB), 2600, false).unwrap_err();
         assert!(refused.contains("refused on the card: --streams 8, --ctx 262144"), "{refused}");
     }
 
@@ -1020,8 +1025,8 @@ mod tests {
     #[test]
     fn split_names_every_unsupported_setting_at_once() {
         let split = SplitStart { ablate: true, router_bias: true, ..two_gpus(24 * GIB) };
-        let all = split_start(&["--vision", "--state-dir=/tmp/x", "--draft-overlay=d"], split, 120);
-        for what in ["--trunk DIR", "--vision", "--state-dir", "--draft-overlay", "ablation", "CRUCIBLE_ROUTER_BIAS"] {
+        let all = split_start(&["--state-dir=/tmp/x", "--draft-overlay=d"], split, 120);
+        for what in ["--trunk DIR", "--state-dir", "--draft-overlay", "ablation", "CRUCIBLE_ROUTER_BIAS"] {
             assert!(all.contains(what), "{what}: {all}");
         }
         for (trunk, refused) in [("/k54", false), ("/k54,native_prefill=all", false), ("/k54,native_prefill=off", true),
@@ -1031,6 +1036,30 @@ mod tests {
                 let text = split_start(&[&format!("--trunk={trunk}"), "--ctx=65536", "--streams=1"], split, 120);
                 assert_eq!(text.contains("does not support"), refused, "{trunk}: {text}");
             }
+        }
+    }
+
+    #[test]
+    fn split_loads_the_tower_only_when_asked_and_charges_the_host() {
+        let host = host_gib(128, 100);
+        let fit = Admission { host: &host, ctx: 262_144, resume: false, reserve_mib: 1024, cache_mib: 2048,
+            min_segments: 0, dflash: None, native_overlay: None };
+        let (text, image) = (fit.split_budgets(8, 1284, false).unwrap(), fit.split_budgets(8, 1284, true).unwrap());
+        assert_eq!(image.0.total() - text.0.total(), SPLIT_CARD_IMAGE_ROWS);
+        assert_eq!(image.0.kv, text.0.kv);
+        assert_eq!(image.1.total() - text.1.total(), VISION_WEIGHTS + VISION_WORKSPACE);
+        const { assert!(SPLIT_CARD_IMAGE_ROWS >= 1024 * (3072 * 4 + 4)) };
+
+        // The smallest host that starts, in GiB free: only a start that asks for images needs more.
+        let least = |flags: &[&str]| {
+            let argv: Vec<&str> = ["--trunk=/models/k54", "--ctx=262144", "--streams=8", "--conversation-cache-mib=2048"]
+                .iter().chain(flags).copied().collect();
+            (40..110).find(|&free| split_start(&argv, two_gpus(23 * GIB), free).contains("params.json")).unwrap()
+        };
+        let plain = least(&[]);
+        assert_eq!(least(&["--no-vision"]), plain);
+        for flags in [&["--vision"][..], &["--vision-max-images=4"]] {
+            assert!((3..=5).contains(&(least(flags) - plain)), "{flags:?}: {} against {plain}", least(flags));
         }
     }
 

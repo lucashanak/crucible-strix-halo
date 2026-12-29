@@ -38,6 +38,10 @@ blocks A0 B0 A1 B1 and so on, one block for each layer with experts. The prompt 
 pass, so the device does not go idle during the drafts. It ends at the next pass's first hop, before a prompt chunk, on an
 abort, on shutdown, or after 4 ms.
 
+Images of Nano (`--vision`, `model/nemochonk/split_vision.h`): the vision tower and its scratch are on the experts'
+device. An image is encoded there between two passes, so no hop is open. The card gets the embeddings from the host and
+puts them into the input of a pass before its first hop.
+
 The model side is not here. Flash-Next: `runtime/split_*`,
 `layers/split_experts_kernels.h`. Nano: `model/nemochonk/split_*`.
 

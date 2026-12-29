@@ -1,9 +1,11 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Zero-spill gfx1151 Wave32 HIP vision encoder, aliased GPU workspace, and embedding override scatter
 // for NemoChonk Nano (Mistral 5 Nano Pixtral vision tower).
 // Reuses kernels::DensePanel BF16 WMMA GEMM for all ViT, patch_merger, and adapter projections.
 #pragma once
 
 #include "vision.h"
+#include "split_vision.h"
 #include "../../layers/numerics.h"
 #include "weights.h"
 #include "kernels/panel.h"
@@ -407,7 +409,8 @@ __global__ void __launch_bounds__(256) ScatterEmbedOverridesKernel(
 // Dedicated aliased GPU scratch arena allocated only when --vision 1 is active.
 // Exact size fits within kVisionWorkspaceBytes (528 MiB across 4K..16K pass sizes).
 struct VisionGpuWorkspace {
-  Buffer arena;
+  Buffer arena;                  // empty when Init got memory
+  OverrideStage stage;           // of ScatterEmbedOverrides: out and override_rows, or memory of another device
   float* x = nullptr;            // [12100, 2048] = 99.1 MB
   float* buf_h = nullptr;        // [12100, 2048] = 99.1 MB
   float* out = nullptr;          // [3025, 3072]  = 37.2 MB (also sliced override upload staging)
@@ -428,14 +431,18 @@ struct VisionGpuWorkspace {
   float* merged = nullptr;       // [3025, 2048] = 24.8 MB
   float* adapter_mid = nullptr;  // [3025, 3072] = 37.2 MB
 
-  void Init() {
-    if (arena.Data()) return;
-    arena.Allocate(kVisionWorkspaceBytes);
+  // `memory`: kVisionWorkspaceBytes on the device that encodes. Null: allocate them on the current device.
+  void Init(uint8_t* memory = nullptr) {
+    if (x) return;
+    if (!memory) {
+      arena.Allocate(kVisionWorkspaceBytes);
+      memory = arena.Data();
+    }
     size_t off = 0;
     auto take = [&](size_t bytes) -> uint8_t* {
       const size_t aligned = Aligned(bytes);
       Require(off + aligned <= kVisionWorkspaceBytes, "vision GPU workspace overflow");
-      uint8_t* p = arena.Data() + off;
+      uint8_t* p = memory + off;
       off += aligned;
       return p;
     };
@@ -447,12 +454,13 @@ struct VisionGpuWorkspace {
     out = reinterpret_cast<float*>(take(out_floats * sizeof(float)));
     rgb_u8 = take(size_t(kVisionMaxImageSize) * size_t(kVisionMaxImageSize) * 3u);
     override_rows = reinterpret_cast<int*>(take(size_t(kVisionMaxMergedTokens) * sizeof(int)));
+    stage = {out, override_rows, kVisionMaxMergedTokens};
 
     const size_t phase_base = off;
     auto phase_take = [&](size_t& cur, size_t bytes) -> uint8_t* {
       const size_t aligned = Aligned(bytes);
       Require(cur + aligned <= kVisionWorkspaceBytes, "vision GPU workspace phase overflow");
-      uint8_t* p = arena.Data() + cur;
+      uint8_t* p = memory + cur;
       cur += aligned;
       return p;
     };
@@ -486,7 +494,7 @@ inline std::vector<float> GpuEncodeVisionImage(
     const VisionWeightsPlan& w, VisionGpuWorkspace& ws, const uint8_t* rgb_hwc, int height, int width,
     int num_layers = kVisionLayers, int hidden = kVisionHidden, int heads = kVisionHeads,
     int inner = kVisionInner, int text_dim = kWidth) {
-  Require(w.loaded && ws.arena.Data() != nullptr, "vision GPU weights or workspace not initialized");
+  Require(w.loaded && ws.x != nullptr, "vision GPU weights or workspace not initialized");
   Require(height >= kVisionUnit && height <= kVisionMaxImageSize && (height % kVisionUnit) == 0 &&
           width >= kVisionUnit && width <= kVisionMaxImageSize && (width % kVisionUnit) == 0,
           "invalid vision image dimensions");
@@ -613,15 +621,14 @@ inline void ScatterEmbedOverrides(Storage* dst, VisionGpuWorkspace& ws,
   const int count = int(local_rows.size());
   Require(count <= kChunk && flat_embeds.size() == size_t(count) * size_t(kWidth) && max_rows > 0,
           "invalid embed override span");
-  for (int off = 0; off < count; off += kVisionMaxMergedTokens) {
-    const int slice = std::min(kVisionMaxMergedTokens, count - off);
-    Buffer::Upload(ws.override_rows, local_rows.data() + off, size_t(slice) * sizeof(int));
-    Buffer::Upload(ws.out, flat_embeds.data() + size_t(off) * size_t(kWidth),
+  ws.stage.Slices(count, [&](int off, int slice) {
+    Buffer::Upload(ws.stage.rows, local_rows.data() + off, size_t(slice) * sizeof(int));
+    Buffer::Upload(ws.stage.embeds, flat_embeds.data() + size_t(off) * size_t(kWidth),
                    size_t(slice) * size_t(kWidth) * sizeof(float));
     vision_detail::ScatterEmbedOverridesKernel<<<dim3(kWidth / 256, slice), 256>>>(
-        dst, ws.override_rows, ws.out, streams, row_shift, max_rows);
+        dst, ws.stage.rows, ws.stage.embeds, streams, row_shift, max_rows);
     HIP_OK(hipGetLastError());
-  }
+  });
 }
 
 }  // namespace crucible::nemochonk::gpu

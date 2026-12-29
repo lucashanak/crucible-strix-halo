@@ -137,6 +137,10 @@ struct SplitLoad {
   explicit operator bool() const { return runtime != nullptr; }
 };
 
+// Image rows that the card takes at once (split_vision.h). An image has up to 3,025, so a large one goes in three slices.
+inline constexpr int kSplitOverrideRows = 1024;
+inline constexpr std::uint64_t kSplitOverrideBytes = std::uint64_t(kSplitOverrideRows) * (kWidth * sizeof(float) + sizeof(int));
+
 // Pointers valid on the experts' device. The trunk groups 0..kMoe-1 in the order of Weights::Experts:
 // tables + 4 * kExperts * group is the ExpertTable of that group (W1, scales of W1, W2, scales of W2).
 struct SplitTables {
@@ -312,13 +316,15 @@ class ExpertPlacement {
       if (RunsOnCard(g)) return true;
     return false;
   }
-  // The same for any tensor. Everything but the trunk experts lives on the card.
+  // The same for any tensor. Everything but the trunk experts and the vision tower lives on the card.
   bool OnExperts(std::string_view key) const {
+    if (split_ && schema::IsVisionTensor(key)) return true;
     const auto group = split_ ? SplitExpertGroup(key) : std::nullopt;
     return group && OnExperts(*group);
   }
   bool OnCard(std::string_view key) const {
     if (!split_ && !Reduced()) return true;
+    if (split_ && schema::IsVisionTensor(key)) return false;
     const auto id = SplitExpertOf(key);
     return !id || OnCard(id->group) || hot_stored_[std::size_t(id->group)].Has(id->expert);
   }

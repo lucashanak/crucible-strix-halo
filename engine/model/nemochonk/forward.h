@@ -404,7 +404,11 @@ class Network final : public Model {
     InitRouterBias();
     route_dump_.OpenFromEnv();
 #ifdef __HIPCC__
-    if (vision) vision_ws_.Init();
+    if (vision && split) {
+      split_vision_ = std::make_unique<SplitVision>(*split.runtime);
+      vision_ws_.Init(split_vision_->scratch.Data());
+      vision_ws_.stage = split_vision_->Stage();
+    } else if (vision) vision_ws_.Init();
     if (!exact_) {
       HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
       HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
@@ -832,7 +836,10 @@ class Network final : public Model {
   bool HasVision() const override { return plan_.vision.loaded; }
   std::vector<float> EncodeVisionImage(const uint8_t* rgb_hwc, int height, int width) override {
 #ifdef __HIPCC__
-    return gpu::GpuEncodeVisionImage(plan_.vision, vision_ws_, rgb_hwc, height, width);
+    const auto encode = [&] { return gpu::GpuEncodeVisionImage(plan_.vision, vision_ws_, rgb_hwc, height, width); };
+    if (!split_vision_) return encode();
+    RequireNoHop("the start of an image");
+    return split_vision_->Encode(encode);
 #else
     return CpuEncodeVisionImage(plan_.vision, rgb_hwc, height, width);
 #endif
@@ -2285,6 +2292,7 @@ class Network final : public Model {
   struct PackState;  // packed_prefill.h
   PackState* pack_ = nullptr;
 #include "split_lane_members.inc"
+  std::unique_ptr<SplitVision> split_vision_;  // null: no tower, or one device
   gpu::VisionGpuWorkspace vision_ws_;
   trunk::Overlap sidecar_;
   PassWait<StreamEvent> pass_wait_;

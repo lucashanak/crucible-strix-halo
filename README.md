@@ -2,7 +2,7 @@
 
 > **This is a fork.** It adds a two-GPU split to [Crucible](https://github.com/jaedync/crucible-strix-halo) `v0.62.0`: the integrated GPU of a Ryzen AI Max and a Radeon RX 7900 XTX over USB4 work on one model. I made it for Mistral 5 Nano and Swift 1.5 Flash-Next. It is unofficial, and the Crucible authors do not support it. I changed many files; [docs/SPLIT.md](docs/SPLIT.md#changes-to-crucible) says which. Everything below this block is the original README.
 
-**Limits:** text only, tested on one machine. The install and update commands below fetch the original Crucible, without the split.
+**Limits:** tested on one machine. Images only with Mistral 5 Nano. The install and update commands below fetch the original Crucible, without the split.
 
 | Measured on Dec 28, 2026 (Ryzen AI Max+ 395, 128 GB, RX 7900 XTX over USB4) | Mistral 5 Nano | Swift 1.5 Flash-Next |
 |---|---:|---:|
@@ -15,7 +15,9 @@
 
 The rows for users are from v0.62.0, the other rows from builds on v0.61.0.
 
-**New:** `nlanes=2` reads long Mistral prompts in two lanes, one on each GPU in turn. Reading takes 16 to 24 % less time and the tokens stay the same. It has no effect while another user decodes. [Numbers](docs/SPLIT.md#prompt-lanes).
+**New:** Mistral 5 Nano takes images: start it with `--vision`. The integrated GPU encodes them, so the card needs only 12 MiB more. A photo got its first token after 4.6 s, a second question about it after 0.2 s. While an image is encoded, other users wait. [Numbers and limits](docs/SPLIT.md#images).
+
+**Prompt lanes:** `nlanes=2` reads long Mistral prompts in two lanes, one on each GPU in turn. Reading takes 16 to 24 % less time and the tokens stay the same. It has no effect while another user decodes. [Numbers](docs/SPLIT.md#prompt-lanes).
 
 The numbers come from my own prompts, so do not compare them with the tables below. [Details](docs/SPLIT.md#measured).
 

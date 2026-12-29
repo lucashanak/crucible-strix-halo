@@ -88,7 +88,6 @@ NemoSplit::NemoSplit(const ffi::LoadConfig& cfg) : runtime(split::Runtime::Open(
     refuse(trunk.dir.empty(), "a start without the full-k54 trunk (--trunk DIR)");
     refuse(trunk.native_prefill != trunk::NativePrefill::kAll, "native_prefill other than all");
   }
-  refuse(cfg.vision, "--vision");
   refuse(!cfg.dflash_dir.empty(), "--dflash");
   refuse(SwitchText("CRUCIBLE_ABLATE") != nullptr, "CRUCIBLE_ABLATE");
   refuse(SwitchText("CRUCIBLE_ROUTER_BIAS") != nullptr, "CRUCIBLE_ROUTER_BIAS");
