@@ -22,14 +22,16 @@ static h::Hy4ArenaPlan Plan(std::vector<std::string> flags) {
 // Use the production loader's bounded staging path without a HIP allocation.
 // Both matrices cross a strip boundary; the second strip is shorter.
 struct Transport {
-  std::vector<uint8_t> input = std::vector<uint8_t>(h::weight_detail::kStageBytes);
   std::vector<uint8_t> output;
   uint8_t* Allocate(size_t n) { output.resize(n); return output.data(); }
-  uint8_t* Stage() { return input.data(); }
-  void Copy(uint8_t* dst, size_t bytes) { std::memcpy(dst, input.data(), bytes); }
-  void CopyColumns(uint8_t* dst, size_t pitch, size_t width, int columns) {
-    for (int i = 0; i < columns; ++i) std::memcpy(dst + i * pitch, input.data() + i * width, width);
-  }
+  struct Lane {
+    std::vector<uint8_t> input = std::vector<uint8_t>(h::weight_detail::kStageBytes);
+    uint8_t* Stage() { return input.data(); }
+    void Copy(uint8_t* dst, size_t bytes) { std::memcpy(dst, input.data(), bytes); }
+    void CopyColumns(uint8_t* dst, size_t pitch, size_t width, int columns) {
+      for (int i = 0; i < columns; ++i) std::memcpy(dst + i * pitch, input.data() + i * width, width);
+    }
+  };
 };
 
 static void Projection(int k, int splits) {

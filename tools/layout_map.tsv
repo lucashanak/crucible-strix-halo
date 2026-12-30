@@ -607,6 +607,7 @@ engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, veri
 engine/ffi/nemochonk_prompt_pack.h	engine/ffi/nemochonk_prompt_pack.h	ffi	NemoChonk prompt spans and several prompts in one pass.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_screen.h	engine/ffi/nemochonk_screen.h	ffi	GPU head screen certification for DRY loop guards and grammar constraints.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_card_states.h	engine/ffi/nemochonk_card_states.h	ffi	Which prompt states a NemoSession keeps on the card.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_prompt_fifo.h	engine/ffi/nemochonk_prompt_fifo.h	ffi	Paged KV options, prompt FIFO admission and routed tenant history helpers for NemoChonk.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream batch-v1 protocol.	Tests: tests/nemochonk/.
@@ -718,6 +719,7 @@ engine/layers/split_experts_kernels.h	engine/layers/split_experts_kernels.h	laye
 engine/runtime/split_experts_tu.hip	engine/runtime/split_experts_tu.hip	runtime	Flash-Next two-device split: kernel translation unit and the hop launches.	Tests: tests/split_flashnext/.
 engine/runtime/split_experts.h	engine/runtime/split_experts.h	runtime	Flash-Next two-device split: the expert layers on the second device, buffers and hops.	Tests: tests/split_flashnext/.
 engine/runtime/prefill_lanes.h	engine/runtime/prefill_lanes.h	runtime	Flash-Next two-device split: prompt lanes of one launch and their order. Host only.	Tests: tests/split_flashnext/split_fn_lanes_test.cc, split_fn_launch_test.cc.
+engine/runtime/tail_join.h	engine/runtime/tail_join.h	runtime	Flash-Next two-device split, join=1: the parts of the checkpoint that a launch takes between its two lanes. Host only.	Tests: tests/split_flashnext/split_fn_tail_join_test.cc.
 engine/runtime/split_pool.h	engine/runtime/split_pool.h	runtime	Flash-Next two-device split: segments of one full context in the K/V pool, and the texts about them. Host only.	Tests: tests/split_flashnext/split_fn_pool_test.cc.
 engine/runtime/split_members.inc	engine/runtime/split_members.inc	runtime	Fragment inside class Engine: members of the two-device split.	
 engine/runtime/split_none.inc	engine/runtime/split_none.inc	runtime	Fragment inside class Engine: the same members for a build without the split (Qwen4).	

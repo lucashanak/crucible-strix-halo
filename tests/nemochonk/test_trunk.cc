@@ -175,7 +175,18 @@ int main() {
   Sha256 hash;
   for (auto* s : {&pack.header,&index}) hash.Update(reinterpret_cast<const uint8_t*>(s->data()),s->size());
   assert(hash.HexDigest()=="3b4eead398b3448b844ba886b760698aa607bb31c3223a6ce227aeab2b209fb4");
-  assert(pack.ValidateIndex(index)==digest);
+  assert(pack.ValidateIndex(index).digest==digest && pack.ValidateIndex(index).shards==trunk::OfficialShards());
+  // The trunk of a fine-tune names other shards. Only that list differs, and it must be four SHA-256 values.
+  const trunk::ShardHashes derived{std::string(64,'1'),std::string(64,'2'),std::string(64,'3'),std::string(64,'4')};
+  const auto tuned=pack.IndexJson(digest,derived);
+  assert(tuned!=index && tuned.size()==index.size());
+  assert(pack.ValidateIndex(tuned).shards==derived && pack.ValidateIndex(tuned).digest==digest);
+  assert(trunk::SplitShards(trunk::JoinShards(derived))==derived);
+  Reject([&]{ pack.ValidateIndex(pack.IndexJson(digest,{derived[0],derived[1],derived[2],std::string(64,'x')})); });
+  Reject([&]{ pack.ValidateIndex(pack.IndexJson(digest,{derived[0],derived[1],derived[2],""})); });
+  Reject([&]{ pack.ValidateIndex(tuned.substr(0,tuned.find(derived[3])+10)); });
+  Reject([&]{ trunk::SplitShards(trunk::JoinShards(derived)+"0"); });
+  Reject([&]{ trunk::SplitShards(std::string(259,'1')); });
   for (auto key:{"policy","base_revision","shards_sha256","beam","sigma_reg","splits","code",
                  "layers.0.attention.wk","calibration_sha256","weight_map"}) {
     auto bad=index;

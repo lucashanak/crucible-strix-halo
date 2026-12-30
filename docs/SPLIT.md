@@ -72,7 +72,7 @@ Swift 1.5 Flash-Next:
 
 ```sh
 export HIP_VISIBLE_DEVICES=1,0 CRUCIBLE_PLUGIN_DIR=$PWD/build/split/lib
-export CRUCIBLE_SPLIT=1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1
+export CRUCIBLE_SPLIT=1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1,ckpt=1,join=1
 export CRUCIBLE_FN_LOAD=fast,receipt=$HOME/fn-load.receipt
 export CRUCIBLE_PLE_HOST=1 CRUCIBLE_PLE_FETCH=1 CRUCIBLE_COMPACT_STATE=1
 export CRUCIBLE_DRAFT_HEAD=q2 CRUCIBLE_DRAFT_CHAIN=hc8
@@ -105,6 +105,7 @@ A key that the model does not support stops it too.
 | `chunks=N` | 1 to 4; default 2 when `--prefill` allows it | Flash-Next | prompt lanes: parts of a prompt that both GPUs work on in turn. I use 3 |
 | `chunks=N` | 1 or 2 | Nano | the same for Nano. I leave it out |
 | `nlanes=N` | 1 or 2, default 1 | Nano | 2: a prompt launch of 8,192 rows or more runs as two lanes. The card prepares one while the integrated GPU computes the other. Not together with `chunks=2`. I use 2, see [Prompt lanes](#prompt-lanes) |
+| `cardstates=N` | 0 or 1, default 1 | Nano | 1: a prompt state (31.7 MB) is copied on the card and goes to host memory after the first token, and the two newest states are restored from the card. 0: saved to host memory at once and restored from there. The tokens must be the same. Measured with the end-of-prompt change below: [follow-up turns](#follow-up-turns). See [below](#prompt-states-on-the-card) |
 | `order=N` | 0 to 4, default 0 | Nano | order of the launches in a decode pass. Same arithmetic in all. I use 4 |
 | `hot=FILE` | default none | Nano | list of experts that the card holds as well. The path must not have a comma |
 | `hotrows=N` | 2 to 16, default 4 | Nano | the smallest decode pass that uses them. Needs `hot` |
@@ -116,6 +117,8 @@ A key that the model does not support stops it too.
 | `dlanes=N` | 1 or 2, default 1 | Flash-Next | 2: two decode lanes. The card prepares one while the integrated GPU computes the other. [Measured](#decode-lanes) |
 | `dlaneusers=N` | 1 to 8, default 6 | Flash-Next | with more users in a pass, the pass runs as one. Needs `dlanes=2` |
 | `wake=N` | 0 or 1, default 0 | Flash-Next | 1: a small launch keeps the integrated GPU awake during the drafts. About 2 % faster |
+| `ckpt=N` | 0 or 1, default 0 | Flash-Next | 1: the newest prompt checkpoint also stays on the card. A follow-up turn loads it from there, and a new one goes to the host only after the first token. Takes 166 MB on the card, at most one K/V segment. I use 1, see [Follow-up turns](#follow-up-turns) |
+| `join=N` | 0 or 1, default 0 | Flash-Next | 1: a prompt's launch up to its last page boundary (64 tokens) and the launch of the rest run as two lanes of one launch. The checkpoint at the boundary is taken in between, layer by layer. Same arithmetic. Not while other users decode between the layers. Needs `ckpt=1` and two lanes. I use 1, see [Follow-up turns](#follow-up-turns) |
 | `local=N` | 0 or more, default 0 | both | this many MoE layers keep their experts on the card. For tests: the card has little room |
 | `timeout=MS` | 100 to 600000, default 10000 | both | how long one GPU waits for the other before the engine stops |
 | `serial` | default off | both | both GPUs wait for each other at every step. Slow, finds ordering faults |
@@ -129,11 +132,40 @@ launch in two lanes` once, the reason of the first launch of 8,192 rows or more 
 memory and, with `copies=own`, 128 KiB on the card.
 `wake=1` does not work with `loopback` or `serial`.
 
+### Follow-up turns
+
+Measured on Dec 30, 2026, v0.62.0 with this split, one user, greedy, 32 new tokens. One start for each row. Seven follow-up turns:
+five on a prompt of 36,000 to 51,000 tokens with thinking off, two on 10,000 to 14,000 tokens with thinking on. Each turn adds
+1,300 to 2,150 tokens. The numbers are the average time to the first token. All answers were the same in every row of a model.
+
+| | First token | Change |
+|---|---:|---:|
+| Mistral 5 Nano, before | 0.49 s | |
+| Mistral 5 Nano, `cardstates=1` and two state saves fewer | 0.43 s | -12 % |
+| Flash-Next, before | 1.78 s | |
+| Flash-Next, `ckpt=1` | 1.64 s | -8 % |
+| Flash-Next, `ckpt=1,join=1` | 1.48 s | -17 % |
+
+The cost: the copy to the host now runs after the first token. With `ckpt=1` the second token comes 55 to 95 ms later, with
+`join=1` as well 65 to 105 ms later. For Mistral it is 17 ms, seen only with thinking on. `ckpt=1` took one of 35 K/V segments.
+
+### Prompt states on the card
+
+With `cardstates=1` the card holds two places of 32,078,080 bytes, allocated at the start: one is normally used by the state
+of the prompt, one by the state of the end of the turn. This is less than one segment of the K/V pool (402 MiB), so the pool
+loses at most one. A state waits on the card until the second decode pass of its request. It is stored earlier when another
+request opens or prefills, on a fork, a pause or a close, when the status is read, and when both places wait. Only a finished
+download enters the store. A failed one ends the session, as any other lost device. States older than the last two come from
+host memory.
+
+With or without this key, and also without a split, Nano no longer saves two states that the empty thinking pair makes
+redundant: the one at the last page border before the pair, and the one at the end of the prompt. With `--state-dir` it does.
+
 The whole value is part of the identity of stored state. The split refuses a state folder (`--state-dir`) anyway.
 
 ## Fast load
 
-`CRUCIBLE_NEMO_LOAD` (Nano) and `CRUCIBLE_FN_LOAD` (Flash-Next) change how the weights are read, never what is loaded.
+`CRUCIBLE_NEMO_LOAD` (Nano) and `CRUCIBLE_FN_LOAD` (Flash-Next and Qwen4) change how the weights are read, never what is loaded.
 Unset or `0` is the normal load. The value is a list with commas:
 
 | Item | Meaning |
@@ -150,6 +182,8 @@ Later starts compare every block with the receipt. A damaged block stops the sta
 After an update that reads other tensors or has a new receipt format, the next start hashes the files again and replaces the receipt.
 The receipt finds damage. It does not protect against somebody who can change the weights and the receipt.
 Without `receipt`, every start hashes the files.
+Both switches also work on one GPU, without `CRUCIBLE_SPLIT`. The vision tower of Qwen4 is still read the normal way, without the receipt.
+Hy4.1 has no switch and no receipt: its weights always go up with eight threads, to the same places as before.
 
 ## Measured
 

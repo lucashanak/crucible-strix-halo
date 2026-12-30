@@ -634,6 +634,32 @@ class KvPagePool {
     return dedup;
   }
 
+  // The private pages that CanonicalizeCompletedBlocks(seq_id, max_blocks) would replace now, each with the page of the
+  // tree that takes its place. A new block has no children in the tree, so the first miss ends the list.
+  std::vector<std::pair<int32_t, int32_t>> DuplicateBlocks(uint64_t seq_id, size_t max_blocks) const {
+    std::vector<std::pair<int32_t, int32_t>> pages;
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return pages;
+    const ActiveSequence& seq = it->second;
+    size_t block = seq.block_hashes.size();
+    BlockDigest hash = block ? seq.block_hashes.back() : BlockDigest{};
+    uint32_t parent = block ? pages_[static_cast<size_t>(seq.page_ids[block - 1])].tree_node : kInvalidTreeNode;
+    for (; block < std::min(seq.tokens.size() / kKvPageTokens, max_blocks); ++block) {
+      const auto tokens = std::span<const int32_t>(seq.tokens).subspan(block * kKvPageTokens, kKvPageTokens);
+      const BlockDigest image = ComputeBlockImageDigest(seq.images, block * kKvPageTokens, kKvPageTokens);
+      const StateTenant& owner = BlockTenant(seq.tenant, seq.chain, block);
+      hash = ComputePrefixBlockHash(owner, hash, tokens, image);
+      const auto found = hash_index_.find(PageKey{owner, hash, image});
+      if (found == hash_index_.end()) break;
+      const TreeNode& node = nodes_[found->second];
+      if (!node.alive || node.parent != parent || !std::equal(node.tokens.begin(), node.tokens.end(), tokens.begin()))
+        break;
+      pages.emplace_back(seq.page_ids[block], node.page_id);
+      parent = found->second;
+    }
+    return pages;
+  }
+
   // Persisted daily wear ledger and auxiliary async write budget helpers (e.g. O(1) GDP checkpoints).
   void RestoreDailyWrittenBytes(uint64_t day_id, uint64_t written_bytes) noexcept {
     spill_budget_.RestoreDailyWrittenBytes(day_id, written_bytes);

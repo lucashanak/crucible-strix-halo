@@ -1366,8 +1366,31 @@ void CheckLookup() {
   }
 }
 // A paged mock with dynamic segments for the decode hot-path tests (issue #168).
+// `--cards` runs every test with it: the prompt states then wait on the "card" as with the two-device split.
+static int test_card_places = 0;
 struct HotPathPagedMock : Packed {
   int alloc_calls = 0, extract_kv_calls = 0;
+  int card_places = test_card_places, card_saves = 0, card_loads = 0, card_restores = 0;
+  std::array<std::vector<uint8_t>, 2> card_state, card_tail;
+  int CardStates() const override { return card_places; }
+  void SaveCardState(int slot, int place, int page, int rem, bool mtp, bool mid_pass) override {
+    ++card_saves;
+    card_state.at(size_t(place)).assign(crucible::kNemoGdpCheckpointBytes, 0);
+    card_tail[size_t(place)].assign(crucible::kNemoPagePayloadBytes, 0);
+    if (mid_pass) ExtractMidPassCheckpoint(slot, card_state[size_t(place)].data());
+    else ExtractGdpCheckpoint(slot, card_state[size_t(place)].data());
+    if (rem) TransferPartialTail(slot, page, rem, card_tail[size_t(place)].data(), /*restore=*/false, mtp);
+  }
+  void ExtractCardState(int place, uint8_t* state, uint8_t* tail, size_t tail_bytes) override {
+    ++card_loads;
+    std::memcpy(state, card_state.at(size_t(place)).data(), 64);  // Like ExtractGdpCheckpoint, not all pages.
+    if (tail_bytes) std::memcpy(tail, card_tail[size_t(place)].data(), tail_bytes);
+  }
+  void RestoreCardState(int slot, int place, int page, int rem, bool mtp) override {
+    ++card_restores;
+    RestoreGdpCheckpoint(slot, card_state.at(size_t(place)).data());
+    if (rem) TransferPartialTail(slot, page, rem, card_tail[size_t(place)].data(), /*restore=*/true, mtp);
+  }
   bool SupportsPagedKv() const override { return true; }
   uint32_t ConfigureKvPool(uint32_t req, int n, bool live) override {
     Configure(n, live);
@@ -1915,6 +1938,8 @@ static std::vector<int> RunTurn(NemoSession& session, uint64_t id, const OpenReq
   }
   return out;
 }
+
+#include "session_saves.h"
 
 // A model with a packed prompt pass. It runs the layer pauses once per pass, then reads every prompt for its own slot.
 struct PackMock : HotPathPagedMock {
@@ -5213,6 +5238,10 @@ int main(int argc,char** argv) {
     CheckLookupDispatch();
     return 0;
   }
+  if (argc==2 && std::string_view(argv[1])=="--cards") test_card_places = 2;
+  CheckRedundantSaves();
+  CheckCardSaves();
+  if (argc==2 && std::string_view(argv[1])=="--saves") return 0;
   if (argc==2 && std::string_view(argv[1])=="--fork") {
     CheckFork();
     return 0;

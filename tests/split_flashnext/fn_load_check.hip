@@ -2,7 +2,8 @@
 // is an address range that is never touched, and each copy adds a hash of its 256-byte lines and their addresses to its
 // allocation. Equal sums in two runs mean equal bytes at equal places, in whatever order and pieces they came.
 //
-//   Placement of the split: device 0 the card, device 1 the experts of all trunk layers.
+//   Placement of the split: device 0 the card, device 1 the experts of all trunk layers. A build with QWEN4_MODEL_TARGET
+//   checks Qwen4 instead: one device, with the n-gram table.
 //   fn_load_check DIR [CARD_GB_PER_S [EXPERTS_GB_PER_S]]   (CRUCIBLE_FN_LOAD as for the server)
 // The speeds hold up the copies as the links of the machine would, so the time is an estimate of a real load. 0: no limit.
 #include <hip/hip_runtime.h>
@@ -120,15 +121,21 @@ hipError_t hipDeviceSynchronize() { return hipSuccess; }
 int main(int argc, char** argv) {
   if (argc < 2) return std::fprintf(stderr, "usage: fn_load_check DIR [CARD_GB_PER_S [EXPERTS_GB_PER_S]]\n"), 2;
   for (int i = 0; i < 2; ++i) if (argc > 2 + i && std::atof(argv[2 + i]) > 0) links[i].seconds_per_byte = 1e-9 / std::atof(argv[2 + i]);
+#ifndef QWEN4_MODEL_TARGET
   setenv("CRUCIBLE_PLE_HOST", "1", 1);
+#endif
   const auto start = std::chrono::steady_clock::now();
   const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
   auto model = std::make_unique<crucible::Model>();
   {
     crucible::Loader loader(argv[1]);
     std::fprintf(stderr, "check: header and validation %.2f s\n", since());
+#ifdef QWEN4_MODEL_TARGET
+    loader.Load(*model, true);
+#else
     const crucible::SplitPlacement placement{1, crucible::kLayers};
     loader.Load(*model, true, &placement);
+#endif
   }
   rusage use{};
   getrusage(RUSAGE_SELF, &use);

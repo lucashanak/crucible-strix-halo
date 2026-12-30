@@ -111,6 +111,26 @@ void TestNoPromotionAfterAStop() {
   CHECK(rig.ctrl.Pool().Counts().free_pages == 8);
 }
 
+// Until the store is full a helper thread prepares the buffer of the next save. Then each eviction leaves one.
+void TestSpareCheckpointWhileTheStoreFills() {
+  Rig rig(SmallPool(1, 64, 1));
+  const auto ids = MakeTokens(10, 8 * 64 + 1);
+  CHECK(rig.Open(1, 0, ids).ok);
+  CHECK(!rig.ctrl.SpareCheckpointPendingForTest());
+  for (size_t block = 1; block <= 8; ++block) {
+    rig.Write(0, block * 64, uint8_t(block));
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == std::min<size_t>(block, 4));
+    CHECK(rig.ctrl.SpareCheckpointPendingForTest() == (block < 4));
+  }
+  rig.ctrl.ReleaseSlot(0, 8 * 64, /*keep_in_cache=*/true);
+  CHECK(rig.Open(2, 0, ids).matched_tokens == 8 * 64);
+  rig.slab.StampGdn(0, 0);
+  rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
+  const auto restored = rig.slab.ReadGdn(0);
+  rig.slab.StampGdn(0, 8);
+  CHECK(restored == rig.slab.ReadGdn(0));
+}
+
 // ISM-03: other slots could push a matched checkpoint out of the host store before its slot loaded it. The slot then ran
 // with a reset state behind its matched pages.
 void TestMatchedCheckpointStaysUntilTheFirstRow() {
@@ -824,6 +844,7 @@ void TestPsiContractionPolicy() {
 int main() {
   const std::pair<const char*, void (*)()> tests[] = {
       {"NoPromotionAfterAStop", TestNoPromotionAfterAStop},
+      {"SpareCheckpointWhileTheStoreFills", TestSpareCheckpointWhileTheStoreFills},
       {"MatchedCheckpointStaysUntilTheFirstRow", TestMatchedCheckpointStaysUntilTheFirstRow},
       {"IdleConversationKeepsItsCheckpoint", TestIdleConversationKeepsItsCheckpoint},
       {"SharedStartKeepsItsCheckpoint", TestSharedStartKeepsItsCheckpoint},

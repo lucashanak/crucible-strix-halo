@@ -56,13 +56,16 @@ uint32_t SegmentsForContext(int context) {
   return uint32_t((KvPagePool::PagesForTokens(size_t(context)) + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
 }
 
+static_assert(kSplitStateBytes == kNemoGdpCheckpointBytes && kSplitTailBytes == kNemoPagePayloadBytes);
 // Memory that a session of `slots` slots allocates after the engine load, with a K/V pool of `segments`. The counterpart
 // of AdditionalReservation: slot 0 exists, and the lookup indices and the conversation cache are host memory.
-std::vector<split::Need> SessionNeeds(int context, int slots, bool rebase, uint32_t segments, int cache_mib) {
+std::vector<split::Need> SessionNeeds(int context, int slots, bool rebase, bool card_states, uint32_t segments,
+                                      int cache_mib) {
   const uint64_t n = uint64_t(slots);
   const uint64_t states = (64 + (n - 1) * 272 + (rebase && n > 1 ? n * 32 : 0)) * kMib + (n + 1) * kNemoPagePayloadBytes;
   return {{"K/V pool", true, segments * kSegmentBytes},
           {"more slots and batch buffers", true, states},
+          {"prompt states on the card", true, card_states ? kSplitCardStates * kSplitCardStateBytes : 0},
           {"lookup indices (host)", false, n * (64 * uint64_t(context) + kMib)},
           {"conversation cache (host)", false, uint64_t(cache_mib) * kMib}};
 }
@@ -112,7 +115,7 @@ NemoSplit::NemoSplit(const ffi::LoadConfig& cfg) : runtime(split::Runtime::Open(
   load.runtime = runtime.get();
   load.experts_reserve = std::max(load.experts_reserve, uint64_t(std::max(0, cfg.host_reserve_mib)) * kMib);
   // The load knows no slot count. Plan for one slot here; PlanSession checks the rest.
-  load.later = SessionNeeds(cfg.context, 1, false, SegmentsForContext(cfg.context), 0);
+  load.later = SessionNeeds(cfg.context, 1, false, options.card_states, SegmentsForContext(cfg.context), 0);
   // RunLayerPause saves three FP16 rows and up to two FP32 rows of the model width for each prompt position.
   load.later.push_back({"pause stash", true, uint64_t(kPromptRows) * kWidth * (3 * sizeof(uint16_t) + 2 * sizeof(float))});
   const auto experts = SplitExperts::Needs(kPromptRows, std::max(1, options.chunks), bool(load.hot),
@@ -130,7 +133,8 @@ void NemoSplit::PlanSession(const ffi::SessionConfig& cfg, int context, int cap,
   const uint32_t one = SegmentsForContext(cap), least = std::max(one, cfg.kv_min_segments);
   if (least > kKvMaxSegments)
     throw ffi::Failure(CRUCIBLE_E_REFUSED, "NemoChonk: --ctx exceeds the largest K/V pool");
-  auto needs = SessionNeeds(context, cfg.slots, rebase && cfg.slot_resume, least, cfg.cache_mib);
+  auto needs = SessionNeeds(context, cfg.slots, rebase && cfg.slot_resume, runtime->options().card_states, least,
+                            cfg.cache_mib);
   split::Room room{0, split::FreeBytes(runtime->Experts()), 0, load.experts_reserve};
   const bool one_device = runtime->Loopback();
   if (one_device) {

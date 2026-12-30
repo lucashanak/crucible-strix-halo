@@ -24,7 +24,7 @@ inline constexpr StateSwitchRule kStateSwitchRules[] = {
   {"CRUCIBLE_DRAFT_HEAD", true, "a coarse head chooses the draft tokens; the MTP rows of drafted positions can stay in a saved tail; no gate shows otherwise"},
   {"CRUCIBLE_EXACT_RESUME", true, "chooses the rows where a prefill resumes from a checkpoint; a resumed prefill is not always byte equal to a cold one, so it decides which bytes a state holds"},
   {"CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF", true, "enables experimental Qwen4 pro confidence readout and mixed-route sibling forks outside exact mode; kept in state identity until a state-equality gate confirms equal saved-state bytes"},
-  {"CRUCIBLE_FN_LOAD", false, "how the Flash-Next weights are read from disk (fast, threads, receipt, mirror); the loaded bytes are checked and equal, so no stored state can depend on it"},
+  {"CRUCIBLE_FN_LOAD", false, "how the Flash-Next and Qwen4 weights are read from disk (fast, threads, receipt, mirror); the loaded bytes are checked and equal, so no stored state can depend on it"},
   {"CRUCIBLE_FUSE", false, "row policy fuse level, a bitwise speed A/B (registry kind kExactSpeed); the gate arm neutral sets 0"},
   {"CRUCIBLE_GDN_VERIFY", false, "GDN verify core in one launch, bitwise equal to GdnKernel; the gate arm neutral sets 4"},
   {"CRUCIBLE_INTERLEAVE_CHECK", false, "appends token IDs and prompt hashes to a file; reads only"},

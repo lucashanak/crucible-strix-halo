@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // SPDX-License-Identifier: Apache-2.0
 // Wrap verified beam-64 full-k54 raw encoder output into trunk.safetensors and its index.
 #include "../engine/model/nemochonk/trunk_pack.h"
@@ -62,9 +63,11 @@ int main(int argc, char** argv) try {
   out.close();
 
   const std::string hash = ShardDigest(tmp_file.string());
-  const std::string index_text = pack.IndexJson(hash);
+  const fs::path base = raw_root / "base_shards";
+  const auto shards = fs::exists(base) ? SplitShards(ReadText(base)) : OfficialShards();
+  const std::string index_text = pack.IndexJson(hash, shards);
   pack.ValidateFile(File(tmp_file.string()));
-  Require(pack.ValidateIndex(index_text) == hash, "packed index validation failed");
+  Require(pack.ValidateIndex(index_text).digest == hash, "packed index validation failed");
 
   std::ofstream index(tmp_index, std::ios::trunc);
   index.exceptions(std::ios::badbit | std::ios::failbit);

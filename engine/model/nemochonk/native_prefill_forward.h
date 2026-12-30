@@ -106,6 +106,62 @@ inline void Network::ExtractMidPassCheckpoint(int slot, uint8_t* dst_host) {
   mid_ckpt_.valid = false;
 }
 
+// Copies on the null stream, like the passes: a later pass cannot change what an earlier copy reads.
+inline void Network::SaveCardState(int slot, int place, int page_idx, int rem_tokens, bool mtp, bool mid_pass) {
+  Require(slot >= 0 && slot < configured_slots_ && slots_[slot] && place >= 0 && place < card_state_places_ &&
+          rem_tokens >= 0 && rem_tokens < 64, "invalid card state save");
+  auto& s = *slots_[slot];
+  uint8_t* to = card_states_[place].Data();
+  if (mid_pass) {
+    Require(slot == selected_slot_ && mid_ckpt_.valid, "mid-pass checkpoint not captured");
+    Buffer::Copy(to, s.saved.Data(), kBank + kWidth * sizeof(float));
+    mid_ckpt_.valid = false;
+  } else {
+    MaterializeLive(s);
+    Buffer::Copy(to, s.live.Data(), kBank);
+    Buffer::Copy(to + kBank, s.Anchor(), kWidth * sizeof(float));
+  }
+  if (!rem_tokens) return;
+  to += kSplitStateBytes;
+  for (int i = 0; i < kDsa + int(mtp); ++i)
+    s.kv[i].TransferPartialPage(page_idx, rem_tokens, i == kDsa, [&](void* device, size_t bytes) {
+      Buffer::Copy(to, device, bytes);
+      to += bytes;
+    });
+}
+
+inline void Network::ExtractCardState(int place, uint8_t* state, uint8_t* tail, size_t tail_bytes) {
+  static_assert(kBank + kWidth * sizeof(float) == kSplitStateBytes);
+  Require(place >= 0 && place < card_state_places_ && state && tail_bytes <= kSplitTailBytes,
+          "invalid card state extract");
+  const uint8_t* from = card_states_[place].Data();
+  pass_wait_.Sleep();
+  Buffer::Fetch(state, from, kSplitStateBytes);
+  if (tail_bytes) Buffer::Fetch(tail, from + kSplitStateBytes, tail_bytes);
+  CheckDevice();
+}
+
+// RestoreGdpCheckpoint and TransferPartialTail from the card.
+inline void Network::RestoreCardState(int slot, int place, int page_idx, int rem_tokens, bool mtp) {
+  Require(slot >= 0 && slot < configured_slots_ && slots_[slot] && place >= 0 && place < card_state_places_ &&
+          rem_tokens >= 0 && rem_tokens < 64, "invalid card state restore");
+  auto& s = *slots_[slot];
+  s.gdp_map.Reset();
+  s.prior_valid = false;
+  verifying_ = gdp_mapped_verify_ = mid_ckpt_.valid = false;
+  const uint8_t* from = card_states_[place].Data();
+  Buffer::Copy(s.live.Data(), from, kBank);
+  Buffer::Copy(s.Anchor(), from + kBank, kWidth * sizeof(float));
+  logit_rows_ = 0;
+  if (!rem_tokens) return;
+  from += kSplitStateBytes;
+  for (int i = 0; i < kDsa + int(mtp); ++i)
+    s.kv[i].TransferPartialPage(page_idx, rem_tokens, i == kDsa, [&](void* device, size_t bytes) {
+      Buffer::Copy(device, from, bytes);
+      from += bytes;
+    });
+}
+
 inline void Network::SaveMidPassAnchor(int m) {
   if (!prefill_ || exact_ || pass_ || verifying_ || fork_.Branched() || dflash_wide_verify_) return;
   if (mid_ckpt_.row <= 0 || mid_ckpt_.row >= m || mid_ckpt_.copied_layers != kGdp) return;

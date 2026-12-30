@@ -1,14 +1,17 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Validate the selected checkpoint and plan its arenas before the first HIP allocation.
 // Only the Engram projections live here. The SSD reader owns the token maps and tables.
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -21,6 +24,7 @@
 #ifdef __HIPCC__
 #include "../../gfx1151/pinned_buffer.h"
 #endif
+#include "../../exl3/fast_load.h"
 #include "kv_pool_layout.h"
 #include "weights.h"
 
@@ -298,11 +302,13 @@ using Block = std::unique_ptr<uint8_t, void (*)(uint8_t*)>;
 inline constexpr size_t kStageBytes = 16u << 20;
 static_assert(kStageBytes >= 128 * kVocab * kMaxExl3K / 8);
 
-// Bound host staging to one raw strip and one pinned output strip, including
-// the head. Batch adjacent tensors (notably expert scales) into a single DMA.
+// Weights go up in strips of at most kStageBytes; adjacent tensors (notably expert scales) share one. Bind only plans the
+// strips, in order: places and contents do not depend on the threads. Finish fills and copies them on kLanes threads, each
+// with one raw buffer and one staging buffer.
 template <class Device>
 class Upload {
  public:
+  static constexpr int kLanes = 8;
   Upload(Device& gpu, const Layout& layout) : gpu_(gpu), layout_(layout) {}
 
   void Begin() {
@@ -310,34 +316,67 @@ class Upload {
     remaining_ = layout_.capacities.at(block_++);
     next_ = gpu_.Allocate(remaining_);
   }
+  // Returns when the device has all weights. The checkpoints must stay open until then.
   void Finish() {
     FinishBlock();
     Require(block_ == layout_.capacities.size(), "weight arena count");
+    std::atomic<size_t> next{0};
+    fast_load::Crew crew;
+    for (int i = 0; i < kLanes; ++i) crew.Start([&] {
+      typename Device::Lane lane;
+      const auto raw = std::make_unique_for_overwrite<uint8_t[]>(kStageBytes);
+      for (size_t s; !crew.stop && (s = next++) < strips_.size();) {
+        const Strip& strip = strips_[s];
+        for (const Fill& f : strip.fills) {
+          uint8_t* out = lane.Stage() + f.at;
+          f.run(out, raw.get());
+          std::memset(out + f.bytes, 0, Hy4Align256(f.bytes) - f.bytes);
+        }
+        if (strip.columns) lane.CopyColumns(strip.dst, strip.pitch, strip.bytes / strip.columns, strip.columns);
+        else lane.Copy(strip.dst, strip.bytes);
+      }
+    });
+    crew.Join();
+    strips_.clear();
   }
   const void* Put(size_t bytes, const void* data) {
     auto* dst = Reserve(bytes);
-    std::memcpy(Stage(dst, bytes), data, bytes);
+    const auto* from = static_cast<const uint8_t*>(data);
+    Stage(dst, bytes, [kept = std::vector<uint8_t>(from, from + bytes)](uint8_t* out, uint8_t*) {
+      std::memcpy(out, kept.data(), kept.size());
+    });
     return dst;
   }
   const void* Put(size_t bytes, st::Checkpoint& ck, const std::string& name, const Hy4DeviceLinear* packed) {
     auto* dst = Reserve(bytes);
+    (void)ck.Info(name);  // reads the header now: the lanes only look it up
     if (packed) {
       Repack(ck, name, *packed, dst, bytes);
     } else {
       for (size_t i = 0; i < bytes; i += kStageBytes) {
         const auto chunk = std::min(bytes - i, kStageBytes);
-        ck.ReadRange(name, i, Stage(dst + i, chunk), chunk);
+        Stage(dst + i, chunk, [&ck, name, i, chunk](uint8_t* out, uint8_t*) { ck.ReadRange(name, i, out, chunk); });
       }
     }
     return dst;
   }
 
  private:
+  using Run = std::function<void(uint8_t* out, uint8_t* raw)>;
+  struct Fill { size_t at, bytes; Run run; };
+  struct Strip {
+    uint8_t* dst;
+    size_t bytes;
+    std::vector<Fill> fills;
+    size_t pitch = 0;
+    int columns = 0;  // 0: contiguous
+  };
   Device& gpu_;
   const Layout& layout_;
-  std::unique_ptr<uint8_t[]> raw_ = std::make_unique_for_overwrite<uint8_t[]>(kStageBytes);
-  size_t block_ = 0, remaining_ = 0, staged_ = 0;
-  uint8_t *next_ = nullptr, *pending_ = nullptr;
+  std::vector<Strip> strips_;
+  size_t block_ = 0, remaining_ = 0;
+  uint8_t* next_ = nullptr;
+  bool open_ = false;  // the last strip can grow
 
   uint8_t* Reserve(size_t bytes) {
     const size_t n = Hy4Align256(bytes);
@@ -347,23 +386,19 @@ class Upload {
     remaining_ -= n;
     return dst;
   }
-  void Flush() {
-    if (staged_) gpu_.Copy(pending_, staged_);
-    staged_ = 0;
-  }
   void FinishBlock() {
     Require(!remaining_, "weight arena size");
-    Flush();
+    open_ = false;
   }
-  uint8_t* Stage(uint8_t* dst, size_t bytes) {
+  void Stage(uint8_t* dst, size_t bytes, Run run) {
     const size_t n = Hy4Align256(bytes);
     Require(n <= kStageBytes, "weight upload strip");
-    if (staged_ + n > kStageBytes || (staged_ && pending_ + staged_ != dst)) Flush();
-    if (!staged_) pending_ = dst;
-    auto* p = gpu_.Stage() + staged_;
-    staged_ += n;
-    if (n != bytes) std::memset(p + bytes, 0, n - bytes);
-    return p;
+    if (!open_ || strips_.back().bytes + n > kStageBytes || strips_.back().dst + strips_.back().bytes != dst)
+      strips_.push_back({dst, 0, {}});
+    open_ = true;
+    auto& strip = strips_.back();
+    strip.fills.push_back({strip.bytes, bytes, std::move(run)});
+    strip.bytes += n;
   }
   void Repack(st::Checkpoint& ck, const std::string& name, const Hy4DeviceLinear& l, uint8_t* dst, size_t bytes) {
     const size_t row_bytes = bytes / l.in_dim;
@@ -372,19 +407,21 @@ class Upload {
     for (int i = 0; i < l.in_dim; i += step) {
       const int rows = std::min(step, l.in_dim - i);
       const size_t offset = i * row_bytes, n = rows * row_bytes;
-      ck.ReadRange(name, offset, raw_.get(), n);
+      Run run = [&ck, name, offset, n, rows, out_dim = l.out_dim, k = l.exl3_k, front = l.front_s](uint8_t* out, uint8_t* raw) {
+        ck.ReadRange(name, offset, raw, n);
+        auto* host = reinterpret_cast<uint32_t*>(out);
+        if (front) exl3_host::RepackTrellisToFront(raw, rows, out_dim, k, front, host);
+        else exl3_host::RepackTrellisToCrucible(raw, rows, out_dim, k, host);
+      };
       // At S=1 each front strip is contiguous. Engine order instead stores
       // one strip per output tile column with a full input-column pitch.
-      const bool scatter = !l.front_s && rows < l.in_dim;
-      if (scatter) Flush();
-      auto* host = reinterpret_cast<uint32_t*>(scatter ? gpu_.Stage() : Stage(dst + offset, n));
-      if (l.front_s)
-        exl3_host::RepackTrellisToFront(raw_.get(), rows, l.out_dim, l.exl3_k, l.front_s, host);
-      else
-        exl3_host::RepackTrellisToCrucible(raw_.get(), rows, l.out_dim, l.exl3_k, host);
-      if (scatter) {
+      if (!l.front_s && rows < l.in_dim) {
         const int columns = l.out_dim / 16;
-        gpu_.CopyColumns(dst + offset / columns, bytes / columns, n / columns, columns);
+        strips_.push_back({dst + offset / columns, n, {}, bytes / columns, columns});
+        strips_.back().fills.push_back({0, n, std::move(run)});
+        open_ = false;
+      } else {
+        Stage(dst + offset, n, std::move(run));
       }
     }
   }
@@ -393,19 +430,33 @@ class Upload {
 #ifdef __HIPCC__
 struct HipDevice {
   std::vector<Block> blocks;
-  PinnedBuffer<uint32_t, kStageBytes / sizeof(uint32_t)> pinned;
-  uint8_t* Stage() { return reinterpret_cast<uint8_t*>(pinned.data()); }
   uint8_t* Allocate(size_t bytes) {
     uint8_t* p = nullptr;
     HIP_OK(hipMalloc(&p, bytes));
     blocks.push_back(Block(p, [](uint8_t* ptr) { HIP_OK_CLEANUP(hipFree(ptr)); }));
     return p;
   }
-  // Blocking copies allow immediate reuse of the single staging buffer.
-  void Copy(uint8_t* dst, size_t bytes) { HIP_OK(hipMemcpy(dst, Stage(), bytes, hipMemcpyHostToDevice)); }
-  void CopyColumns(uint8_t* dst, size_t pitch, size_t width, int columns) {
-    HIP_OK(hipMemcpy2D(dst, pitch, Stage(), width, width, columns, hipMemcpyHostToDevice));
-  }
+  // One thread's staging buffer and stream. Each copy is complete on return, so the buffer can be reused.
+  class Lane {
+   public:
+    Lane() { HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking)); }
+    ~Lane() { HIP_OK_CLEANUP(hipStreamSynchronize(stream_)); HIP_OK_CLEANUP(hipStreamDestroy(stream_)); }
+    Lane(const Lane&) = delete;
+    Lane& operator=(const Lane&) = delete;
+    uint8_t* Stage() { return reinterpret_cast<uint8_t*>(pinned_.data()); }
+    void Copy(uint8_t* dst, size_t bytes) {
+      HIP_OK(hipMemcpyAsync(dst, Stage(), bytes, hipMemcpyHostToDevice, stream_));
+      HIP_OK(hipStreamSynchronize(stream_));
+    }
+    void CopyColumns(uint8_t* dst, size_t pitch, size_t width, int columns) {
+      HIP_OK(hipMemcpy2DAsync(dst, pitch, Stage(), width, width, columns, hipMemcpyHostToDevice, stream_));
+      HIP_OK(hipStreamSynchronize(stream_));
+    }
+
+   private:
+    PinnedBuffer<uint32_t, kStageBytes / sizeof(uint32_t)> pinned_;
+    hipStream_t stream_ = nullptr;
+  };
 };
 #endif
 }  // namespace weight_detail

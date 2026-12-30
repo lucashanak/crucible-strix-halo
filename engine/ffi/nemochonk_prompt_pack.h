@@ -9,6 +9,7 @@ inline NemoSession::SpanPlan NemoSession::PlanSpan(const Slot& s, int end, bool 
   // A resumed chunk can end between the last full page and the upcoming capture frontier.
   // Split on the last full 64-token grid only when disk spill is active; RAM-only sessions
   // already retain exact off-grid prompt checkpoints without a second 72-layer tail pass.
+  // Without spill, a branch point at `end` is saved after this span and makes the grid checkpoint redundant.
   const bool exact_mode = NumericsExact();
   SpanPlan plan;
   plan.grid = end - end % int(kKvPageTokens);
@@ -17,7 +18,8 @@ inline NemoSession::SpanPlan NemoSession::PlanSpan(const Slot& s, int end, bool 
   };
   plan.capture_grid = paged_ && s.cache.host && !exact_mode && plan.grid > s.cursor &&
       (precedes(int(s.route.safe_prompt_tokens)) || precedes(s.request.cache_prefix_tokens) ||
-       precedes(s.request.shared_prefix_tokens)) && ClampCachedTokens(plan.grid, s.images) == plan.grid;
+       precedes(s.request.shared_prefix_tokens)) && ClampCachedTokens(plan.grid, s.images) == plan.grid &&
+      !BranchSavedAt(s, end);
   if (paged_ && s.cache.host && !exact_mode && s.request.cache_control != "bypass" && s.cursor < end) {
     plan.splits = PlanPrefillSplits(s.cursor, end, plan.grid, plan.capture_grid, fuse, s.route.safe_prompt_tokens,
                                     s.request.cache_breakpoints, prefill_checkpoint_interval_, s.pool_images, exact_mode,
@@ -59,7 +61,7 @@ inline std::optional<int> NemoSession::PackCut(const Slot& s) const {
 inline void NemoSession::PrefillPack(const std::vector<Slot*>& slots, const std::vector<int>& cuts, Events& out) {
   const auto start = Clock::now();
   std::vector<PackedPrompt> prompts;
-  for (auto& other : slots_) if (other.deferred_prompt_capture) FlushDeferredPromptCapture(other);
+  for (auto& other : slots_) if (other.Deferred()) FlushDeferredPromptCapture(other);
   for (size_t i = 0; i < slots.size(); ++i) {
     Slot& s = *slots[i];
     model_.Select(s.index);

@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Chunked dynamic GPU paged KV slab for Qwen4 (qwen4_moe / qwen4_exp).
 // Allocates fixed-stride power-of-2 segments (default 256 pages, shift=8, zero udiv in kernels)
 // on demand via hipMalloc and frees retired segments after active-page relocation + hipStreamSynchronize(0).
@@ -224,6 +225,15 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
     HIP_OK(hipGetLastError());
   }
 
+  // One whole page of one trunk QSA layer, on the null stream (Engine::CaptureBorder).
+  void CopyLayerPage(int qsa_idx, int32_t dst_pool_pid, int32_t src_pool_pid) {
+    QsaSlabDeviceTables table{};
+    table.layers[0] = dev_layer_segs_.at(size_t(qsa_idx));
+    QsaCopyKvPageRowsKernel<<<dim3(1, 64), 256>>>(table, EncodeGpuPageId(dst_pool_pid), 0, EncodeGpuPageId(src_pool_pid),
+                                                  0, 64, k_pos_bytes_, v_pos_bytes_, pool_bf16_);
+    HIP_OK(hipGetLastError());
+  }
+
   void CopyFromOverflow(int32_t dst_pool_pid, int slot, int count) override {
     if (count <= 0) return;
     QsaCopyKvPageRowsKernel<<<dim3(kQsaTrunkLayers, count), 256>>>(
@@ -261,6 +271,15 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
   void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) override {
     if (recurrent_hook_) (void)recurrent_hook_(slot, const_cast<uint8_t*>(src_host), /*restore=*/true, 0);
   }
+
+  // The hook with host_buf == nullptr means the checkpoint on the card (Engine::CardCheckpoint).
+  void SetCardCheckpoint(std::function<void(uint8_t* dst_host)> download) { card_download_ = std::move(download); }
+  bool HasCardCheckpoint() const noexcept override { return bool(card_download_); }
+  bool SaveCardCheckpoint(int slot, size_t token_pos) override {
+    return recurrent_hook_(slot, nullptr, /*restore=*/false, token_pos);
+  }
+  void DownloadCardCheckpoint(uint8_t* dst_host) override { card_download_(dst_host); }
+  void RestoreCardCheckpoint(int slot) override { (void)recurrent_hook_(slot, nullptr, /*restore=*/true, 0); }
 
   bool CopyRecurrentState(int dst_slot, int src_slot) override {
     return slot_copy_hook_ && slot_copy_hook_(dst_slot, src_slot);
@@ -377,6 +396,7 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
   const size_t page_payload_bytes_;
   RecurrentHook recurrent_hook_;
   SlotCopyHook slot_copy_hook_;
+  std::function<void(uint8_t*)> card_download_;
 
   bool configured_ = false;
   uint32_t pages_per_seg_ = 0;

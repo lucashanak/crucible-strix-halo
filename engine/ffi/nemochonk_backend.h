@@ -1,6 +1,7 @@
 // Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 #pragma once
 #include "nemochonk_cache.h"
+#include "nemochonk_card_states.h"
 #include "nemochonk_prompt_fifo.h"
 #include "nemochonk_screen.h"
 #include "../switches.h"
@@ -165,6 +166,14 @@ class NemoSession final : public ffi::SessionBackend {
     bool deferred_prompt_capture = false;
     bool deferred_prompt_refresh = false;
     bool deferred_prompt_branch = false;
+    // Prompt states on the card that the host store does not have yet, in prompt order.
+    struct CardSave {
+      int place;
+      size_t tokens;
+      bool refresh, branch;
+    };
+    std::vector<CardSave> card_saves;
+    bool Deferred() const noexcept { return deferred_prompt_capture || !card_saves.empty(); }
     std::vector<ImageInput> images;
     std::vector<StagedImage> staged_images;
     std::vector<EncodedImageSpan> encoded_images;
@@ -824,6 +833,8 @@ class NemoSession final : public ffi::SessionBackend {
     s.deferred_prompt_capture = false;
     s.deferred_prompt_refresh = false;
     s.deferred_prompt_branch = false;
+    for (const auto& save : s.card_saves) card_states_.Free(save.place);
+    s.card_saves.clear();
     s.pool_seq_opened = paged_;
     s.admit_order = admit_order;
     s.opened_at = Clock::now();
@@ -983,7 +994,7 @@ class NemoSession final : public ffi::SessionBackend {
   void PrefillOne(Slot& s, Events& out, int chunk_rows) {
     auto start = Clock::now();
     for (auto& other : slots_) {
-      if (&other != &s && other.deferred_prompt_capture) FlushDeferredPromptCapture(other);
+      if (&other != &s && other.Deferred()) FlushDeferredPromptCapture(other);
     }
     model_.Select(s.index);
     if (!s.cursor) model_.Reset();
@@ -1088,10 +1099,55 @@ class NemoSession final : public ffi::SessionBackend {
     PrefillSplitResult splits;
   };
   SpanPlan PlanSpan(const Slot& s, int end, bool fuse) const;
+  // The thinking pair that ends a prompt: a prompt sent again reads these rows from the checkpoint before them.
+  static constexpr int kPairRows = 2;
+  // An off-grid checkpoint of `tokens` tokens: its bytes, and the budget of the store for it.
+  size_t OffGridCharge(size_t tokens) const noexcept {
+    const int rem = int(tokens % kKvPageTokens);
+    return size_t(kNemoGdpCheckpointBytes) + (rem ? PartialTailBytes(int(tokens / kKvPageTokens), rem) : 0) +
+           tokens * sizeof(int) + sizeof(OffGridCheckpoint);
+  }
+  size_t OffGridBudget(size_t charge) const noexcept {
+    return std::max<size_t>(cache_budget_bytes_, resume_ ? (2 * charge) : 0);
+  }
+  // True when MaybeCapturePrefill will surely keep the state at `end` as a branch point. Pages on disk need grid
+  // checkpoints, so with spill nothing is redundant.
+  bool BranchSavedAt(const Slot& s, int end) const {
+    if (spill_store_ || (end != s.request.cache_prefix_tokens && end != s.request.shared_prefix_tokens)) return false;
+    return FitsStore(s, end);
+  }
+  bool FitsStore(const Slot& s, int end) const {
+    const size_t charge = OffGridCharge(size_t(end));
+    return charge <= OffGridBudget(charge) && ClampCachedTokens(end, s.images) == end;
+  }
+  // True when the state before the thinking pair at the end of the prompt is stored or on the card for the store.
+  bool SavedBeforePair(const Slot& s, std::span<const int> prompt) const {
+    if (!paged_ || spill_store_ || s.route.Routed() || !s.pool_seq_opened) return false;
+    for (const int prefix : {s.request.cache_prefix_tokens, s.request.shared_prefix_tokens})
+      if (prefix > 0 && size_t(prefix) < prompt.size() && prompt.size() - size_t(prefix) <= size_t(kPairRows) &&
+          HasCheckpoint(s, prompt.first(size_t(prefix)))) return true;
+    return false;
+  }
+  bool HasCheckpoint(const Slot& s, std::span<const int> ids) const {
+    const size_t n = ids.size();
+    if (std::ranges::any_of(s.card_saves, [n](const Slot::CardSave& save) { return save.tokens == n; }) &&
+        FitsStore(s, int(n))) return true;
+    if (n % kKvPageTokens == 0) {
+      const auto grid = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, n / kKvPageTokens - 1);
+      return grid && Checkpoints().FindGrid(grid->checkpoint_id);
+    }
+    const auto routes = s.routes.Prefix(n);
+    const auto meta = ExtractCachedImageMeta(s.images, n);
+    return std::ranges::any_of(OffGrid(), [&](const OffGridCheckpoint& c) {
+      return c.tenant == s.pool_tenant && c.routes == routes && c.ids.size() == n && PrefixMatches(c.ids, ids) &&
+             CachedImageMetaEqualPrefix(c.images, meta, n);
+    });
+  }
   void PublishSpan(Slot& s, int span_pos, size_t rows, bool want_mtp);
+  enum class GdpCaptureSource { Live, PromptBank, MidPass, Card };
   void CaptureMidPass(Slot& s, std::span<const int> prefix) {
     const auto start = Clock::now();
-    CapturePagedCheckpoint(s, prefix, s.images, s.request.cache_control == "refresh", true, GdpCaptureSource::MidPass);
+    SavePromptState(s, prefix, true, GdpCaptureSource::MidPass);
     s.progress.capture_seconds += Seconds(start);
   }
   void PrefillTo(Slot& s, std::span<const int> prompt, int end, bool final) {
@@ -1148,7 +1204,7 @@ class NemoSession final : public ffi::SessionBackend {
         run_span(prompt.subspan(size_t(span_cursor), size_t(cut - span_cursor)), span_cursor, 0);
         // Recurrent state belongs to the exact row. Capture before later rows change it.
         const auto cap_start = Clock::now();
-        CapturePagedCheckpoint(s, prompt.first(size_t(cut)), s.images, s.request.cache_control == "refresh", true);
+        SavePromptState(s, prompt.first(size_t(cut)), true, GdpCaptureSource::Live);
         s.progress.capture_seconds += Seconds(cap_start);
         span_cursor = cut;
       }
@@ -1204,6 +1260,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (!s.cache.host || !(grid_only || final || branch || size_t(end) == s.route.safe_prompt_tokens)) return;
     const bool exact_end = paged_ && final && !grid_only && !s.route.Routed() && s.cache.live &&
                            size_t(end) == s.request.ids.size() && size_t(end) == s.route.safe_prompt_tokens;
+    if (final && !grid_only && !branch && SavedBeforePair(s, prompt)) return;
     if (exact_end && !s.appended && model_.NeedsRebase() && s.request.max_tokens > 1) {
       s.deferred_prompt_capture = true;
       s.deferred_prompt_refresh = (s.request.cache_control == "refresh");
@@ -1213,8 +1270,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (exact_end && !branch && s.request.max_tokens == 1) return;
     const auto start = Clock::now();
     if (paged_) {
-      CapturePagedCheckpoint(s, prompt.first(end), s.images, s.request.cache_control == "refresh",
-                             grid_only || branch);
+      SavePromptState(s, prompt.first(end), grid_only || branch, GdpCaptureSource::Live);
     } else {
       cache_.Capture(s.cache, prompt.first(end), s.images, s.request.cache_control == "refresh");
     }
@@ -1233,6 +1289,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
     const size_t prompt=s.request.ids.size();
     const bool deferred_branch = s.deferred_prompt_branch;
+    StoreCardSaves(s);
     if (s.deferred_prompt_capture) {
       if (paged_ && !s.route.Routed() && s.cache.live && s.cache.ids.size() == prompt) {
         // No decode tokens were committed; FinishPagedRelease captures this exact prompt once.
@@ -1448,8 +1505,8 @@ class NemoSession final : public ffi::SessionBackend {
       std::array<Events,kMaxSlots> events;
       for (size_t i=0;i<ids.size();++i) {
         auto& s = *batch[i];
-        // Flush any deferred prompt checkpoint once Token 1 has already streamed to the client.
-        if (s.deferred_prompt_capture && s.progress.completion_tokens >= 2) FlushDeferredPromptCapture(s);
+        // Flush any deferred prompt checkpoint and card save once Token 1 has already streamed to the client.
+        if (s.Deferred() && s.progress.completion_tokens >= 2) FlushDeferredPromptCapture(s);
         // Even a thinking-only decode can later switch widths. A legacy live
         // slot cannot roll its recurrent state back by truncating its token IDs.
         // A paged routed reply publishes under the tenants of its history instead.
@@ -1860,15 +1917,20 @@ class NemoSession final : public ffi::SessionBackend {
     if (match > 0) {
       if (found.off_grid) {
         auto& entry = **found.off_grid;
-        model_.RestoreGdpCheckpoint(s.index, entry.gdp_bytes.data());
         const int page_idx = int(match / kKvPageTokens);
         const int rem = int(match % kKvPageTokens);
-        if (rem > 0) {
+        const int place = card_states_.Find(entry.record.id);
+        if (place >= 0) model_.RestoreCardState(s.index, place, page_idx, rem, draft_);
+        else model_.RestoreGdpCheckpoint(s.index, entry.gdp_bytes.data());
+        if (rem > 0 && place < 0) {
           model_.TransferPartialTail(s.index, page_idx, rem, entry.tail_bytes.data(), /*restore=*/true, draft_);
         }
         Checkpoints().TouchOffGrid(*found.off_grid);
       } else if (found.full_cid != 0) {
-        model_.RestoreGdpCheckpoint(s.index, Checkpoints().Grid().at(found.full_cid).data.data());
+        const auto& entry = Checkpoints().Grid().at(found.full_cid);
+        const int place = card_states_.Find(entry.record.id);
+        if (place >= 0) model_.RestoreCardState(s.index, place, 0, 0, draft_);
+        else model_.RestoreGdpCheckpoint(s.index, entry.data.data());
         Checkpoints().TouchGrid(found.full_cid);
       }
       if (s.cache.live) {
@@ -2058,7 +2120,51 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
   }
+  // A free place on the card. When all wait for a download, the slot with the oldest prompt stores its own first.
+  int ClaimCardPlace() {
+    while (card_states_.Oldest() < 0) {
+      Slot* oldest = nullptr;
+      for (Slot& s : slots_)
+        if (!s.card_saves.empty() && (!oldest || s.admit_order < oldest->admit_order)) oldest = &s;
+      Check(oldest, "a card state waits for no request");
+      StoreFirstCardSave(*oldest);
+    }
+    const int place = card_states_.Oldest();
+    card_states_.Claim(place);
+    return place;
+  }
+  // The state of a prompt at the end of `ids`. With card states only a copy on the card now; the host store gets it after
+  // the first token, or before anything that reads or changes the store.
+  void SavePromptState(Slot& s, std::span<const int> ids, bool branch, GdpCaptureSource source) {
+    const bool refresh = s.request.cache_control == "refresh";
+    if (!card_states_.Any()) return CapturePagedCheckpoint(s, ids, s.images, refresh, branch, source);
+    CopyToCard(s, ids, refresh, branch, source);
+  }
+  void CopyToCard(Slot& s, std::span<const int> ids, bool refresh, bool branch, GdpCaptureSource source) {
+    const int place = ClaimCardPlace();
+    s.card_saves.push_back({place, ids.size(), refresh, branch});
+    model_.SaveCardState(s.index, place, int(ids.size() / kKvPageTokens), int(ids.size() % kKvPageTokens), draft_,
+                         source == GdpCaptureSource::MidPass);
+  }
+  void StoreFirstCardSave(Slot& s) {
+    const auto save = s.card_saves.front();
+    s.card_saves.erase(s.card_saves.begin());
+    card_states_.Free(save.place);
+    if (!s.pool_seq_opened) return;
+    const auto start = Clock::now();
+    // A save at the end of a turn holds rows that decode wrote.
+    const auto& text = save.tokens > s.request.ids.size() ? s.cache.ids : s.request.ids;
+    PoisonOnThrow([&] {  // Open and the status calls come here without a Guard.
+      CapturePagedCheckpoint(s, std::span<const int>(text).first(save.tokens), s.images, save.refresh, save.branch,
+                             GdpCaptureSource::Card, save.place);
+    });
+    s.progress.capture_seconds += Seconds(start);
+  }
+  void StoreCardSaves(Slot& s) {
+    while (!s.card_saves.empty()) StoreFirstCardSave(s);
+  }
   void FlushDeferredPromptCapture(Slot& s) {
+    StoreCardSaves(s);
     if (!s.deferred_prompt_capture) return;
     s.deferred_prompt_capture = false;
     if (!paged_ || !s.pool_seq_opened || !s.cache.host || s.request.ids.empty()) return;
@@ -2069,7 +2175,7 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void FlushAllDeferredPromptCaptures() {
     for (auto& s : slots_) {
-      if (s.deferred_prompt_capture) FlushDeferredPromptCapture(s);
+      if (s.Deferred()) FlushDeferredPromptCapture(s);
     }
   }
   PrefixPlan PlanPagedOpen(StateTenant& pool_tenant, const std::optional<StateTenant>& reply_tenant,
@@ -2121,7 +2227,7 @@ class NemoSession final : public ffi::SessionBackend {
   void FlushAllDeferredConst() const noexcept {
     if (!paged_ || poisoned_) return;
     for (const auto& s : slots_) {
-      if (s.deferred_prompt_capture) {
+      if (s.Deferred()) {
         try {
           const_cast<NemoSession*>(this)->FlushAllDeferredPromptCaptures();
         } catch (const std::exception& e) {
@@ -2133,9 +2239,9 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
   }
-  enum class GdpCaptureSource { Live, PromptBank, MidPass };
   void CapturePagedCheckpoint(Slot& s, std::span<const int> ids, const std::vector<ImageInput>& imgs, bool refresh,
-                              bool branch_point = false, GdpCaptureSource source = GdpCaptureSource::Live) {
+                              bool branch_point = false, GdpCaptureSource source = GdpCaptureSource::Live,
+                              int place = -1) {
     if (!s.pool_seq_opened || ids.empty()) return;
     if (s.route.Routed() && !s.reply_tenant && ids.size() > s.route.safe_prompt_tokens) return;
     const auto routes = s.routes.Prefix(ids.size());
@@ -2147,7 +2253,9 @@ class NemoSession final : public ffi::SessionBackend {
     RememberRoutes(routes);
     const auto recycle = Checkpoints().ArmBufferRecycle();
     auto extract_gdp = [&](uint8_t* dst) {
-      if (source == GdpCaptureSource::PromptBank) {
+      if (source == GdpCaptureSource::Card) {
+        model_.ExtractCardState(place, dst, nullptr, 0);
+      } else if (source == GdpCaptureSource::PromptBank) {
         Check(model_.ExtractPromptGdpCheckpoint(s.index, dst), "missing saved prompt checkpoint");
       } else if (source == GdpCaptureSource::MidPass) {
         model_.ExtractMidPassCheckpoint(s.index, dst);
@@ -2155,6 +2263,12 @@ class NemoSession final : public ffi::SessionBackend {
         model_.ExtractGdpCheckpoint(s.index, dst);
       }
       model_.CheckDevice();  // The fetch waited for every earlier pass, so this covers the tail rows too.
+    };
+    // A state and the rows after its last full page.
+    auto extract = [&](OffGridCheckpoint& c, int page_idx, int tail_rows) {
+      if (place >= 0) return model_.ExtractCardState(place, c.gdp_bytes.data(), c.tail_bytes.data(), c.tail_bytes.size());
+      extract_gdp(c.gdp_bytes.data());
+      model_.TransferPartialTail(s.index, page_idx, tail_rows, c.tail_bytes.data(), /*restore=*/false, draft_);
     };
     if (rem == 0) {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
@@ -2169,14 +2283,15 @@ class NemoSession final : public ffi::SessionBackend {
       if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid)) {
         if (existing.has_value()) Checkpoints().EraseGrid(existing->checkpoint_id);
         Checkpoints().StoreGrid(cid, std::move(gdp), kv_pool_->SequenceBlockNode(s.pool_seq_id, block_idx), n);
+        if (place >= 0) card_states_.Keep(place, Checkpoints().Grid().at(cid).record.id);
       }
       return;
     }
     // Off-grid boundary: share all full 64-token pages zero-copy; save ONLY O(1) GDP + <= 63 tail rows!
     const int page_idx = int(n / kKvPageTokens);
     const size_t tail_bytes_len = PartialTailBytes(page_idx, rem);
-    const size_t charge = size_t(kNemoGdpCheckpointBytes) + tail_bytes_len + ids.size_bytes() + sizeof(OffGridCheckpoint);
-    const size_t eff_budget = std::max<size_t>(cache_budget_bytes_, resume_ ? (2 * charge) : 0);
+    const size_t charge = OffGridCharge(n);
+    const size_t eff_budget = OffGridBudget(charge);
     if (charge > eff_budget) return;
     for (auto it = OffGrid().begin(); it != OffGrid().end(); ++it) {
       if (it->tenant == s.pool_tenant && it->routes == routes && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
@@ -2187,9 +2302,15 @@ class NemoSession final : public ffi::SessionBackend {
           it->last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
         }
         if (refresh) {
-          extract_gdp(it->gdp_bytes.data());
-          it->tail_bytes.resize(tail_bytes_len);
-          model_.TransferPartialTail(s.index, page_idx, rem, it->tail_bytes.data(), /*restore=*/false, draft_);
+          card_states_.Forget(it->record.id);
+          try {
+            it->tail_bytes.resize(tail_bytes_len);
+            extract(*it, page_idx, rem);
+          } catch (...) {
+            Checkpoints().EraseOffGrid(it);  // It may hold half of each state.
+            throw;
+          }
+          if (place >= 0) card_states_.Keep(place, it->record.id);
         }
         return;
       }
@@ -2206,9 +2327,9 @@ class NemoSession final : public ffi::SessionBackend {
     ckpt.gdp_bytes = Checkpoints().TakeCheckpointBuffer();
     ckpt.tail_bytes.resize(tail_bytes_len);
     ckpt.charge = charge;
-    extract_gdp(ckpt.gdp_bytes.data());
-    model_.TransferPartialTail(s.index, page_idx, rem, ckpt.tail_bytes.data(), /*restore=*/false, draft_);
+    extract(ckpt, page_idx, rem);
     Checkpoints().InsertOffGrid(std::move(ckpt));
+    if (place >= 0) card_states_.Keep(place, OffGrid().front().record.id);
   }
   bool AllTailPagesPrivate(uint64_t seq_id, size_t prompt_len) const {
     const auto view = kv_pool_->GetPageTableView(seq_id);
@@ -2246,8 +2367,13 @@ class NemoSession final : public ffi::SessionBackend {
           kv_pool_->CanonicalizeCompletedBlocks(s.pool_seq_id, s.cache.ids.size() / kKvPageTokens);
           model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
         }
-        CapturePagedCheckpoint(s, s.cache.ids, s.images, /*refresh=*/true,
-                               s.cache.ids.size() == prompt && prompt_branch);
+        const bool branch = s.cache.ids.size() == prompt && prompt_branch;
+        if (card_states_.Any()) {
+          CopyToCard(s, s.cache.ids, /*refresh=*/true, branch, GdpCaptureSource::Live);
+          StoreCardSaves(s);
+        } else {
+          CapturePagedCheckpoint(s, s.cache.ids, s.images, /*refresh=*/true, branch);
+        }
       }
       if (!keep_in_cache) Checkpoints().MarkPruneRecheck();
       kv_pool_->ReleaseSequence(s.pool_seq_id, keep_in_cache);
@@ -2258,6 +2384,7 @@ class NemoSession final : public ffi::SessionBackend {
     model_.BindSlotPages(s.index, {});
   }
   Model& model_;
+  CardStates card_states_{model_.CardStates()};
   const int prompt_rows_limit_ = NemoPromptRowsFromEnv(std::numeric_limits<int>::max());
   const bool native_routes_;  // two-device split: only the stock router runs
   const bool spec_stats_ = SwitchText("CRUCIBLE_SPEC_STATS") != nullptr;

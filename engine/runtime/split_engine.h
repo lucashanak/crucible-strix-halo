@@ -7,3 +7,4 @@
 #include "split_experts.h"
 #include "split_pool.h"
 #include "split_wake.h"
+#include "tail_join.h"

@@ -365,6 +365,14 @@ class Model {
     SetMidPassCheckpointRow(row);
     run();
   }
+  // Places on the card for a recurrent state and the K/V rows after its last full page. 0: there are none. Saving and
+  // restoring keep the order of the passes around them and do not wait; only Extract waits. mid_pass: the state that
+  // ExtractMidPassCheckpoint would read, instead of the one of now.
+  virtual int CardStates() const { return 0; }
+  virtual void SaveCardState(int /*slot*/, int /*place*/, int /*page_idx*/, int /*rem_tokens*/, bool /*mtp*/,
+                             bool /*mid_pass*/) {}
+  virtual void ExtractCardState(int /*place*/, uint8_t* /*state*/, uint8_t* /*tail*/, size_t /*tail_bytes*/) {}
+  virtual void RestoreCardState(int /*slot*/, int /*place*/, int /*page_idx*/, int /*rem_tokens*/, bool /*mtp*/) {}
   // The most rows of a pass that reads prompts of several slots. 0: there is no such pass.
   virtual int PackRows() const { return 0; }
   // Reads the prompts in one pass. Each gets the bits of a pass of its own. done(i) runs with the slot of prompt i

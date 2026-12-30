@@ -304,6 +304,10 @@ void Wire() {
 void Pool() {
   // one, least, slots, cold, room, limit
   static_assert(SplitPoolSegments(2, 2, 8, 0, 30, 256) == 16);  // room for every slot: as before
+  // The prompt states on the card are smaller than a segment of 1,024 pages: 14 segments become 13 at the least, and
+  // three full contexts of 262,144 tokens need 12.
+  static_assert(kSplitCardStates * kSplitCardStateBytes == 64'156'160);
+  static_assert(kSplitCardStates * kSplitCardStateBytes < 1024 * kSplitTailBytes);
   static_assert(SplitPoolSegments(2, 2, 8, 5, 30, 256) == 21);  // and for cold pages
   static_assert(SplitPoolSegments(2, 2, 8, 40, 30, 256) == 30);
   static_assert(SplitPoolSegments(4, 4, 8, 5, 20, 256) == 20);  // 8 x 262,144 want 32: the slots share 20

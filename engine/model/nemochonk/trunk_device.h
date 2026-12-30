@@ -387,13 +387,13 @@ template<class Storage> class Sidecar {
   }
   // Empty before Load. For checksums of the loaded weights.
   const uint8_t* Data() const { return arena_.Data(); }
-  // `verified`: the caller has checked the shards of the base model.
+  // `verified`: the caller has checked the shards of the base model against the index of this trunk.
   void Load(const std::string& dir, const std::string& root, Layout& schema, bool verified = false) {
     const Pack pack;
-    const auto expected = pack.ValidateIndex(ReadText(dir + "/" + kIndex));
+    const auto [expected, shards] = pack.ValidateIndex(ReadText(dir + "/" + kIndex));
     File file(dir + "/" + kFile);
     pack.ValidateFile(file);
-    if (!verified) VerifyBase(root);
+    if (!verified) VerifyBase(root, shards);
     arena_.Allocate(pack.Resident());
     scratch_.Allocate(kScratch);
     scratch_.Zero(kCounters);

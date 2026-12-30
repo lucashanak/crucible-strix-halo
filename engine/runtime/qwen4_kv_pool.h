@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // Host-testable unified dynamic paged KV pool controller for Qwen4 (qwen4_moe / qwen4_exp / qwen4_dense).
 // Reuses Phase 2 core (KvPagePool, FifoAdmissionController, SpillBudget, KvPageSpillStore,
 // HostPressureReader, NvmeThermalReader) with chunked dynamic GPU segments, O(1) GDN+PLE recurrent
@@ -16,15 +17,18 @@
 #include <cstdint>
 #include <ctime>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <list>
 #include <locale>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -55,6 +59,13 @@ class QsaKvSlabBackend {
     return SaveRecurrentCheckpoint(slot, dst_host);
   }
   virtual void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) = 0;
+  // Two-device split, CRUCIBLE_SPLIT ckpt=1: room for one checkpoint on the card (docs/SPLIT.md). SaveCardCheckpoint
+  // returns false, with that checkpoint unchanged, when only a host copy can hold the state. DownloadCardCheckpoint
+  // returns after the last byte arrived, or throws.
+  virtual bool HasCardCheckpoint() const noexcept { return false; }
+  virtual bool SaveCardCheckpoint(int /*slot*/, size_t /*token_pos*/) { return false; }
+  virtual void DownloadCardCheckpoint(uint8_t* /*dst_host*/) {}
+  virtual void RestoreCardCheckpoint(int /*slot*/) {}
   // Copies every state outside the pages that a decode row of the slot reads: the recurrent state, the raw keys of the
   // open 4-row group and the token history. A page-boundary checkpoint has no raw keys, so it cannot serve a prompt end.
   // Returns false, with the target unchanged, when the source has rows that wait for replay.
@@ -244,6 +255,7 @@ class QsaUnifiedKvController {
   void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
   size_t CheckpointLruSizeForTest() const noexcept { return ckpt_lru_.size(); }
   size_t CheckpointStoreSizeForTest() const noexcept { return ckpt_store_.size(); }
+  bool SpareCheckpointPendingForTest() const noexcept { return next_spare_.valid(); }
   // Each checkpoint has one place in the order, and a link only to a stored checkpoint of an earlier block.
   bool CheckpointOrderSoundForTest() const {
     return ckpt_lru_.size() == ckpt_store_.size() &&
@@ -473,7 +485,8 @@ class QsaUnifiedKvController {
     const auto it = ckpt_store_.find(entry.matched_ckpt_id);
     if (it == ckpt_store_.end() || entry.written_tokens != entry.matched_tokens)
       throw std::logic_error("the slot has lost its matched recurrent checkpoint");
-    slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
+    if (entry.matched_ckpt_id == card_ckpt_) slab_.RestoreCardCheckpoint(slot);
+    else slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
     TouchCheckpoint(entry.matched_ckpt_id);
   }
 
@@ -553,25 +566,63 @@ class QsaUnifiedKvController {
 
   // Saves the O(1) recurrent (GDN + PLE) checkpoint at a completed 64-token page boundary and attaches
   // it to that prefix-tree node so future turns or sibling streams can resume zero-copy.
-  void SaveRecurrentCheckpointAt(int slot, size_t token_pos) {
+  // before_first_token: a prompt launch follows. With room on the card the state is only copied there, and
+  // FinishCardCheckpoint brings it to the host after the first token.
+  void SaveRecurrentCheckpointAt(int slot, size_t token_pos, bool before_first_token = false) {
     auto& entry = slots_.at(size_t(slot));
     if (!entry.active || entry.sharing != SlotSharingPolicy::Auto || opts_.recurrent_checkpoint_bytes == 0) return;
     if (token_pos < kKvPageTokens || (token_pos % kKvPageTokens) != 0) return;
     const size_t block_idx = (token_pos / kKvPageTokens) - 1;
+    if (before_first_token && slab_.HasCardCheckpoint() && SaveCardCheckpointAt(slot, token_pos, block_idx)) return;
     // The save writes every byte, so it can use the buffer of an evicted checkpoint. A new buffer of 95 MB costs its
-    // zero fill and page faults, about 45 ms, inside a decode step.
-    std::vector<uint8_t> payload = std::exchange(spare_ckpt_, {});
-    payload.resize(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
+    // zero fill and page faults, about 45 ms, inside a decode step or before the first token of a turn.
+    std::vector<uint8_t> payload = TakeSpareCheckpoint();
     if (!slab_.SaveRecurrentCheckpointAtPos(slot, payload.data(), token_pos)) {
       spare_ckpt_ = std::move(payload);
       return;
     }
-    // Recomputing the last prompt block replaces its state, not its host cache charge.
-    const auto existing = kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block_idx);
-    const uint64_t cid = existing ? existing->checkpoint_id : ++next_ckpt_id_;
+    const uint64_t cid = CheckpointIdAt(entry, block_idx);
     if (kv_pool_->AttachGdpCheckpoint(entry.pool_seq_id, block_idx, cid, opts_.recurrent_checkpoint_bytes)) {
+      if (cid == card_ckpt_) DropCardCheckpoint();  // the host gets the newer state of this block
       StoreCheckpointPayload(cid, std::move(payload), token_pos, kv_pool_->SequenceBlockNode(entry.pool_seq_id, block_idx));
+      PrepareSpareCheckpoint();
     }
+  }
+
+  // The request whose checkpoint only the card holds. It may have ended since.
+  std::optional<uint64_t> CardOnlyCheckpoint() const noexcept { return card_only_; }
+
+  // Brings a checkpoint that only the card holds to the host. It blocks, so no launch, save or restore can run in
+  // between, and the store never shows a part of a copy. After a failure the checkpoint is gone from both places.
+  void FinishCardCheckpoint() {
+    if (!card_only_) return;
+    const uint64_t cid = card_ckpt_;
+    try {
+      std::vector<uint8_t> payload = TakeSpareCheckpoint();
+      slab_.DownloadCardCheckpoint(payload.data());
+      ckpt_store_.at(cid).data = std::move(payload);
+      card_only_.reset();
+    } catch (...) {
+      RemoveCheckpoint(cid);
+      DropCardCheckpoint();
+      throw;
+    }
+  }
+
+  // Two-device split, join=1: the next launch copies the state of `slot` at token_pos to the card while it runs, and
+  // EndCardCapture publishes that checkpoint after the launch. Returns the slot's private pages that already have a page
+  // with the same tokens in the tree (first: the slot's), or nullopt when the slot saves no checkpoint there.
+  std::optional<std::vector<std::pair<int32_t, int32_t>>> BeginCardCapture(int slot, size_t token_pos) {
+    const auto& entry = slots_.at(size_t(slot));
+    if (!entry.active || entry.sharing != SlotSharingPolicy::Auto || opts_.recurrent_checkpoint_bytes == 0 ||
+        !slab_.HasCardCheckpoint() || token_pos < kKvPageTokens || token_pos % kKvPageTokens != 0)
+      return std::nullopt;
+    FinishCardCheckpoint();
+    DropCardCheckpoint();
+    return kv_pool_->DuplicateBlocks(entry.pool_seq_id, token_pos / kKvPageTokens);
+  }
+  void EndCardCapture(int slot, size_t token_pos) {
+    PublishCardCheckpoint(slot, token_pos, token_pos / kKvPageTokens - 1);
   }
 
   // All active bindings include the slot's fixed overflow page. Release and
@@ -601,6 +652,39 @@ class QsaUnifiedKvController {
   }
 
  private:
+  // Recomputing the last prompt block replaces its state, not its host cache charge.
+  uint64_t CheckpointIdAt(const SlotEntry& entry, size_t block_idx) {
+    const auto existing = kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block_idx);
+    return existing ? existing->checkpoint_id : ++next_ckpt_id_;
+  }
+
+  // The card's copy counts from here on as not there. A checkpoint without a host copy must leave the store too, or
+  // get its new state right after this call.
+  void DropCardCheckpoint() noexcept {
+    card_ckpt_ = 0;
+    card_only_.reset();
+  }
+
+  // Returns false when the state needs the host path; nothing changed then.
+  bool SaveCardCheckpointAt(int slot, size_t token_pos, size_t block_idx) {
+    FinishCardCheckpoint();  // of another prompt: the copy below writes over it
+    if (!slab_.SaveCardCheckpoint(slot, token_pos)) return false;
+    DropCardCheckpoint();
+    PublishCardCheckpoint(slot, token_pos, block_idx);
+    return true;
+  }
+
+  // The card holds the state of the slot at token_pos.
+  void PublishCardCheckpoint(int slot, size_t token_pos, size_t block_idx) {
+    const auto& entry = slots_.at(size_t(slot));
+    const uint64_t cid = CheckpointIdAt(entry, block_idx);
+    if (!kv_pool_->AttachGdpCheckpoint(entry.pool_seq_id, block_idx, cid, opts_.recurrent_checkpoint_bytes)) return;
+    card_ckpt_ = cid;
+    card_only_ = entry.request_id;
+    StoreCheckpointPayload(cid, {}, token_pos, kv_pool_->SequenceBlockNode(entry.pool_seq_id, block_idx));
+    PrepareSpareCheckpoint();  // for the download
+  }
+
   // Returns true when the page table of the slot changed, so a slot that stays open needs a new binding.
   bool ShareWrittenBlocks(SlotEntry& entry, size_t written_tokens) {
     entry.written_tokens = std::max(entry.written_tokens, std::min(written_tokens, entry.token_count));
@@ -744,6 +828,7 @@ class QsaUnifiedKvController {
   size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
     if (!spill_store_) return 0;
     DrainSpillCompletions();
+    FinishCardCheckpoint();
     const PoolClock clk = NowClock();
     return KvSpillWriter{*kv_pool_, *spill_store_, clk, slab_, ckpt_store_}.Proven(max_pages);
   }
@@ -1007,6 +1092,7 @@ class QsaUnifiedKvController {
   std::vector<uint8_t> RemoveCheckpoint(uint64_t cid) {
     const auto it = ckpt_store_.find(cid);
     if (it == ckpt_store_.end()) return {};
+    if (cid == card_ckpt_) DropCardCheckpoint();
     for (auto& [id, other] : ckpt_store_)
       if (other.before == cid) other.before = it->second.before;
     ckpt_lru_.erase(it->second.lru_it);
@@ -1053,10 +1139,41 @@ class QsaUnifiedKvController {
     return victim;
   }
 
+  size_t CheckpointCap() const noexcept {
+    const size_t ckpt_bytes = std::max<size_t>(1, static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
+    return std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
+  }
+
+  // The buffer for a save: the prepared one, else that of an evicted checkpoint, else a new one. In this order the two
+  // spare buffers are never both held once the store is full.
+  std::vector<uint8_t> TakeSpareCheckpoint() {
+    std::vector<uint8_t> payload;
+    if (next_spare_.valid()) {
+      try {
+        payload = next_spare_.get();
+      } catch (const std::bad_alloc&) {  // the resize below tries again, and its caller sees the error
+      }
+    }
+    if (payload.empty()) payload = std::exchange(spare_ckpt_, {});
+    payload.resize(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
+    return payload;
+  }
+
+  // Until the store is full no eviction leaves a buffer, so a helper thread fills one while the next launch runs. A
+  // full store holds one spare buffer too, so the peak stays the same. The destructor of the future waits for the thread.
+  void PrepareSpareCheckpoint() {
+    if (!spare_ckpt_.empty() || next_spare_.valid() || ckpt_store_.size() >= CheckpointCap()) return;
+    try {
+      next_spare_ = std::async(std::launch::async, [bytes = static_cast<size_t>(opts_.recurrent_checkpoint_bytes)] {
+        return std::vector<uint8_t>(bytes);
+      });
+    } catch (const std::system_error&) {  // no thread: the next save makes its own buffer
+    }
+  }
+
   // The store passes its cap only while each older checkpoint is in use. The next save brings it back.
   void StoreCheckpointPayload(uint64_t cid, std::vector<uint8_t> payload, size_t token_pos, uint32_t node) {
-    const size_t ckpt_bytes = std::max<size_t>(1, static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
-    const size_t cap = std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
+    const size_t cap = CheckpointCap();
     ++ckpt_saves_;
     const auto [it, added] = ckpt_store_.try_emplace(cid);
     CkptEntry& entry = it->second;
@@ -1081,6 +1198,7 @@ class QsaUnifiedKvController {
   void SpillEvictedPages(PoolClock clock) {
     const auto enqueued = kv_pool_->DrainEnqueuedSpills();
     try {
+      if (spill_store_) FinishCardCheckpoint();
       if (spill_store_) KvSpillWriter{*kv_pool_, *spill_store_, clock, slab_, ckpt_store_}.EvictedAll(enqueued);
     } catch (...) {
       ReclaimEvictedCheckpoints();
@@ -1384,7 +1502,7 @@ class QsaUnifiedKvController {
   std::vector<SlotEntry> slots_;
 
   struct CkptEntry {
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> data;  // empty only while card_only_ is set, for card_ckpt_
     std::list<uint64_t>::iterator lru_it;
     size_t token_pos = 0;
     uint64_t before = 0;    // the stored checkpoint before it in the same text; 0: none
@@ -1402,6 +1520,9 @@ class QsaUnifiedKvController {
   std::unordered_map<uint64_t, CkptEntry> ckpt_store_;
   std::list<uint64_t> ckpt_lru_;
   std::vector<uint8_t> spare_ckpt_;  // at most one evicted buffer, for the next save
+  std::future<std::vector<uint8_t>> next_spare_;  // a new one, while the store is not full
+  uint64_t card_ckpt_ = 0;  // the stored checkpoint that the card holds too; 0: none
+  std::optional<uint64_t> card_only_;  // the request that saved it, while the store has no bytes of it
 };
 
 }  // namespace crucible

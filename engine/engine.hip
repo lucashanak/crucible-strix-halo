@@ -379,6 +379,7 @@ class Engine {
     while (static_cast<int>(sequences_.size()) < opts.max_slots) {
       AddSequence(ctx_);
     }
+    OpenCardCheckpoint();  // before the pool, which takes the rest of the card
     FitSplitPool(opts);
 
     paged_kv_slab_ = std::make_unique<QsaUnifiedKvSlab>(
@@ -386,7 +387,9 @@ class Engine {
         [this](int slot, uint8_t* host_buf, bool restore, size_t token_pos) -> bool {
           SequenceState& s = *sequences_.at(size_t(slot));
           if (restore) {
-            HIP_OK(hipMemcpy(const_cast<uint8_t*>(s.FixedSlabBase()), host_buf, s.FixedSlabBytes(), hipMemcpyHostToDevice));
+            uint8_t* const slab = const_cast<uint8_t*>(s.FixedSlabBase());
+            if (host_buf) HIP_OK(hipMemcpy(slab, host_buf, s.FixedSlabBytes(), hipMemcpyHostToDevice));
+            else HIP_OK(hipMemcpyAsync(slab, CardCheckpoint(), s.FixedSlabBytes(), hipMemcpyDeviceToDevice, 0));
             s.gdn_lazy = s.gdn_bf16 = s.gdn_bf16_unknown = false;
             return true;
           }
@@ -396,6 +399,8 @@ class Engine {
           const int fold_rows = PendingGdnFoldRowsForCheckpoint(
               s.retained.Fields(), s.hist.size(), token_pos, SpecPendRows(SpecSpanRows()), kKvPageTokens);
           if (fold_rows < 0) return false;
+          // The card's copy is that of the host path below. Rows to fold and BF16 state need work on the host's copy.
+          if (!host_buf && (fold_rows > 0 || s.gdn_bf16)) return false;
           const auto gdn_ptrs = [&]() {
             std::vector<float*> states;
             states.reserve(s.gstate.size());
@@ -409,6 +414,10 @@ class Engine {
             prefill::LaunchGdnMaterialize(gdn_ptrs());
             s.gdn_lazy = false;
           }
+          if (!host_buf) {  // on the null stream: after the launch before it, before the next one
+            HIP_OK(hipMemcpyAsync(CardCheckpoint(), s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToDevice, 0));
+            return true;
+          }
           HIP_OK(hipMemcpy(host_buf, s.FixedSlabBase(), s.FixedSlabBytes(), hipMemcpyDeviceToHost));
           CheckSplit();
           if (was_bf16 && gdn_state_bf16_) {
@@ -418,6 +427,11 @@ class Engine {
           return FoldSequenceSlabPendingGdn(host_buf, s, SequenceState::PendBytes(), fold_rows, was_bf16);
         },
         [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); });
+    if (CardCheckpoint())
+      paged_kv_slab_->SetCardCheckpoint([this](uint8_t* host_buf) {
+        HIP_OK(hipMemcpy(host_buf, CardCheckpoint(), RecurrentCheckpointBytes(), hipMemcpyDeviceToHost));
+        CheckSplit();
+      });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
 
     for (int slot = 0; slot < opts.max_slots; ++slot) {

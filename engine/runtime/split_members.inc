@@ -69,6 +69,10 @@
   void FinishSplitStart();
   // Sizes the paged K/V pool from the card's memory, with all segments allocated at once.
   void FitSplitPool(QsaKvPoolOptions& opts) const;
+  // ckpt=1: room for one recurrent checkpoint on the card, as long as the engine. Null without the key.
+  void OpenCardCheckpoint();
+  uint8_t* CardCheckpoint() const { return card_checkpoint_; }
+  uint8_t* card_checkpoint_ = nullptr;
   void WarmSplitExperts();
   void DrainSplit() noexcept {
     if (split_wake_) split_wake_->Stop();

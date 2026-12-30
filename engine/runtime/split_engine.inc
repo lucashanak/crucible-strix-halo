@@ -205,6 +205,13 @@ void Engine::FinishSplitStart() {
                            kSplitCardReserve, kSplitHostReserve});
 }
 
+void Engine::OpenCardCheckpoint() {
+  if (!split_ || !split_->options().card_checkpoint || card_checkpoint_) return;
+  card_checkpoint_ = Zeros<uint8_t>(RecurrentCheckpointBytes());
+  std::fprintf(stderr, "split: the newest prompt checkpoint stays on the card (%.1f MB)\n",
+               double(RecurrentCheckpointBytes()) / 1e6);
+}
+
 void Engine::FitSplitPool(QsaKvPoolOptions& opts) const {
   if (!split_) return;
   if (!opts.state_dir.empty()) RefuseInSplit("a state disk (--state-dir)");
@@ -307,7 +314,8 @@ bool Engine::CutLaneBatch(const std::vector<PrefillLaneSpan>& spans) {
     if (CanUseFp16PrefillH(span.rows, abl_y_ != nullptr) != h_fp16)
       throw std::logic_error("prefill lane batch: lanes with different residual formats");
     for (int j = 0; j < i; ++j)
-      if (spans[j].stream == span.stream) throw std::logic_error("prefill lane batch: one stream in two lanes");
+      if (spans[j].stream == span.stream && !pf_border_.On())
+        throw std::logic_error("prefill lane batch: one stream in two lanes");
     SelectStream(span.stream);
     if (ActivePassLoop() > 0) throw std::logic_error("prefill lane batch: a looped stream");
     if (!ContextRowsFit((int)Length(), span.rows, sequence_->EffectiveCapacity(0), pf_room_rows_) ||
@@ -412,6 +420,43 @@ std::vector<int> Engine::PrefillLaneBatch(std::vector<PrefillLaneSpan>& spans, c
   auto results = LaneBatchHeads(spans, h_fp16);
   SelectStream(spans.back().stream);
   return results;
+}
+
+bool Engine::CanJoinTail() const {
+  return split_ && split_->options().join_tail && CardCheckpoint() && PrefillLaneBatchLanes() >= 2 && !interleave_check_ &&
+         !NumericsExact() && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_prog_ && prefill::GdnWyWmmaFits() &&
+         !sequence_->gdn_lazy && !sequence_->gdn_bf16 && sequence_->borrowed_gdn_layers.empty();
+}
+
+std::vector<int> Engine::PrefillTail(const PrefillLaneSpan& head, const PrefillLaneSpan& tail,
+                                     std::span<const std::pair<int32_t, int32_t>> pages) {
+  SelectStream(head.stream);
+  if (!CanJoinTail() || head.stream != tail.stream) throw std::logic_error("prompt tail join: not possible here");
+  std::vector<std::pair<const void*, size_t>> parts;
+  for (const auto& span : sequence_->FixedSpans()) parts.emplace_back(span.pointer, span.bytes);
+  pf_border_.Begin(sequence_->FixedSlabBase(), std::move(parts));
+  pf_border_pages_ = pages;
+  try {
+    std::vector<PrefillLaneSpan> spans{head, tail};
+    auto greedy = PrefillLaneBatch(spans);  // ends with a host wait and CheckSplit
+    if (sequence_->gdn_lazy) throw std::logic_error("prompt tail join: a lazy GDN state");
+    pf_border_.End();
+    return greedy;
+  } catch (...) {
+    pf_border_.Cancel();
+    throw;
+  }
+}
+
+void Engine::CaptureBorder(int li) {
+  if (!m_.L[li].attn) {
+    CapturePart(sequence_->gstate.at(li));
+    CapturePart(sequence_->ghist.at(li));
+    CapturePart(sequence_->gpend.at(li));
+    return;
+  }
+  for (const auto& [own, shared] : pf_border_pages_)
+    paged_kv_slab_->CopyLayerPage(QsaUnifiedKvSlab::TrunkQsaIndex(li), own, shared);
 }
 
 // The heads of a lane batch and its host wait. Returns the greedy IDs.

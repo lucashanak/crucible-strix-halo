@@ -67,6 +67,9 @@ inline constexpr auto kFile="trunk.safetensors";
 inline constexpr auto kIndex="trunk.safetensors.index.json";
 inline constexpr auto kCalibration="231b1dfbfd4d50cd630a5c76d13643d15b10df9e0bbfce1cabe7eab16b5d0761";
 inline constexpr auto kIndexHash="9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c";
+// SHA-256 of the four shards that a trunk was made from. A fine-tune with the layout of the official checkpoint has the same
+// index and params, but other shards. Its trunk names them, and they never mix with the trunk of another checkpoint.
+using ShardHashes = std::array<std::string, 4>;
 inline constexpr const char* const kShardHash[]={
     "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
     "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
@@ -88,12 +91,34 @@ inline void VerifyBaseIndex(const std::string& root) {
   ValidateParams(ReadText(root+"/params.json"));
   Require(ShardDigest(root+"/consolidated.safetensors.index.json")==kIndexHash,"trunk base index mismatch");
 }
-inline void VerifyBase(const std::string& root) {
+inline ShardHashes OfficialShards() { return {kShardHash[0],kShardHash[1],kShardHash[2],kShardHash[3]}; }
+inline ShardHashes HashShards(const std::string& root) {
   VerifyBaseIndex(root);
   std::array<std::future<std::string>, 4> jobs;
   for (int i=0;i<4;++i)
     jobs[i]=std::async(std::launch::async,[path=root+"/"+Shard(i)] { return ShardDigest(path); });
-  for (int i=0;i<4;++i) Require(jobs[i].get()==kShardHash[i],"trunk base shard mismatch");
+  ShardHashes out;
+  for (int i=0;i<4;++i) out[i]=jobs[i].get();
+  return out;
+}
+inline void VerifyBase(const std::string& root, const ShardHashes& shards) {
+  Require(HashShards(root)==shards,"trunk base shard mismatch");
+}
+// The four hashes as one line, for the files between the encoder and the packer.
+inline std::string JoinShards(const ShardHashes& shards) {
+  return shards[0]+" "+shards[1]+" "+shards[2]+" "+shards[3];
+}
+inline bool IsSha256(std::string_view s) {
+  return s.size()==64 && s.find_first_not_of("0123456789abcdef")==std::string_view::npos;
+}
+inline ShardHashes SplitShards(const std::string& line) {
+  Require(line.size()==4*65-1,"wrong shard hash list");
+  ShardHashes out;
+  for (size_t i=0;i<4;++i) {
+    out[i]=line.substr(i*65,64);
+    Require(IsSha256(out[i]) && (i==3 || line[i*65+64]==' '),"wrong shard hash list");
+  }
+  return out;
 }
 
 enum class NativePrefill : uint8_t {
@@ -274,13 +299,13 @@ struct Pack {
   }
 
   // Version 1 fixes the schedule, contraction order, provenance and canonical JSON serialization.
-  std::string IndexJson(const std::string& digest) const {
+  std::string IndexJson(const std::string& digest, const ShardHashes& shards=OfficialShards()) const {
     std::ostringstream out;
     out<<R"({"crucible_trunk":{"format":"nemochonk.exl3.mul1","version":1,"policy":"full-k54)"
        <<R"(","base_revision":"9cd610c3f4de49ebdaed5ca745acee74757713d6")"
        <<R"(,"params_sha256":"71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297")"
        <<R"(,"index_sha256":")"<<kIndexHash<<R"(","shards_sha256":[)";
-    for (int i=0;i<4;++i) out<<(i?",":"")<<'"'<<kShardHash[i]<<'"';
+    for (int i=0;i<4;++i) out<<(i?",":"")<<'"'<<shards[i]<<'"';
     out<<R"(],"payload_sha256":")"<<digest<<R"(","calibration_sha256":")"<<kCalibration
        <<R"(","encoder_revision":"45399f95fad59cff1c21169be83aa292cbcaf243","seed":463)"
        <<R"(,"sigma_reg":0.3,"beam":64,"out_scales":true,"matrices":[)";
@@ -386,16 +411,27 @@ struct Pack {
     crew.Join();
   }
 
-  // Only the file digest is variable. Compare the entire canonical index, including every source,
-  // before using any payload data. Allocation sizes and all file offsets come from Schedule().
-  std::string ValidateIndex(const std::string& index) const {
+  struct Binding { std::string digest; ShardHashes shards; };
+  // Only the file digest and the shard hashes are variable. Compare the entire canonical index, including every source,
+  // before using any payload data. Allocation sizes and all file offsets come from Schedule(). The caller compares the
+  // shards of the checkpoint with the result.
+  Binding ValidateIndex(const std::string& index) const {
     constexpr std::string_view tag = R"("payload_sha256":")";
     const auto pos=index.find(tag);
     Require(pos!=std::string::npos,"missing trunk payload digest");
     auto digest=index.substr(pos+tag.size(),64);
-    Require(digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==std::string::npos &&
-            index==IndexJson(digest),"trunk provenance or schedule mismatch");
-    return digest;
+    constexpr std::string_view shard_tag = R"("shards_sha256":[)";
+    const auto at=index.find(shard_tag);
+    Require(at!=std::string::npos,"missing trunk shard digests");
+    ShardHashes shards;
+    for (size_t i=0;i<4;++i) {
+      const size_t start=at+shard_tag.size()+i*67+1;
+      Require(start+64<=index.size(),"trunk provenance or schedule mismatch");
+      shards[i]=index.substr(start,64);
+      Require(IsSha256(shards[i]),"trunk provenance or schedule mismatch");
+    }
+    Require(IsSha256(digest) && index==IndexJson(digest,shards),"trunk provenance or schedule mismatch");
+    return {digest,shards};
   }
 };
 }  // namespace crucible::nemochonk::trunk

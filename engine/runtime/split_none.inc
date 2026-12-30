@@ -8,6 +8,8 @@
   static void CheckSplitGrids() {}
   static void FinishSplitStart() {}
   static void FitSplitPool(const QsaKvPoolOptions&) {}
+  static void OpenCardCheckpoint() {}
+  static uint8_t* CardCheckpoint() { return nullptr; }
   static void WarmSplitExperts() {}
   static void DrainSplit() noexcept {}
   static void CheckSplit() {}

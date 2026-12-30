@@ -133,6 +133,27 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
     ++restore_gdn_calls;
   }
 
+  // One checkpoint on the card of the two-device split (CRUCIBLE_SPLIT ckpt=1).
+  bool HasCardCheckpoint() const noexcept override { return card_room; }
+  bool SaveCardCheckpoint(int slot, size_t) override {
+    if (refuse_card_save) return false;
+    card_gdn = slot_gdn_.at(size_t(slot));
+    return true;
+  }
+  void DownloadCardCheckpoint(uint8_t* dst_host) override {
+    std::memcpy(dst_host, card_gdn.data(), gdn_bytes_ / 2);
+    if (fail_card_download) throw std::runtime_error("checkpoint download failed");
+    std::memcpy(dst_host, card_gdn.data(), gdn_bytes_);
+    ++card_downloads;
+  }
+  void RestoreCardCheckpoint(int slot) override {
+    slot_gdn_.at(size_t(slot)) = card_gdn;
+    ++card_restores;
+  }
+  bool card_room = false, refuse_card_save = false, fail_card_download = false;
+  int card_downloads = 0, card_restores = 0;
+  std::vector<uint8_t> card_gdn;
+
   bool CopyRecurrentState(int dst_slot, int src_slot) override {
     if (fail_state_copy) throw std::runtime_error("state copy failed");
     if (refuse_state_copy) return false;

@@ -507,7 +507,7 @@ endfunction()
 add_executable(hy4flash_inspect EXCLUDE_FROM_ALL engine/cli/hy4flash_inspect.cc)
 target_compile_options(hy4flash_inspect PRIVATE -O2)
 target_link_libraries(hy4flash_inspect PRIVATE Threads::Threads)
-foreach(case schema weights forward)
+foreach(case schema weights forward upload)
   add_executable(hy4flash_${case}_test tests/hy4flash/${case}_test.cc)
   target_compile_options(hy4flash_${case}_test PRIVATE -O2 -UNDEBUG)
   target_link_libraries(hy4flash_${case}_test PRIVATE Threads::Threads)
@@ -519,6 +519,7 @@ target_link_libraries(pr0_contracts_test PRIVATE Threads::Threads)
 target_compile_options(pr0_contracts_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME hy4flash_pr0_contracts_test COMMAND pr0_contracts_test "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json")
 add_test(NAME hy4flash_weights COMMAND hy4flash_weights_test)
+add_test(NAME hy4flash_upload COMMAND hy4flash_upload_test)
 add_test(NAME hy4flash_forward COMMAND hy4flash_forward_test)
 set_tests_properties(hy4flash_forward PROPERTIES ENVIRONMENT "CRUCIBLE_EXACT=1")
 add_hip_tu_in(hy4flash_parity_obj tests/hy4flash/parity.hip HY4FLASH_PARITY_OBJ
@@ -1349,8 +1350,8 @@ foreach(tool IN ITEMS capture encode)
   add_custom_command(OUTPUT "${bin}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
     COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-            "${trunk_obj}" ${NEMO_SPLIT_OBJS} ${CRUCIBLE_LINK_RPATH} -L${ROCM_PATH}/lib -lrocsolver -lrocblas -pthread -o "${bin}"
-    DEPENDS "${trunk_obj}" ${NEMO_SPLIT_OBJS} VERBATIM)
+            "${trunk_obj}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} ${CRUCIBLE_LINK_RPATH} -L${ROCM_PATH}/lib -lrocsolver -lrocblas -pthread -o "${bin}"
+    DEPENDS "${trunk_obj}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} VERBATIM)
   add_custom_target(${name} DEPENDS "${bin}")
 endforeach()
 # The scalar HIP operators above are parity controls. Only the fused TU and DFlash2 TU run in the plugin.

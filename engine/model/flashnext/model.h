@@ -1082,7 +1082,7 @@ class Loader {
       for (const auto& s : shards) {
         size_t b;
         const uint8_t* src = Src(s, &b);
-        tasks_.push_back({b, d + off, src, nullptr});
+        tasks_.push_back({b, d + off, src, nullptr, {s}});
         off += b;
       }
       if (e.is_fp8) e.fp8_table = d;
@@ -1120,7 +1120,7 @@ class Loader {
     for (const auto& s : shards) {
       size_t b;
       const uint8_t* src = Src(s, &b);
-      tasks_.push_back({b, d + off, src, nullptr});
+      tasks_.push_back({b, d + off, src, nullptr, {s}});
       off += b;
     }
     e.table = reinterpret_cast<uint16_t*>(d);

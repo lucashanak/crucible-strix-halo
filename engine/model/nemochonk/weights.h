@@ -1126,7 +1126,11 @@ class Weights {
                 const std::string& trunk_dir, fast::Catalog catalog, const fast::Trace& trace) {
     trunk::VerifyBaseIndex(root);
     fast::Source source(root,load_.mirror,std::move(catalog),"NemoChonk");
-    source.Verify(load_.receipt,trunk::kShardHash);
+    // The trunk says which shards it belongs to. Without one only the official shards are known.
+    const auto shards=trunk_dir.empty() ? trunk::OfficialShards()
+                                        : trunk::Pack().ValidateIndex(ReadText(trunk_dir+"/"+trunk::kIndex)).shards;
+    const std::array<const char*,4> pinned{shards[0].c_str(),shards[1].c_str(),shards[2].c_str(),shards[3].c_str()};
+    source.Verify(load_.receipt,pinned);
     trace("shards bound to the checkpoint");
     const auto drop=[](Layout& layout, const std::string& key) {
       layout.at(key+".weight").resident=false;

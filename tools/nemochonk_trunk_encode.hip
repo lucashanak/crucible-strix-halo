@@ -1,3 +1,4 @@
+// Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
 // SPDX-License-Identifier: Apache-2.0
 // Offline full-k54 EXL3 mul1 encoder (beam=64, sigma_reg=0.30). See NOTICE.
 #include "../engine/gfx1151/runtime_memory_policy.h"
@@ -165,13 +166,15 @@ std::vector<uint32_t> Seeds(const std::vector<Matrix>& schedule) {
 }
 
 void RunFullK54(const std::string& root, const fs::path& capture, const fs::path& out_root, bool pilot,
-                double sigma_reg, bool run_control) {
+                double sigma_reg, bool run_control, bool derived) {
   const std::string raw_marker = ReadText(capture / "complete");
   const std::string pilot_marker = std::string(kCalibration) + ":pilot";
   const bool valid_marker = raw_marker == kCalibration || (pilot && raw_marker == pilot_marker);
   Require(valid_marker, "full-k54 requires canonical calibration capture digest");
   const std::string cal_sha(kCalibration);
-  VerifyBase(root);
+  // A fine-tune must have the layout of the official checkpoint. The packer writes its shard hashes into the trunk index.
+  const auto shards = HashShards(root);
+  Require(derived || shards == OfficialShards(), "not the official shards; a fine-tune needs --derived");
   const int train_rows = kTrain;
   Blas blas;
   st::Checkpoint ck(root, "consolidated.safetensors.index.json");
@@ -180,7 +183,7 @@ void RunFullK54(const std::string& root, const fs::path& capture, const fs::path
   auto seeds = Seeds(schedule);
   const fs::path raw4 = out_root.empty() ? fs::path{} : out_root / "raw4";
   const fs::path raw5 = out_root.empty() ? fs::path{} : out_root / "raw5";
-  const std::string prov_expected = cal_sha + ":full-k54:64:0.3";
+  const std::string prov_expected = cal_sha + ":full-k54:64:0.3" + (derived ? ":" + JoinShards(shards) : "");
   if (!out_root.empty()) {
     fs::create_directories(raw4);
     fs::create_directories(raw5);
@@ -238,6 +241,8 @@ void RunFullK54(const std::string& root, const fs::path& capture, const fs::path
     std::printf("full-k54 sigma_reg=%g total_ldl=%.12g total_s=%.2f\n", sigma_reg, ldl, seconds);
   }
   if (!out_root.empty() && !pilot) {
+    const std::string line = JoinShards(shards);
+    WriteFile(out_root / "base_shards", line.data(), line.size());
     const std::string m4 = cal_sha + ":4:64:full-k54:0.3";
     const std::string m5 = cal_sha + ":5:64:full-k54:0.3";
     WriteFile(raw4 / "complete", m4.data(), m4.size());
@@ -258,9 +263,9 @@ int main(int argc, char** argv) try {
     return 0;
   }
   Require(argc >= 4,
-          "usage: nemochonk_trunk_encode --self-test | CHECKPOINT CAPTURE --pilot|OUT [--sigma-reg 0.3] [--no-control]");
+          "usage: nemochonk_trunk_encode --self-test | CHECKPOINT CAPTURE --pilot|OUT [--sigma-reg 0.3] [--no-control] [--derived]");
   double sigma_reg = 0.3;
-  bool run_control = true;
+  bool run_control = true, derived = false;
   for (int i = 4; i < argc; ++i) {
     std::string_view arg = argv[i];
     if (arg == "--sigma-reg") {
@@ -269,6 +274,8 @@ int main(int argc, char** argv) try {
       Require(std::abs(sigma_reg - 0.3) < 1e-9, "full-k54 provenance fixes sigma_reg=0.3");
     } else if (arg == "--no-control") {
       run_control = false;
+    } else if (arg == "--derived") {
+      derived = true;
     } else {
       throw std::invalid_argument("unknown argument");
     }
@@ -276,7 +283,7 @@ int main(int argc, char** argv) try {
   const std::string_view out_arg = argv[3];
   const bool pilot = out_arg == "--pilot";
   Require(pilot || !out_arg.starts_with("--"), "OUT must be a directory path or --pilot");
-  RunFullK54(argv[1], argv[2], pilot ? fs::path{} : fs::path(out_arg), pilot, sigma_reg, run_control);
+  RunFullK54(argv[1], argv[2], pilot ? fs::path{} : fs::path(out_arg), pilot, sigma_reg, run_control, derived);
 } catch (const std::exception& e) {
   std::fprintf(stderr, "encode: %s\n", e.what());
   return 1;

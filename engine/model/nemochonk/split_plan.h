@@ -345,6 +345,12 @@ class ExpertPlacement {
   std::array<HotMask, kMoe> hot_stored_{};
 };
 
+// Prompt states that stay on the card (Network::SaveCardState): one from the prompt and one from the end of a turn.
+inline constexpr int kSplitCardStates = 2;
+// The recurrent state with its anchor, then room for the K/V rows of one page. The backend compares both with the store's.
+inline constexpr std::uint64_t kSplitStateBytes = 31'666'176, kSplitTailBytes = 411'904;
+inline constexpr std::uint64_t kSplitCardStateBytes = kSplitStateBytes + kSplitTailBytes;
+
 // Segments of the K/V pool that all slots of a session share. `one`: a full context. `least`: the pool that must fit, not
 // below `one` and not above `room`. `cold`: extra segments for cold pages. `room`: what the card can hold.
 constexpr std::uint32_t SplitPoolSegments(std::uint32_t one, std::uint32_t least, int slots, std::uint64_t cold,
@@ -374,6 +380,8 @@ inline std::vector<std::string> NanoKeyRefusals(const split::Options& o) {
   refuse(o.wide, "CRUCIBLE_SPLIT wide=1 (Flash-Next only)");
   refuse(o.sched, "CRUCIBLE_SPLIT sched= (Flash-Next only)");
   refuse(o.dlanes > 1, "CRUCIBLE_SPLIT dlanes=2 (Flash-Next only)");
+  refuse(o.card_checkpoint, "CRUCIBLE_SPLIT ckpt=1 (Flash-Next only)");
+  refuse(o.join_tail, "CRUCIBLE_SPLIT join=1 (Flash-Next only)");
   refuse(o.wake, "CRUCIBLE_SPLIT wake=1 (Flash-Next only)");
   return out;
 }

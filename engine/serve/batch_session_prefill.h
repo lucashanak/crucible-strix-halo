@@ -109,6 +109,10 @@ std::vector<BatchEvent> BatchSession<E>::PrefillOnDevice(uint64_t id, PrefillBet
   const int rows = launch.rows, replay = state.replay;
   const bool bulk = launch.bulk, final = state.cursor + rows == ids.size();
   BindRoute(state, state.PromptPhase(state.cursor));
+  if (!between)
+    if (auto tail = TailLaunch(state, launch))
+      if (const auto pages = kv_pool_->BeginCardCapture(state.slot, state.cursor + size_t(rows)))
+        return RunWithTail(state, launch, *tail, *pages);
   // The images that this chunk reads get their encoder slices first, one slice per command, so peers decode
   // between them; the embeddings of images behind the cursor are freed after the chunk.
   if constexpr (requires { engine_.VisionSlicesBefore(engine_.ActiveSequence(), size_t{0}); })
@@ -152,6 +156,64 @@ std::vector<BatchEvent> BatchSession<E>::PrefillOnDevice(uint64_t id, PrefillBet
     return {};
   }
   return FinishLaunch(state, launch, output.back(), start, send);
+}
+
+// join=1 of the two-device split: the launch after `launch`, when both may run as the two lanes of one: `launch` ends at a
+// page boundary that keeps a checkpoint, and the rest of the prompt fits in one more bulk launch.
+template <class E>
+std::optional<typename BatchSession<E>::LaunchPlan> BatchSession<E>::TailLaunch(Request& state, const LaunchPlan& launch) {
+  if constexpr (requires { engine_.CanJoinTail(); }) {
+    const size_t start = state.cursor, border = start + size_t(launch.rows), length = state.options.ids.size();
+    const auto lane = [&](const LaunchPlan& plan) {
+      return plan.bulk && !plan.joined && !plan.pre && !plan.pre_cut && plan.rows > kMaxRows &&
+             plan.rows <= EngineLaneRows(engine_);
+    };
+    if (!kv_pool_ || cache_.checkpoint_save || cache_.capture || cache_.pd_export || !lane(launch) || border >= length ||
+        border % kKvPageTokens || length % kKvPageTokens == 0 || state.options.cache_control != "auto" ||
+        !LaneBatchReady(state) || state.PromptPhase(start) != state.PromptPhase(border) || !engine_.CanJoinTail())
+      return std::nullopt;
+    state.cursor = border;
+    LaunchPlan tail = PlanLaunch(state, true);
+    state.cursor = start;
+    if (lane(tail) && border + size_t(tail.rows) == length) return tail;
+  }
+  return std::nullopt;
+}
+
+// Runs both launches as one and does what PrefillOnDevice does after each of them, in the same order. Only the MTP
+// warm-up of the first one waits for the prompt end.
+template <class E>
+std::vector<BatchEvent> BatchSession<E>::RunWithTail(Request& state, LaunchPlan& launch, LaunchPlan& tail,
+                                                     const std::vector<std::pair<int32_t, int32_t>>& pages) {
+  if constexpr (requires { engine_.CanJoinTail(); }) {
+    const double start = Clock();
+    const size_t border = state.cursor + size_t(launch.rows);
+    const auto span = [&](size_t at, int rows, bool predict) {
+      typename E::PrefillLaneSpan lane;
+      lane.stream = state.slot;
+      lane.tokens = state.options.ids.data() + at;
+      lane.rows = rows;
+      lane.predict = predict;
+      lane.keep = !state.spec ? rows : spec_.stacks ? spec_.stacks(state.id, at, rows) : 0;
+      return lane;
+    };
+    PrepareLaunch(state, launch);
+    std::vector<int> greedy;
+    {
+      crucible::ScopedHeadScreenHint prompt_hs(engine_, PromptHint(state, true));
+      greedy = engine_.PrefillTail(span(state.cursor, launch.rows, false), span(border, tail.rows, true), pages);
+    }
+    if (greedy.size() != 2) throw std::runtime_error("engine returned wrong prefill_batch width");
+    if (state.spec) prompt_ends_.push_back(PromptEnd{state.id, state.cursor, launch.rows, true, -1, 0, true});
+    state.cursor = border;
+    kv_pool_->CanonicalizeCompleted(state.slot, border);
+    kv_pool_->EndCardCapture(state.slot, border);
+    KeepForkOutputs(state, greedy[1], 1);
+    KeepPromptOutputs(state, greedy[1], 1);
+    const int token = Sample(state, greedy[1], 1, state.SavedLogits());
+    return FinishLane({state.id, tail}, EngineLaneRows(engine_), token, start, 0);
+  }
+  return {};
 }
 
 // Header point: a cold request takes the shared header from the slot that holds it, before its first launch.
@@ -248,7 +310,7 @@ void BatchSession<E>::KeepPagedPrompt(const Request& state, bool checkpoint) {
   if (!kv_pool_) return;
   kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
   if (checkpoint && state.cursor > 0 && state.cursor % kKvPageTokens == 0)
-    kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
+    kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor, /*before_first_token=*/true);
 }
 
 // The save points at the end of a chunk that is not the prompt's last.
@@ -599,11 +661,12 @@ void BatchSession<E>::SettlePromptInsideDevice(int min_decoders) {
     if (state.spec) {
       BindRoute(state, state.PromptPhase(end.start));
       // A long prompt from a lane batch, and its tail, warm up as they do alone.
-      const bool skip = skip_batch_warm && end.start == state.cached && size_t(end.rows) <= kPrefillBatchShortPromptRows;
+      const bool skip = !end.more && skip_batch_warm && end.start == state.cached &&
+                        size_t(end.rows) <= kPrefillBatchShortPromptRows;
       if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip);
       else spec_.chunk(end.id, end.start, end.rows, end.bulk);
     }
-    FinishPrompt(state, end.token);
+    if (!end.more) FinishPrompt(state, end.token);
     state.prefill += Clock() - start;
   }
 }

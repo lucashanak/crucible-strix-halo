@@ -89,6 +89,7 @@ inline void Network::InitSplit(const SplitLoad& split) {
   split_pause_stash_.Allocate(size_t(PassRows())*row);
   const auto& options=split.runtime->options();
   SetSplitDecode(ParseDraftPolicy(options.draft),options.order);
+  card_state_places_=options.card_states ? kSplitCardStates : 0;
   // The load plan of the card (SplitWeightNeeds) has one line for these two.
   static_assert(kernels::screen::kBytes+kTileWords*sizeof(uint16_t)<=kNetworkTables);
 }

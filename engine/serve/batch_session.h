@@ -234,8 +234,11 @@ class BatchSession {
   // checkpoint. The serve loop calls it after each command's events; every command calls it first.
   void SettlePromptInsideDevice(int min_decoders = 0);
   void SettlePrompt() {
-    if (prompt_ends_.empty()) return;
-    DeviceUpdate([&] { SettlePromptInsideDevice(); });
+    if (prompt_ends_.empty() && !CardCheckpointDue()) return;
+    DeviceUpdate([&] {
+      SettlePromptInsideDevice();
+      if (CardCheckpointDue()) kv_pool_->FinishCardCheckpoint();
+    });
   }
   // The serve loop's call after a command's boundary: the text of a failed prompt end (the session is then poisoned),
   // which the loop sends as an error event.
@@ -397,7 +400,15 @@ class BatchSession {
   }
   // A published first token whose prompt end waits for SettlePrompt; `start`: the final chunk's first row.
   // `batch_offset` >= 0 marks a span from PrefillBatch whose trunk stacks stay in PrefillH(R) at `batch_offset`.
-  struct PromptEnd { uint64_t id; size_t start; int rows; bool bulk; int token; int batch_offset = -1; };
+  // A checkpoint that only the card holds goes to the host once its request has its first token or is gone.
+  bool CardCheckpointDue() const {
+    if (!kv_pool_ || poisoned_) return false;
+    const auto owner = kv_pool_->CardOnlyCheckpoint();
+    if (!owner) return false;
+    const auto request = active_.find(*owner);
+    return request == active_.end() || request->second->last >= 0;
+  }
+  struct PromptEnd { uint64_t id; size_t start; int rows; bool bulk; int token; int batch_offset = -1; bool more = false; };  // more: the prompt goes on
   void FinishPrompt(Request& state, int token) {
     if (state.spec) spec_.first(state.id, token);
     // The prompt end: a next prompt that leaves this request's output (a token split, dropped reasoning, a retry)
@@ -724,6 +735,9 @@ class BatchSession {
   std::vector<BatchEvent> RunLaneBatch(std::vector<LaneEntry>& entries, const std::vector<uint64_t>& decoders, int every,
                                        const PartSink& part);
   std::vector<BatchEvent> FinishLane(const LaneEntry& entry, int offset, int token, double start, int decoders);
+  std::optional<LaunchPlan> TailLaunch(Request& state, const LaunchPlan& launch);
+  std::vector<BatchEvent> RunWithTail(Request& state, LaunchPlan& launch, LaunchPlan& tail,
+                                      const std::vector<std::pair<int32_t, int32_t>>& pages);
   void AdvancePrompt(Request& state, int rows, bool checkpoint);
   void KeepPagedPrompt(const Request& state, bool checkpoint);
   void SaveChunkEnd(Request& state, const LaunchPlan& launch, double start);

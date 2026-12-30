@@ -11,17 +11,20 @@
 | Prompt of 249,761 tokens, first token | 38.6 s | not measured |
 | Eight users, all together, with their prompts | 290 to 292 tok/s | 127 to 129 tok/s |
 | Eight users, median first token | 2.2 s | 6.4 to 7.4 s |
+| Follow-up turn, 1,300 to 2,150 new tokens, first token (Dec 30) | 0.43 s | 1.48 s |
 | Server ready, weights not in the page cache | 8.9 s | 24.6 s |
 
 The rows for users are from v0.62.0, the other rows from builds on v0.61.0.
 
-**New:** Mistral 5 Nano takes images: start it with `--vision`. The integrated GPU encodes them, so the card needs only 12 MiB more. A photo got its first token after 4.6 s, a second question about it after 0.2 s. While an image is encoded, other users wait. [Numbers and limits](docs/SPLIT.md#images).
+**New on Dec 30:** follow-up turns start 12 % sooner with Mistral and 17 % sooner with Flash-Next (`ckpt=1,join=1`), with the same answers. [Numbers and cost](docs/SPLIT.md#follow-up-turns).
+
+**Images:** Mistral 5 Nano takes images: start it with `--vision`. The integrated GPU encodes them, so the card needs only 12 MiB more. A photo got its first token after 4.6 s, a second question about it after 0.2 s. While an image is encoded, other users wait. [Numbers and limits](docs/SPLIT.md#images).
 
 **Prompt lanes:** `nlanes=2` reads long Mistral prompts in two lanes, one on each GPU in turn. Reading takes 16 to 24 % less time and the tokens stay the same. It has no effect while another user decodes. [Numbers](docs/SPLIT.md#prompt-lanes).
 
 The numbers come from my own prompts, so do not compare them with the tables below. [Details](docs/SPLIT.md#measured).
 
-**Settings:** `CRUCIBLE_SPLIT` turns the split on. I use `1,order=4,hot=FILE,nlanes=2,copies=own` for Mistral and `1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1` for Swift. `CRUCIBLE_NEMO_LOAD` and `CRUCIBLE_FN_LOAD` turn on a faster load. [All settings](docs/SPLIT.md#crucible_split).
+**Settings:** `CRUCIBLE_SPLIT` turns the split on. I use `1,order=4,hot=FILE,nlanes=2,copies=own` for Mistral and `1,chunks=3,copies=own,dlanes=2,dlaneusers=6,wake=1,ckpt=1,join=1` for Swift. `CRUCIBLE_NEMO_LOAD` and `CRUCIBLE_FN_LOAD` turn on a faster load. [All settings](docs/SPLIT.md#crucible_split).
 
 **Build and start** (short form, [complete commands](docs/SPLIT.md#build)):
 

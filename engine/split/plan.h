@@ -29,10 +29,13 @@ struct Options {
   bool own_copies = false;           // copies=own: each bulk stream takes its copy engine before the dense stream asks for one
   bool wide = false;                 // wide=1: a prompt keeps launches of all lanes beside running decoders (Flash-Next)
   int nlanes = 1;                    // prompt lanes of Nano, 1..2 (nemochonk/prompt_lanes.h). Not with chunks above 1
+  bool card_states = true;           // cardstates=0: Nano saves prompt states to host memory at once and restores them from there
   int dlanes = 1;                    // decode lanes, 1..2 (Flash-Next, runtime/decode_lanes.h): 2 needs a second slot
   int dlane_users = 6;               // dlaneusers=N, 1..8: a decode pass with more users runs as one. Needs dlanes=2
   bool wake = false;                 // wake=1: a small launch keeps the experts' device awake during the drafts (Flash-Next)
   std::string dlane_test;            // dlanetest=FILE: a test turns the lanes on and off between passes (runtime/decode_lane_page.h)
+  bool card_checkpoint = false;      // ckpt=1: the newest prompt checkpoint stays on the card, its host copy follows the first token (Flash-Next)
+  bool join_tail = false;            // join=1: a prompt's last two launches run as two lanes of one (Flash-Next). Needs ckpt=1
   std::string draft;                 // draft policy of the model (Nano: ParseDraftPolicy). Empty: that of one device
   std::string trace;                 // file for the wait time of each receive; empty: off
 };
@@ -41,9 +44,11 @@ struct Options {
 //                = "1"[,key...]         -> kTwoGpu
 //                = "loopback"[,key...]  -> kLoopback: both sides on device 0
 // keys: serial | local=N | chunks=N | timeout=MS | order=N | sched=N | hot=FILE | hotrows=N | queues=own | copies=own |
-//       wide=N | nlanes=N | dlanes=N | dlaneusers=N | dlanetest=FILE | wake=N | draft=POLICY | trace=PATH
+//       wide=N | nlanes=N | cardstates=N | dlanes=N | dlaneusers=N | dlanetest=FILE | wake=N | ckpt=N | join=N |
+//       draft=POLICY | trace=PATH
 //       (trace must be last; its PATH may hold commas, the FILE of hot may not; hotrows needs hot;
-//       dlaneusers and dlanetest need dlanes=2; nlanes=2 needs chunks=1)
+//       dlaneusers and dlanetest need dlanes=2; nlanes=2 needs chunks=1;
+//       join=1 needs ckpt=1)
 // Anything else throws std::invalid_argument with the accepted forms.
 Options ParseOptions(const char* text);
 
@@ -105,7 +110,7 @@ inline Options ParseOptions(const char* text) {
     throw std::invalid_argument("CRUCIBLE_SPLIT='" + std::string(all) + "': " + why +
                                 ". Accepted: 0, or 1 or loopback, then any of ,serial ,local=N (0 or more) ,chunks=N (1..4) "
                                 ",timeout=MS (100..600000) ,order=N (0..4) ,sched=N (0..3) ,hot=FILE ,hotrows=N (2..16) "
-                                ",queues=own ,copies=own ,wide=N (0..1) ,nlanes=N (1..2) ,dlanes=N (1..2) ,dlaneusers=N (1..8) ,dlanetest=FILE ,wake=N (0..1) ,draft=POLICY ,trace=PATH (last)");
+                                ",queues=own ,copies=own ,wide=N (0..1) ,nlanes=N (1..2) ,cardstates=N (0..1) ,dlanes=N (1..2) ,dlaneusers=N (1..8) ,dlanetest=FILE ,wake=N (0..1) ,ckpt=N (0..1) ,join=N (0..1) ,draft=POLICY ,trace=PATH (last)");
   };
   std::string_view rest = all;
   const auto word = [&] {
@@ -161,9 +166,12 @@ inline Options ParseOptions(const char* text) {
     }
     else if (key == "wide") o.wide = number(0, 1) != 0;
     else if (key == "nlanes") o.nlanes = static_cast<int>(number(1, 2));
+    else if (key == "cardstates") o.card_states = number(0, 1) != 0;
     else if (key == "dlanes") o.dlanes = static_cast<int>(number(1, 2));
     else if (key == "dlaneusers") o.dlane_users = static_cast<int>(number(1, 8));
     else if (key == "wake") o.wake = number(0, 1) != 0;
+    else if (key == "ckpt") o.card_checkpoint = number(0, 1) != 0;
+    else if (key == "join") o.join_tail = number(0, 1) != 0;
     else if (key == "dlanetest") {
       o.dlane_test = equals == item.npos ? std::string_view() : item.substr(equals + 1);
       if (o.dlane_test.empty()) refuse("dlanetest needs a file");
@@ -178,6 +186,7 @@ inline Options ParseOptions(const char* text) {
   if (o.nlanes > 1 && o.chunks > 1) refuse("nlanes=2 does not go with chunks above 1");
   if (o.dlanes < 2 && std::find(seen.begin(), seen.end(), "dlaneusers") != seen.end()) refuse("dlaneusers needs dlanes=2");
   if (o.dlanes < 2 && !o.dlane_test.empty()) refuse("dlanetest needs dlanes=2");
+  if (o.join_tail && !o.card_checkpoint) refuse("join=1 needs ckpt=1");
   return o;
 }
 

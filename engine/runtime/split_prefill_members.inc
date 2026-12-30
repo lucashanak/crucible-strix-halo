@@ -52,6 +52,14 @@
   // i * PrefillLaneRows() of the launch (CopyPrefillStacks) and its logits in row i. Returns the greedy ID of each span
   // with predict that did not end, else -1.
   std::vector<int> PrefillLaneBatch(std::vector<PrefillLaneSpan>& spans, const PrefillBetween* between = nullptr);
+  // join=1: whether the selected stream may run the launch up to its last page boundary and the launch after it as one,
+  // with the bits of two. Two launches make a lazy GDN state plain in between, which rounds; the WY scan has none.
+  bool CanJoinTail() const;
+  // That launch: head in lane 0, tail in lane 1, one stream. The state between them goes to the card's checkpoint. pages:
+  // QsaUnifiedKvController::BeginCardCapture. After a launch of its own the head would read these blocks from the shared
+  // pages, whose K/V can come from a decode pass, so the tail gets those bits here too. Returns as PrefillLaneBatch.
+  std::vector<int> PrefillTail(const PrefillLaneSpan& head, const PrefillLaneSpan& tail,
+                               std::span<const std::pair<int32_t, int32_t>> pages);
   // wide=1: a prompt's launch has all lanes also when decode passes run between its layers.
   bool PrefillWideLaunches() const { return SplitActive() && split_->options().wide; }
   // The most conversations of a lane batch; 0: this engine runs none.
@@ -66,6 +74,15 @@
   bool CutLaneBatch(const std::vector<PrefillLaneSpan>& spans);
   void UploadLaneBatch(const std::vector<PrefillLaneSpan>& spans);
   std::vector<int> LaneBatchHeads(const std::vector<PrefillLaneSpan>& spans, bool h_fp16);
+
+  // After the attention half of layer li in lane 0: its state, or its K/V of the blocks that the tree has already.
+  void CaptureBorder(int li);
+  void CapturePart(const void* source) {
+    const auto copy = pf_border_.Take(source);
+    HIP_OK(hipMemcpyAsync(CardCheckpoint() + copy.offset, source, copy.bytes, hipMemcpyDeviceToDevice, 0));
+  }
+  crucible::BorderCapture pf_border_;  // on only inside PrefillTail
+  std::span<const std::pair<int32_t, int32_t>> pf_border_pages_;
 
   // Selects the conversation of a lane in a lane batch; else every lane holds rows of the active sequence.
   // Returns the position of the lane's first row. pos0: the position of the first row of the launch (not in a batch).
@@ -92,6 +109,7 @@
       const bool cache_only = step.first == rows;
       PrefillBlock(step.layer, m_.L[step.layer], pf_lane_plans_[step.lane]->layers[step.layer], rows, at, cache_only,
                    cache_only ? 0 : step.first);
+      if (pf_border_.On() && step.lane == 0) CaptureBorder(step.layer);
     }
     guard.Done();
   }
@@ -131,6 +149,7 @@
       const LaneScope scope(*this, lane, offset, rows);
       if (lane) PleRowsUploaded(pf_host_rows_->data() + (size_t)offset * 16, rows * 16);
       Ple(rows, at, PrefillH(rows), PrefillHStride(rows), h_fp16);
+      if (pf_border_.On() && lane == 0) CapturePart(sequence_->ple_ring);
       PrefillCutPle(at);
     }
   }

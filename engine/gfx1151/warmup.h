@@ -51,12 +51,12 @@ inline void WarmDeviceBuffers(const std::vector<DeviceSpan>& spans, bool settle 
     return;
   }
   const auto result = WaitForMigration(ReadMigrationCounter,[] {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
   });
   const double elapsed = std::chrono::duration<double>(Clock::now()-begin).count();
   const char* status = !result.available ? "counter_unavailable" : result.stable == 3 ? "ready" : "timeout";
-  std::fprintf(stderr,"warmup touched=%zu bytes buffers=%zu elapsed=%.3f s migration_wait=%d s status=%s\n",
-               bytes,spans.size(),elapsed,result.waited,status);
+  std::fprintf(stderr,"warmup touched=%zu bytes buffers=%zu elapsed=%.3f s migration_wait=%.2f s status=%s\n",
+               bytes,spans.size(),elapsed,result.waited*.25,status);
   if (result.stable != 3)
     std::fprintf(stderr,"warmup warning: migration did not settle; decode latency may vary\n");
 }

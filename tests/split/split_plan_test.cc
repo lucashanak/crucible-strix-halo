@@ -48,6 +48,9 @@ static void Grammar() {
     CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",wide=N") != std::string::npos);
   CHECK(plain.nlanes == 1 && ParseOptions("1,nlanes=1,chunks=2").nlanes == 1 && ParseOptions("1,chunks=1,nlanes=2").nlanes == 2);
   CHECK(ParseOptions("1,nlanes=2,copies=own,trace=/tmp/a").nlanes == 2);
+  CHECK(plain.card_states && !ParseOptions("1,cardstates=0,nlanes=2").card_states && ParseOptions("1,cardstates=1").card_states);
+  for (const char* bad : {"1,cardstates", "1,cardstates=2", "1,cardstates=0,cardstates=0"})
+    CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",cardstates=N (0..1)") != std::string::npos);
   for (const char* bad : {"1,nlanes", "1,nlanes=", "1,nlanes=0", "1,nlanes=3", "1,nlanes=2,nlanes=2", "1,nlanes=2,chunks=2",
                           "1,chunks=3,nlanes=2"})
     CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",nlanes=N (1..2)") != std::string::npos);
@@ -63,6 +66,13 @@ static void Grammar() {
   CHECK(!plain.wake && ParseOptions("1,wake=1").wake && !ParseOptions("1,dlanes=2,wake=0").wake);
   for (const char* bad : {"1,wake", "1,wake=", "1,wake=2", "1,wake=1,wake=1"})
     CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",wake=N (0..1)") != std::string::npos);
+  CHECK(!plain.card_checkpoint && ParseOptions("1,ckpt=1,trace=/a").card_checkpoint && !ParseOptions("1,ckpt=0").card_checkpoint);
+  for (const char* bad : {"1,ckpt", "1,ckpt=", "1,ckpt=2", "1,ckpt=1,ckpt=1"})
+    CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",ckpt=N (0..1)") != std::string::npos);
+  CHECK(!plain.join_tail && ParseOptions("1,join=1,ckpt=1").join_tail && !ParseOptions("1,ckpt=1,join=0").join_tail);
+  CHECK(!ParseOptions("1,join=0").join_tail);
+  for (const char* bad : {"1,join", "1,ckpt=1,join=2", "1,join=1", "1,join=1,ckpt=0", "1,ckpt=1,join=1,join=1"})
+    CHECK(Throws<std::invalid_argument>([&] { ParseOptions(bad); }).find(",join=N (0..1)") != std::string::npos);
   CHECK(plain.sched == 0 && decode.sched == 0);
   for (int n = 0; n <= 3; ++n) CHECK(ParseOptions(("1,chunks=3,sched=" + std::to_string(n) + ",trace=/tmp/a").c_str()).sched == n);
   for (const char* bad : {"1,sched=4", "1,sched=-1", "1,sched=", "1,sched", "1,sched=1,sched=2"}) {

@@ -462,6 +462,8 @@ class Network final : public Model {
     if ((slots > 1 || dflash_active_) && !packed_logits_.Data())
       packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
     if (!metadata_.Data()) metadata_.Allocate(sizeof(gpu::Pass));
+    for (int i=0;i<card_state_places_;++i)
+      if (!card_states_[i].Data()) card_states_[i].Allocate(kSplitCardStateBytes);
 #else
     (void)resume;
 #endif
@@ -598,6 +600,10 @@ class Network final : public Model {
   void PrefillPack(std::span<const PackedPrompt>, const std::function<void(size_t)>& done) override;
   void SetMidPassCheckpointRow(int row) override;
   void ExtractMidPassCheckpoint(int slot, uint8_t* dst_host) override;
+  int CardStates() const override { return card_state_places_; }
+  void SaveCardState(int slot, int place, int page_idx, int rem_tokens, bool mtp, bool mid_pass) override;
+  void ExtractCardState(int place, uint8_t* state, uint8_t* tail, size_t tail_bytes) override;
+  void RestoreCardState(int slot, int place, int page_idx, int rem_tokens, bool mtp) override;
 #endif
   bool CopyGdpState(int dst_slot, int src_slot) override {
     Require(dst_slot >= 0 && dst_slot < configured_slots_ && src_slot >= 0 && src_slot < configured_slots_ &&
@@ -2271,6 +2277,8 @@ class Network final : public Model {
   std::unique_ptr<SplitExperts> split_;
   DraftPolicy drafts_;
   int split_order_=0;  // split_decode.h
+  int card_state_places_=0;  // cardstates= of the split
+  std::array<Buffer,kSplitCardStates> card_states_;
   SplitLaunches split_launches_;
   split::Hop split_hop_{};              // the open decode hop
   Buffer split_pause_stash_;             // RunLayerPause at the full pass width, allocated at load in split mode

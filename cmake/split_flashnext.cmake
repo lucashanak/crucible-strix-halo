@@ -47,6 +47,22 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/split_flashnext/split_fn_lane_batch_test.cc
   add_test(NAME split_fn_lane_batch_test COMMAND split_fn_lane_batch_test)
 endif()
 
+# The checkpoint on the card (ckpt=1): its host copy in every order of saves, loads, ends and failures. No HIP.
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/split_flashnext/split_fn_card_checkpoint_test.cc")
+  add_executable(split_fn_card_checkpoint_test tests/split_flashnext/split_fn_card_checkpoint_test.cc)
+  target_link_libraries(split_fn_card_checkpoint_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+  target_compile_options(split_fn_card_checkpoint_test PRIVATE -O2 -UNDEBUG)
+  add_test(NAME split_fn_card_checkpoint_test COMMAND split_fn_card_checkpoint_test)
+endif()
+
+# The last two launches of a prompt as one (join=1) against two launches. No HIP.
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/split_flashnext/split_fn_tail_join_test.cc")
+  add_executable(split_fn_tail_join_test tests/split_flashnext/split_fn_tail_join_test.cc)
+  target_link_libraries(split_fn_tail_join_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+  target_compile_options(split_fn_tail_join_test PRIVATE -O2 -UNDEBUG)
+  add_test(NAME split_fn_tail_join_test COMMAND split_fn_tail_join_test)
+endif()
+
 # The reader of the traces (CRUCIBLE_SPLIT=...,trace=FILE).
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME split_fn_trace_selftest
