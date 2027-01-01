@@ -6,8 +6,9 @@ mod validate;
 pub(crate) use self::validate::validate_with_recipe;
 use crate::error::ApiError;
 use crate::request::{OutputSampling, Request, MTP_WINDOW};
-use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::pyjson::{self, Duplicates, LoadLimits, LoadOptions};
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 
 pub const STOP_IDS: [i64; 2] = [248046, 248044];
 pub const MAX_MTP_WINDOW: i64 = 262144;
@@ -110,6 +111,8 @@ pub struct ServerDefaults {
     pub spec: i64,
     pub max_spec: i64,
     pub sampled_spec_cap: Option<i64>,
+    /// The engine of this model refuses logprobs, so validation refuses them first.
+    pub refuses_logprobs: bool,
     pub presence_penalty: f64,
     pub frequency_penalty: f64,
     pub repetition_penalty: f64,
@@ -130,6 +133,7 @@ impl Default for ServerDefaults {
             spec: 7,
             max_spec: 7,
             sampled_spec_cap: None,
+            refuses_logprobs: false,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
@@ -177,10 +181,10 @@ impl ServerDefaults {
     }
 }
 
-/// The most choices of one request. Each choice holds a stream until it ends.
+/// One request has at most 15 siblings in the batch-v1 fork envelope.
 pub const MAX_CHOICES: i64 = 16;
 
-/// The sessions that the server decodes at the same time (--streams). They limit n.
+/// Paged backends support the full choice range, even with one execution lane.
 #[derive(Clone, Copy, Debug)]
 pub struct ChoiceLimit {
     pub streams: i64,
@@ -198,7 +202,7 @@ impl ChoiceLimit {
                      restart it with a larger --streams value."
                 )
             } else {
-                format!("One request can have {MAX_CHOICES} choices or fewer. This server runs with --streams {streams}.")
+                format!("One request can have {MAX_CHOICES} choices or fewer.")
             };
             ApiError::param(format!("n must be an integer in [1,{high}]. {reason}"), "n")
         })
@@ -229,6 +233,8 @@ pub struct ValidateOptions {
     pub allow_numeric_reasoning_effort: bool,
     /// The limit of n on the OpenAI routes. None: the route has one choice.
     pub choices: Option<ChoiceLimit>,
+    /// The most stop sequences of the route.
+    pub max_stop_sequences: usize,
 }
 
 impl ValidateOptions {
@@ -253,6 +259,7 @@ impl ValidateOptions {
             call_form: None,
             allow_numeric_reasoning_effort: false,
             choices: None,
+            max_stop_sequences: crate::stop::MAX_SEQUENCES,
         }
     }
 }
@@ -303,25 +310,47 @@ pub fn tainted_text(s: &str) -> bool {
     crucible_chat::surrogates::has_surrogate(s)
 }
 
-/// The request body: json.loads with duplicate keys refused and no NaN or Infinity. A body that can hold a lone
-/// surrogate takes the slower path of surrogate_body.rs.
+/// Maximum JSON nodes (values plus object keys) permitted in an HTTP request body.
+pub const MAX_REQUEST_JSON_NODES: usize = 500_000;
+/// Maximum estimated structural heap bytes permitted while parsing an HTTP request body.
+pub const MAX_REQUEST_JSON_STRUCTURAL_BYTES: usize = 48 * 1024 * 1024;
+/// Resource limits enforced on untrusted HTTP JSON request bodies.
+pub const REQUEST_JSON_LIMITS: LoadLimits =
+    LoadLimits::bounded(MAX_REQUEST_JSON_NODES, MAX_REQUEST_JSON_STRUCTURAL_BYTES);
+
+/// The request body: json.loads with duplicate keys refused, finite numbers only, and node/memory limits enforced.
+/// A body that can hold a lone surrogate takes the slower path of surrogate_body.rs.
 pub fn parse_body(raw: &[u8]) -> Result<Value, ApiError> {
     let bad = || ApiError::new("The request body must contain valid UTF-8 JSON.");
+    let too_many_nodes = || {
+        ApiError::new("The JSON request body exceeds the maximum node limit.").with_code("json_node_limit")
+    };
     let options = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
     match decode_json_bytes(raw) {
         Some(text) if !crucible_chat::surrogates::may_hold_escape(&text) => {
-            pyjson::loads_with(&text, options).map_err(|_| bad())
+            pyjson::loads_with_limits(&text, options, REQUEST_JSON_LIMITS).map_err(|error| {
+                if error.is_too_many_nodes() {
+                    too_many_nodes()
+                } else {
+                    bad()
+                }
+            })
         }
-        _ => crate::surrogate_body::parse(raw, options).ok_or_else(bad),
+        _ => crate::surrogate_body::parse_with_limits(raw, options, REQUEST_JSON_LIMITS).map_err(|error| {
+            match error {
+                crate::surrogate_body::ParseError::TooManyNodes => too_many_nodes(),
+                crate::surrogate_body::ParseError::InvalidJson => bad(),
+            }
+        }),
     }
 }
 
-/// json.detect_encoding and the decode of json.loads(bytes).
-fn decode_json_bytes(b: &[u8]) -> Option<String> {
+/// json.detect_encoding and the decode of json.loads(bytes). Borrows plain UTF-8 without copying.
+fn decode_json_bytes(b: &[u8]) -> Option<Cow<'_, str>> {
     if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8(b[3..].to_vec()).ok();
+        return std::str::from_utf8(&b[3..]).ok().map(Cow::Borrowed);
     }
-    let utf16 = |data: &[u8], le: bool| -> Option<String> {
+    let utf16 = |data: &[u8], le: bool| -> Option<Cow<'_, str>> {
         if !data.len().is_multiple_of(2) {
             return None;
         }
@@ -329,9 +358,9 @@ fn decode_json_bytes(b: &[u8]) -> Option<String> {
             .chunks(2)
             .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
             .collect();
-        String::from_utf16(&units).ok()
+        String::from_utf16(&units).ok().map(Cow::Owned)
     };
-    let utf32 = |data: &[u8], le: bool| -> Option<String> {
+    let utf32 = |data: &[u8], le: bool| -> Option<Cow<'_, str>> {
         if !data.len().is_multiple_of(4) {
             return None;
         }
@@ -344,7 +373,8 @@ fn decode_json_bytes(b: &[u8]) -> Option<String> {
                 };
                 char::from_u32(n)
             })
-            .collect()
+            .collect::<Option<String>>()
+            .map(Cow::Owned)
     };
     if b.starts_with(&[0xFF, 0xFE, 0, 0]) || b.starts_with(&[0, 0, 0xFE, 0xFF]) {
         return utf32(&b[4..], b[0] == 0xFF);
@@ -367,7 +397,7 @@ fn decode_json_bytes(b: &[u8]) -> Option<String> {
             return utf16(b, true);
         }
     }
-    String::from_utf8(b.to_vec()).ok()
+    std::str::from_utf8(b).ok().map(Cow::Borrowed)
 }
 
 pub fn integer(value: Option<&Value>, field: &str, low: i64, high: i64) -> Result<i64, ApiError> {
@@ -744,20 +774,16 @@ pub fn rendered_tools(tools: &[Value]) -> Option<Vec<Value>> {
     if !tools.iter().any(|t| t.get("function").and_then(Value::as_dict).is_some_and(|f| f.contains_key("strict"))) {
         return None;
     }
-    Some(
-        tools
-            .iter()
-            .map(|tool| {
-                let mut t = tool.as_dict().cloned().unwrap_or_default();
-                if let Some(Value::Dict(f)) = t.get("function") {
-                    let f: Dict =
-                        f.iter().filter(|(k, _)| k.as_str() != "strict").map(|(k, v)| (k.clone(), v.clone())).collect();
-                    t.insert("function".into(), Value::Dict(f));
-                }
-                Value::Dict(t)
-            })
-            .collect(),
-    )
+    Some(tools.iter().map(without_strict).collect())
+}
+
+/// A copy of the tool without the strict key of its function. The other keys keep their order.
+pub(crate) fn without_strict(tool: &Value) -> Value {
+    let mut tool = tool.as_dict().cloned().unwrap_or_default();
+    if let Some(Value::Dict(function)) = tool.get_mut("function") {
+        function.shift_remove("strict");
+    }
+    Value::Dict(tool)
 }
 
 /// Codex sends this transport hint even with store:false. Never copy it into a Request or an error.

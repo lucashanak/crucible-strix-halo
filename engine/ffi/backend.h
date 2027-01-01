@@ -56,12 +56,14 @@ struct LoadConfig {
   bool dsv41_expert_trace = false;
   // Internal parent-verified source-weight fingerprint; empty means the plugin hashes source itself.
   std::string dsv41_expert_fingerprint;
-  // Optional BF16 MTP draft overlay for NemoChonk (CLI --draft-overlay / --draft-overlay-sha256).
+  // Optional draft overlay for NemoChonk (BF16 MTP) and DeepSeek-V4.1 (DSpark EXL3/dense)
+  // (CLI --draft-overlay / --draft-overlay-sha256).
   std::string draft_overlay;
   std::string draft_overlay_sha256;
   // Optional external DFlash 2 drafter directory for NemoChonk (CLI --dflash / --dflash-tree).
   std::string dflash_dir;
   bool dflash_tree = false;
+  std::string mtp_file, vision_tower;
 };
 
 struct EngineInfo {
@@ -169,6 +171,13 @@ struct Event {
   std::vector<TokenLogprob> logprobs;
   std::optional<ConstraintCounts> constraint_counts;
 };
+
+inline void CopyDraftCounts(Event& event, const auto& request) {
+  event.has_draft = request.has_draft;
+  event.draft_proposed = request.draft_proposed;
+  event.draft_accepted = request.draft_accepted;
+  event.draft_steps = request.draft_steps;
+}
 
 using Events = std::vector<Event>;
 using PartCallback = std::function<void(const Events&)>;

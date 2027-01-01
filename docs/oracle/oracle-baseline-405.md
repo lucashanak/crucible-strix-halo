@@ -21,8 +21,8 @@ The check uses each engine layer's input dump, not an accumulated fp64 forward p
 - Comparison dumps: `$WORK_DIR/wt/q405/results/q405/base-c1`, from the unchanged base binary.
 - Logs: `$WORK_DIR/wt/q405/results/q405/oracle{305,405}-L.log`.
 
-`$WORK_DIR` and the `WORK_` variables come from `tools/work_paths.sh`.
-Run `. tools/work_paths.sh` in a checkout before the commands.
+Source `tools/work_paths.sh` (`. tools/work_paths.sh`) to define the path variables used below (see [bench/suite/README.md](../../bench/suite/README.md)).
+Compare these numbers against the 3.05 baseline in [oracle-baseline.md](oracle-baseline.md) and the quality measurements in [QUALITY.md](../QUALITY.md).
 
 The 3.05 dumps match the modified engine bitwise.
 Both checkpoints also pass bitwise chunk-1 versus chunk-8 comparison across all 49 dump files.
@@ -32,10 +32,10 @@ The printed errors have four significant digits. Means below use those printed v
 The 3.05 mean is `1.560760764e-4`. Its maximum is `7.340e-4`, also at layer 31, position 14.
 This differs slightly from the older `5b57ceb` baseline because `9ee1158` changes the QSA reduction order.
 
-The parent approved a cross-checkpoint gate of errors below `1.0e-3` in the same range as the 3.05 values.
+The cross-checkpoint gate requires errors below `1.0e-3`, in the same range as the 3.05 values.
 The quality errors pass this gate. Arithmetic changes were not needed.
 Layer 32, position 0 has the largest point ratio: 2.03045.
-Its absolute error is only `1.067e-4`; the 3.05 value is `5.255e-5`.
+Its absolute error is `1.067e-4`; the 3.05 value is `5.255e-5`.
 This is a comparison between different quantized weights, not a regression test on one checkpoint.
 
 ## Commands
@@ -46,7 +46,9 @@ Use an empty dump directory.
 ```sh
 ck=~/models/exl3/Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6
 ids=$WORK_FIB_IDS
-flock -w 900 /tmp/crucible-gpu.lock timeout -k 10 300 build/engine/crucible gen \
+lock="${GPU_RUN_LOCK:-${XDG_STATE_HOME:-$HOME/.local/state}/crucible/gpu.lock}"
+(umask 077 && mkdir -p "$(dirname "$lock")" && : >> "$lock")
+flock -w 900 "$lock" timeout -k 10 300 build/engine/crucible gen \
   "$ck" --ids-file "$ids" --n 1 --chunk 1 --dump results/q405/q405-c1
 for layer in $(seq 0 47); do
   OPENBLAS_NUM_THREADS=8 OMP_NUM_THREADS=8 nice -n 5 timeout -k 10 300 \
@@ -55,9 +57,7 @@ for layer in $(seq 0 47); do
 done
 ```
 
-The quality run used four CPU threads. The complete comparison run used eight threads.
-The initial five comparison layers also used four threads.
-The updated CPU etiquette was read after the quality run finished.
+The quality run used four CPU threads. The complete comparison run used eight threads, after the initial five comparison layers used four threads.
 No oracle process used the GPU. Only one oracle process ran at a time.
 
 ## Relative L2 errors

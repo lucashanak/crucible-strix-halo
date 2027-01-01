@@ -1,18 +1,21 @@
 //! Argument validation, sidecar/addon path checks, and memory/cache/state-dir layout resolution for `cli::run`.
 use super::{
     decimal, extend_tool_tails, Family, Main, CTX_DEFAULT, DRAFT_BLOCKS_FILE_MAX, HOST_RESERVE_MIB_DEFAULT,
-    INTERLEAVE_MIN_ROWS, MAX_ALL, MAX_CONVERSATION_CACHE_MIB, OTHER_BATCH_CACHE_MIB, WATCHDOG_STALL_DEFAULT,
+    INTERLEAVE_MIN_ROWS, MAX_ALL, MAX_CONVERSATION_CACHE_MIB, OTHER_BATCH_CACHE_MIB, SYSTEM_PROMPT_FILE_MAX,
+    WATCHDOG_STALL_DEFAULT,
 };
 use crate::api::{MAX_COUNT, MAX_MTP_WINDOW};
 use crate::cli::argparse::Arg;
 use crate::cli::defaults::{Field, PyDefaults};
-use crate::cli::family::{FamilyId, KvPoolKind};
+use crate::cli::family::FamilyId;
 use crate::cli::formats::{self, Num};
 use crate::cli::options::{normalize_path, Args};
 use crate::cli::sd_notify::Notifier;
 use crate::cli::startup::{Flow, Startup};
 use crate::cli::uma_fit::{self, Dsv41ExpertStream};
 use crate::rope::{self, ROPE_ENV, YARN_REPLY_RESERVE};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
 pub(super) struct ModeSettings {
@@ -39,6 +42,45 @@ pub(super) struct SidecarFlags {
     pub max_gib: Option<i64>,
     pub min_thinking: i64,
     pub max_thinking: Option<i64>,
+    pub system_prompt: Option<String>,
+}
+
+fn load_system_prompt_file(path: &std::path::Path) -> Result<String, String> {
+    // One open descriptor, then fstat and a bounded read on it: a path swap cannot turn the file
+    // into a FIFO or another file after the check. O_NOFOLLOW refuses symbolic links.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                format!("--system-prompt-file must be a regular file, not a symbolic link: {}", path.display())
+            } else {
+                format!("--system-prompt-file must be an existing regular file: {}: {e}", path.display())
+            }
+        })?;
+    let meta =
+        file.metadata().map_err(|e| format!("--system-prompt-file cannot be read: {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("--system-prompt-file must be a regular file: {}", path.display()));
+    }
+    if meta.len() == 0 || meta.len() > SYSTEM_PROMPT_FILE_MAX {
+        return Err(format!("--system-prompt-file must be a file of 1 to {SYSTEM_PROMPT_FILE_MAX} bytes"));
+    }
+    let mut bytes = Vec::new();
+    file.take(SYSTEM_PROMPT_FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("--system-prompt-file cannot be read: {}: {e}", path.display()))?;
+    if bytes.len() as u64 > SYSTEM_PROMPT_FILE_MAX {
+        return Err(format!("--system-prompt-file must be a file of 1 to {SYSTEM_PROMPT_FILE_MAX} bytes"));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("--system-prompt-file must be valid UTF-8 text: {}", path.display()))?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("--system-prompt-file must not be empty or whitespace only".into());
+    }
+    Ok(text.to_string())
 }
 
 pub(super) struct MemoryLayout {
@@ -154,9 +196,6 @@ fn resolve_systemd_and_stack_mode<S: Startup>(
     if serial && !args.get("fit").is_none() {
         return Err(m.error("--fit applies to the batched server only; remove it with --serial"));
     }
-    if serial && !args.get("streams").is_none() {
-        return Err(m.error("--serial runs one request at a time; do not use it with --streams"));
-    }
     if !serial && args.get("streams").is_none() {
         args.set("streams", Arg::Int(1)); // #84: the batched stack is the default.
     }
@@ -167,11 +206,8 @@ fn resolve_systemd_and_stack_mode<S: Startup>(
     let qsa = family.model.is_qsa();
     let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
     let short_streams_initial = args.int("short_streams").unwrap_or(0);
-    let paged_pool = match caps.kv_pool {
-        KvPoolKind::QsaPaged => !static_backend && short_streams_initial == 0,
-        KvPoolKind::AlwaysPaged => !serial,
-        KvPoolKind::None => false,
-    };
+    let step_width = family.model.paged_step_width(static_backend, short_streams_initial, args.flag("dflash_tree"));
+    let paged_pool = !serial && step_width.is_some();
     let paged_qsa = qsa && paged_pool;
     let has_cache_at_zero = paged_pool && caps.has_cache_at_zero;
     if args.get("conversation_cache_mib").is_none() {
@@ -325,19 +361,9 @@ fn validate_addon_paths<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
         }
     }
     if let Some(lora_raw) = args.str("lora") {
-        if lora_raw.is_empty() {
-            return Err(m.error("--lora requires a directory path"));
-        }
-        if lora_raw.len() > 4096
-            || lora_raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-            || lora_raw.split('/').any(|c| c == "..")
-        {
-            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
-        }
+        uma_fit::lora::validate_path(&lora_raw).map_err(|msg| m.error(msg))?;
         let expanded = m.expanduser(&lora_raw).map_err(Flow::Raise)?;
-        if expanded.split('/').any(|c| c == "..") {
-            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
-        }
+        uma_fit::lora::validate_path(&expanded).map_err(|msg| m.error(msg))?;
         let absolute = if expanded.starts_with('/') {
             normalize_path(&expanded)
         } else {
@@ -383,6 +409,20 @@ pub(super) fn validate_sidecar_and_path_flags<S: Startup>(
             return Err(m.error(&format!("--draft-blocks must be a file of 1 to {DRAFT_BLOCKS_FILE_MAX} bytes")));
         }
     }
+    let system_prompt = match args.str("system_prompt_file") {
+        Some(raw) => {
+            let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
+            if expanded.is_empty() || expanded.len() > 4096 || expanded.chars().any(char::is_control) {
+                return Err(m.error("--system-prompt-file must be a valid file path"));
+            }
+            let path = m.fs(&expanded);
+            match load_system_prompt_file(&path) {
+                Ok(text) => Some(text),
+                Err(message) => return Err(m.error(&message)),
+            }
+        }
+        None => None,
+    };
     validate_addon_paths(m, args)?;
     let min_thinking = args.int("min_thinking_tokens").unwrap_or(0);
     if !(0..=262144).contains(&min_thinking) {
@@ -395,7 +435,7 @@ pub(super) fn validate_sidecar_and_path_flags<S: Startup>(
     if args.int("moe_top_k").is_some_and(|v| !(1..=32).contains(&v)) {
         return Err(m.error("--moe-top-k must be an integer in 1..=32"));
     }
-    Ok(SidecarFlags { draft_capture, capture_mode, draft_stats, max_gib, min_thinking, max_thinking })
+    Ok(SidecarFlags { draft_capture, capture_mode, draft_stats, max_gib, min_thinking, max_thinking, system_prompt })
 }
 
 struct ReserveBudget {
@@ -634,7 +674,7 @@ pub(super) fn resolve_memory_and_cache_layout<S: Startup>(
         let ok = max_tree > 0 && args.str("dflash").is_some() && streams.is_some_and(|s| (1..=max_tree).contains(&s));
         if !ok {
             return Err(m.error(
-                "--dflash-tree requires Inkling 2 (--streams 1), Muse-Glimmer (--streams 1..8), or NemoChonk (--streams 1..8) with --dflash",
+                "--dflash-tree requires Inkling 2 (--streams 1), Muse-Glimmer (--streams 1..8), or NemoChonk with --dflash",
             ));
         }
     }

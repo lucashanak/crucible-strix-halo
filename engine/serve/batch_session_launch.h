@@ -23,25 +23,69 @@ typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& 
                                      !state.grid_point && !state.core_point);
   launch.bulk = prefill > 0 && !head;
   launch.merges = !one_lane && (alone || EngineWideLaunches(engine_));
+  launch.merged = MergesChunks(state, launch);
   launch.rows = int(std::min<size_t>(head ? std::min(launch.step, kMaxRows) : launch.step, left));
   if (launch.bulk && state.core_point) launch.rows = CorePointRows(state, launch.step, launch.rows);
   PlanSavePoints(state, alone, launch);
   LimitPhaseRows(state, launch);
-  // Unified paged KV pool: cut on a 64-token page boundary for a shared prefix or a non-page-aligned
-  // prompt tail so SaveRecurrentCheckpointAt persists a reusable GDN checkpoint before the final tail.
-  // Single-stream prefill allows tail_cut down to kKvPageTokens (64) new tokens; multi-request
-  // PrefillBatch keeps kPagedPreTailMinTokens (1024) in PlanPrefillBatchSpan.
-  // Skip under CRUCIBLE_EXACT=1 so GDN materialization stays strictly on the cold anchor grid.
-  if (kv_pool_ && launch.bulk && state.options.cache_control == "auto" && !NumericsExact())
-    launch.Limit(PagedPrefillCut(state.cursor, launch.rows, state.options.ids.size(),
-                                 state.options.shared_prefix_tokens, state.options.images,
-                                 state.options.cache_breakpoints, prefill_checkpoint_interval_,
-                                 state.options.cache_control, NumericsExact(), kKvPageTokens));
+  PlanPagedCut(state, alone, launch);
   // Two-device split: no lane may hold 8 rows or fewer. After all other limits, because each of them can leave such a
   // launch. It ends one page earlier: the next launch then has the 64 rows that a pre-tail cut at the old end needs.
   if (launch.bulk && PrefillLanes::ShortTail(launch.rows, EngineLaneRows(engine_)))
     launch.Limit(launch.rows - int(kKvPageTokens));
   return launch;
+}
+
+// Unified paged KV pool: cut on a 64-token page boundary for a shared prefix or a non-page-aligned
+// prompt tail so SaveRecurrentCheckpointAt persists a reusable GDN checkpoint before the final tail.
+// Single-stream prefill allows tail_cut down to kKvPageTokens (64) new tokens; multi-request
+// PrefillBatch keeps kPagedPreTailMinTokens (1024) in PlanPrefillBatchSpan.
+// Skip under CRUCIBLE_EXACT=1 so GDN materialization stays strictly on the cold anchor grid.
+// x4-tail: a launch that ends the prompt can hold the cut instead of ending there. The engine copies the fixed state
+// at the cut and the launch runs on, so the last 9 to 72 rows take no launch of their own; the checkpoint of the
+// boundary comes from that copy (SavePagedCut). A launch holds one cut, so with another point due after this one
+// (a shared prefix or a breakpoint before the tail) the launch ends here as before.
+template <class E>
+void BatchSession<E>::PlanPagedCut(const Request& state, bool alone, LaunchPlan& launch) const {
+  if (!kv_pool_ || !launch.bulk || state.options.cache_control != "auto" || NumericsExact()) return;
+  const auto due = [&](size_t at, int rows) {
+    return PagedPrefillCut(at, rows, state.options.ids.size(), state.options.shared_prefix_tokens,
+                           state.options.images, state.options.cache_breakpoints, prefill_checkpoint_interval_,
+                           state.options.cache_control, NumericsExact(), kKvPageTokens);
+  };
+  const int cut = due(state.cursor, launch.rows);
+  if (cut >= launch.rows) return;
+  const int rest = launch.rows - cut;
+  if (!PagedCutReady(state, launch, cut, alone) || due(state.cursor + size_t(cut), rest) < rest) return launch.Limit(cut);
+  if (!launch.joined) launch.joined = JoinedLaunch{launch.rows};
+  // Only the engine's spec takes the cut: JoinedLaunch::cut would ask the prefix cache, which a paged pool has not.
+  launch.joined->spec.cut = cut;
+  launch.joined->spec.pre = true;
+  launch.joined->spec.start = state.cursor;
+  launch.paged_cut = state.cursor + size_t(cut);
+}
+
+// As PreCutReady, for the cut of PlanPagedCut `cut` rows into the launch: an engine with a cut buffer for the active
+// stream (CRUCIBLE_PAGED_CUT=0 has none) and with joins, the launch alone (the PLE ring copy at the cut needs it) and up
+// to the prompt end, no other cut in it, and a cut that PrefillPreCutValid allows.
+// That rule keeps the bits of a launch without the cut only where the parts run 4-row QSA tiles. Exact resume forces
+// those; here a piece that ends at or before row 2,048 can run 8-row tiles (QsaUnionModeFor). A launch that starts at
+// 4 mod 8, as one after an append can, then groups its rows after the cut in another way than cache_control=bypass does,
+// so the last bits can differ from it. The plan that ends the launch at the cut starts its tiles at the same two rows.
+template <class E>
+bool BatchSession<E>::PagedCutReady(const Request& state, const LaunchPlan& launch, int cut, bool alone) const {
+  if constexpr (requires { engine_.PagedCutCopies(size_t{0}); engine_.SetPrefillJoin(PrefillJoinSpec{}); }) {
+    if (!alone || EngineJoinRows(engine_) <= 0 || NumericsOn("CRUCIBLE_PF_QSA_ROWS")) return false;
+    if (launch.pre_cut || launch.header_cut) return false;
+    if (launch.joined && (launch.joined->cut || launch.joined->spec.cut)) return false;
+    if (state.cursor + size_t(launch.rows) != state.options.ids.size()) return false;
+    if (!PrefillPreCutValid(state.cursor, launch.rows, cut, NumericsExact())) return false;
+    if constexpr (requires { engine_.PagedCutAvailable(); }) return engine_.PagedCutAvailable();
+    return true;
+  } else {
+    (void)state, (void)launch, (void)cut, (void)alone;
+    return false;
+  }
 }
 
 // a core-point resume runs grid chunks from its point (no merge: it is a tail), so its
@@ -68,6 +112,17 @@ int BatchSession<E>::CorePointRows(const Request& state, int step, int rows) con
   return rows - cut > kMaxRows ? rows - cut : rows;  // chunks of 16 rows or fewer (test engines) keep their plan
 }
 
+// Whole grid chunks merge into one launch when no capture point falls between them and the launch ends before
+// the MTP warm-up rows; a replayed turn keeps the grid (it saves a slot checkpoint at each chunk end). With
+// decoders waiting the grid stays: a merged layer is longer, so the decode gap grows (3 x 32K, interleave 10:
+// 0.75 s against 0.65 s) and the extra passes cancel the launch gain (TTFT 27.1 s against 27.0 s).
+// In the two-device split the lanes of one launch overlap, so wide=1 merges there too (EngineWideLaunches; no joins).
+template <class E>
+bool BatchSession<E>::MergesChunks(const Request& state, const LaunchPlan& launch) const {
+  return launch.bulk && (!state.from_tail || state.append_bulk) && launch.merges && EngineLaunchRows(engine_) > launch.step &&
+         (!cache_.capture || cache_.next_capture || state.append_bulk);
+}
+
 // The rows of the launch, and its joins, with point as a stop (0: none).
 // capture_cut: false when the launch ends at its capture point (SplitAtCapture).
 template <class E>
@@ -77,13 +132,7 @@ std::pair<int, std::optional<typename BatchSession<E>::JoinedLaunch>> BatchSessi
   const int step = launch.step;
   int planned = launch.rows;
   std::optional<JoinedLaunch> join_plan;
-  // Whole grid chunks merge into one launch when no capture point falls between them and the launch ends before
-  // the MTP warm-up rows; a replayed turn keeps the grid (it saves a slot checkpoint at each chunk end). With
-  // decoders waiting the grid stays: a merged layer is longer, so the decode gap grows (3 x 32K, interleave 10:
-  // 0.75 s against 0.65 s) and the extra passes cancel the launch gain (TTFT 27.1 s against 27.0 s).
-  // In the two-device split the lanes of one launch overlap, so wide=1 merges there too (EngineWideLaunches; no joins).
-  if (launch.bulk && (!state.from_tail || state.append_bulk) && launch.merges && EngineLaunchRows(engine_) > step &&
-      (!cache_.capture || cache_.next_capture || state.append_bulk)) {
+  if (MergesChunks(state, launch)) {
     size_t stop = (cache_.capture && !state.from_tail) ? cache_.next_capture(state.options, state.cursor) : SIZE_MAX;
     if (state.spec) {
       const size_t warm = DraftWarmupStart(length, state.options.mtp_prefix);
@@ -181,11 +230,25 @@ template <class E>
 void BatchSession<E>::LimitPhaseRows(const Request& state, LaunchPlan& launch) const {
   const int width = state.Route(state.PromptPhase(state.cursor)).first;
   const int end = state.options.think_moe_end;
-  int limit = width && width != kTopK ? PhaseRows(width) : launch.rows;
+  const bool capped = width && width != kTopK;
+  const int cap = capped ? PhaseRows(width) : launch.rows;
+  int limit = cap;
   const auto start = state.options.think_moe_start;
+  // Rejoin the cold grid after an image cut or restore. A new grid at the cut can switch
+  // the last 1..8 rows between bulk and small-row kernels. Each phase has its own grid.
+  if (kv_pool_ && launch.bulk && !state.options.images.empty() && state.options.cache_control == "auto" && !NumericsExact()) {
+    const int step = capped ? std::min(cap, launch.step) : launch.step;
+    size_t origin = start > 0 && start <= int64_t(state.cursor) ? size_t(start) : 0;
+    if (end > int64_t(origin) && end <= int64_t(state.cursor)) origin = size_t(end);
+    const int offset = int((state.cursor - origin) % size_t(step));
+    if (offset && step % kKvPageTokens == 0 && offset % kKvPageTokens == 0) limit = std::min(limit, step - offset);
+  }
   if (start > int64_t(state.cursor)) limit = std::min(limit, int(start) - int(state.cursor));
   if ((width != kTopK || start >= 0) && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
   launch.Limit(limit);
+  // The launches of a route with its own cap never reach the merged size, so the read hint stays at two grid chunks.
+  // A phase boundary alone makes only this launch short.
+  if (capped && cap < EngineLaunchRows(engine_)) launch.merged = false;
 }
 
 // Fix B: the Pre point of a prompt, or 0. It is the existing core cut of the final chunk (`core_rows_` past the

@@ -318,6 +318,14 @@ void TestEventLines() {
   CHECK_TEXT(ffi::FormatPluginEventJson(Lease(ffi::kEventHeld), 64), R"({"event":"held","request_id":7,"slot_generation":3})");
   CHECK_TEXT(ffi::FormatPluginEventJson(Lease(ffi::kEventPaused), 64),
              R"({"event":"paused","request_id":7,"slot_generation":3,"reason":"kv_pool_lifo"})");
+  for (auto event : {token, Lease(ffi::kEventPaused)}) {
+    event.has_draft = true;
+    event.draft_proposed = 7;
+    event.draft_accepted = 4;
+    event.draft_steps = 3;
+    const auto json = ffi::FormatPluginEventJson(event, 64);
+    CHECK(json.find(R"(,"draft_proposed":7,"draft_accepted":4,"spec_steps":3)") != std::string::npos);
+  }
   auto error = Lease(CRUCIBLE_EVENT_ERROR);
   error.message = "bad \"x\"";
   CHECK_TEXT(ffi::FormatPluginEventJson(error, 64),
@@ -498,7 +506,8 @@ struct PlainSession final : MockSession<ffi::SessionBackend> {
 };
 
 struct MuseSession final : MockSession<ffi::muse_glimmer::MuseSessionBase> {
-  ffi::Events PrefillChunk(uint64_t id, size_t& cursor) override {
+  ffi::Events PrefillChunk(uint64_t id, size_t& cursor, size_t* restored = nullptr) override {
+    if (restored) *restored = 0;
     cursor = g_mock.opened.ids.size();
     return {TokenOf(id)};
   }
@@ -570,7 +579,9 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   } else if (family == Family::kMuse) {
     run->serve = std::make_unique<ffi::muse_glimmer::MuseGlimmerHostServe>(
         config, sink,
-        [](const ffi::LoadConfig&, const std::string&, bool) { return std::make_unique<MockEngine<Family::kMuse>>(); });
+        [](const ffi::LoadConfig&, const std::string&, ffi::muse_glimmer::DraftMode) {
+          return std::make_unique<MockEngine<Family::kMuse>>();
+        });
   } else if (family == Family::kGlm) {
     run->serve = std::make_unique<ffi::glm5next::Glm5NextHostServe>(
         config, sink, [](const ffi::LoadConfig&) { return std::make_unique<MockEngine<Family::kGlm>>(); });
@@ -582,6 +593,26 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   }
   CHECK(run->lines.size() == 1 && run->lines[0].starts_with(R"({"event":"ready","protocol":"batch-v1","family":")"));
   return run;
+}
+
+void TestMuseDraftFlags() {
+  using namespace ffi::muse_glimmer;
+  auto parse = [](std::vector<std::string> args) {
+    DraftMode mode = DraftMode::Linear;
+    MuseGlimmerHostServe serve({"model", args}, [](std::string_view) {},
+        [&](const ffi::LoadConfig&, const std::string& dir, DraftMode selected) {
+          CHECK_TEXT(dir, "draft");
+          mode = selected;
+          return std::make_unique<MockEngine<Family::kMuse>>();
+        });
+    return mode;
+  };
+  CHECK(parse({"--dflash", "draft"}) == DraftMode::Linear);
+  CHECK(parse({"--dflash-adaptive", "--dflash", "draft"}) == DraftMode::Adaptive);
+  CHECK(parse({"--dflash", "draft", "--dflash-tree"}) == DraftMode::Tree);
+  const char* error = "muse_glimmer serve: --dflash-adaptive requires --dflash without --dflash-tree";
+  CHECK_TEXT(ErrorOf([&] { parse({"--dflash-adaptive"}); }), error);
+  CHECK_TEXT(ErrorOf([&] { parse({"--dflash", "draft", "--dflash-tree", "--dflash-adaptive"}); }), error);
 }
 
 struct Checkpoints {
@@ -826,6 +857,7 @@ int main() {
   TestLineFormats();
   TestEventLines();
   TestServeFlags();
+  TestMuseDraftFlags();
   TestSlotTable();
   const Checkpoints checkpoints;
   TestTenantBoundary(checkpoints);

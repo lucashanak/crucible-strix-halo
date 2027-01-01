@@ -53,6 +53,11 @@ fn check_non_nano_uma_fit<S: Startup>(
     expert_stream: Option<&Dsv41ExpertStream>,
     kv_min_segments: u64,
 ) -> Result<(), Flow> {
+    // A missing host memory probe disables sizing, not adapter validation.
+    let lora = args.str("lora")
+        .map(|path| uma_fit::lora::inspect(&m.fs(&path), family.model))
+        .transpose()
+        .map_err(|msg| m.error(&msg))?;
     let Some(host) = m.s.host_memory() else { return Ok(()) };
     let ckpt_path = m.fs(checkpoint);
     let kv_dtype = args.str("kv_cache_dtype");
@@ -62,6 +67,7 @@ fn check_non_nano_uma_fit<S: Startup>(
         args.str("dflash").is_some(),
     )
     .with_tree(args.flag("dflash_tree"));
+    moe_base.lora = lora;
     moe_base.serial = mode.serial;
     moe_base.hy4flash = family.hy4flash;
     if family.model.uma_policy().sizing == crate::cli::family::UmaSizing::MuseGlimmer {
@@ -72,6 +78,7 @@ fn check_non_nano_uma_fit<S: Startup>(
         }
     }
     let ple_host_active = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1");
+    let draft_overlay_path = args.str("draft_overlay").map(|p| m.fs(&p));
     let check = uma_fit::ServeVisionCheck {
         checkpoint: &ckpt_path,
         host: &host,
@@ -88,6 +95,7 @@ fn check_non_nano_uma_fit<S: Startup>(
         reserve_override_mib: mem.uma_reserve_override,
         kv_min_segments,
         expert_stream,
+        draft_overlay: draft_overlay_path.as_deref(),
     };
     if *vision_on {
         let vision_required = vision_mode == options::VisionMode::On || options::vision_required_by_flags(args);
@@ -177,7 +185,9 @@ pub(super) fn resolve_vision_and_uma_fit<S: Startup>(
         if family.model.caps().vision_template == VisionTemplate::MuseGlimmer && mode.serial {
             return Err(m.error("Muse-Glimmer image input requires batch mode. Use --streams 1 or more."));
         }
-        match m.s.tower_fault(&checkpoint) {
+        // The Flash layout check already read the tower file.
+        let fault = if args.str("vision_tower").is_some() { Ok(None) } else { m.s.tower_fault(&checkpoint) };
+        match fault {
             Ok(Some(fault)) => {
                 if vision_mode == options::VisionMode::On {
                     return Err(m.error(&format!("--vision: {fault}")));
@@ -277,6 +287,8 @@ pub(super) fn build_engine_options<S: Startup>(
         engine_options.extend(["--dflash".into(), d]);
         if args.flag("dflash_tree") {
             engine_options.push("--dflash-tree".into());
+        } else if args.flag("dflash_adaptive") {
+            engine_options.push("--dflash-adaptive".into());
         }
     }
     if let Some(l) = args.str("lora") {
@@ -365,7 +377,7 @@ pub(super) fn resolve_http_and_auth<S: Startup>(
     if let Some(refusal) = api_key::bind_error(host, api_key_file.is_some(), open_in_container) {
         return Err(m.error(&refusal));
     }
-    if api_key_file.is_none() && allowed_hosts.is_none() && !open_in_container {
+    if api_key_file.is_none() && allowed_hosts.is_none() {
         // An unkeyed server must not accept a DNS-rebinding Host, including on hand starts (owner answer 991).
         let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()];
         if !host.is_unspecified() {

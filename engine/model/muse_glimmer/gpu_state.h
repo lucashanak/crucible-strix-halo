@@ -45,7 +45,8 @@ struct MuseDFlashBatchMeta8 {
 // Per-request device KV cache:
 //   - 39 SWA-2048 ring layers (fixed size: TotalSlidingLayers * swa_cap * 2 * KvDim * elem_bytes)
 //   - 13 Global full-attention layers (TotalFullLayers * max_ctx * 2 * KvDim * elem_bytes)
-// Layout inside kv_arena:
+// Paged states keep only SWA in kv_arena. The pool owns the full pages.
+// Flat layout inside kv_arena:
 //   [swa_k: TotalSlidingLayers * swa_cap * KvDim]
 //   [swa_v: TotalSlidingLayers * swa_cap * KvDim]
 //   [full_k: TotalFullLayers * max_ctx * KvDim]
@@ -57,24 +58,35 @@ struct MuseDeviceState {
   int pos = 0;
   KvFormat kv_format = KvFormat::kBf16;
   DeviceArena kv_arena;
+  DeviceArena table_arena;
+  uint8_t** page_table = nullptr;
   void* swa_k = nullptr;
   void* swa_v = nullptr;
   void* full_k = nullptr;
   void* full_v = nullptr;
 
-  MuseDeviceState(const MuseGlimmerGeometry& g, int ctx, KvFormat fmt = KvFormat::kBf16)
+  MuseDeviceState(const MuseGlimmerGeometry& g, int ctx, KvFormat fmt = KvFormat::kBf16, bool paged = false)
       : geom(g), max_ctx(ctx), swa_cap(std::min(g.sliding_window, ctx)), kv_format(fmt) {
     if (!g.IsValid() || ctx <= 0 || ctx > g.max_context) {
       throw std::invalid_argument("muse_glimmer: invalid device state geometry or context");
     }
     const size_t eb = KvElementBytes(fmt);
-    const size_t swa_bytes = CheckedMul3(size_t(g.TotalSlidingLayers()), size_t(swa_cap), size_t(g.KvDim()) * eb);
-    const size_t full_bytes = CheckedMul3(size_t(g.TotalFullLayers()), size_t(max_ctx), size_t(g.KvDim()) * eb);
-    kv_arena = DeviceArena(2 * Align256(swa_bytes) + 2 * Align256(full_bytes));
+    const size_t kv_row_b = CheckedMulBytes(size_t(g.KvDim()), eb);
+    const size_t swa_bytes = CheckedMul3(size_t(g.TotalSlidingLayers()), size_t(swa_cap), kv_row_b);
+    const size_t full_bytes = paged ? 0 : CheckedMul3(size_t(g.TotalFullLayers()), size_t(max_ctx), kv_row_b);
+    const size_t arena_bytes = CheckedAddBytes(
+        CheckedMulBytes(2, Align256(swa_bytes)), CheckedMulBytes(2, Align256(full_bytes)));
+    kv_arena = DeviceArena(arena_bytes);
     swa_k = kv_arena.AllocBytes(swa_bytes);
     swa_v = kv_arena.AllocBytes(swa_bytes);
-    full_k = kv_arena.AllocBytes(full_bytes);
-    full_v = kv_arena.AllocBytes(full_bytes);
+    if (paged) {
+      table_arena = DeviceArena(CheckedMulBytes(MuseKvTableEntries(ctx), sizeof(*page_table)));
+      page_table = reinterpret_cast<uint8_t**>(table_arena.base);
+      HIP_OK(hipMemset(table_arena.base, 0, table_arena.capacity));
+    } else {
+      full_k = kv_arena.AllocBytes(full_bytes);
+      full_v = kv_arena.AllocBytes(full_bytes);
+    }
     HIP_OK(hipMemset(kv_arena.base, 0, kv_arena.capacity));
   }
 
@@ -93,12 +105,12 @@ struct MuseDeviceState {
     return reinterpret_cast<Kv*>(swa_v) + size_t(geom.SlidingLayerIndex(layer)) * size_t(swa_cap) * size_t(geom.KvDim());
   }
   template <class Kv>
-  Kv* FullK(int layer) const noexcept {
-    return reinterpret_cast<Kv*>(full_k) + size_t(geom.FullLayerIndex(layer)) * size_t(max_ctx) * size_t(geom.KvDim());
-  }
-  template <class Kv>
-  Kv* FullV(int layer) const noexcept {
-    return reinterpret_cast<Kv*>(full_v) + size_t(geom.FullLayerIndex(layer)) * size_t(max_ctx) * size_t(geom.KvDim());
+  MuseKvView<Kv> LayerKv(int layer) const noexcept {
+    const int visit = geom.FullLayerIndex(layer);
+    if (visit < 0) return {SwaK<Kv>(layer), SwaV<Kv>(layer)};
+    if (page_table) return {nullptr, nullptr, page_table, visit};
+    const size_t off = size_t(visit) * max_ctx * geom.KvDim();
+    return {static_cast<Kv*>(full_k) + off, static_cast<Kv*>(full_v) + off};
   }
 };
 
@@ -122,8 +134,9 @@ struct MuseVerifyStaging {
       throw std::invalid_argument("muse_glimmer: invalid verify staging dimensions");
     }
     const size_t eb = KvElementBytes(fmt);
-    const size_t bytes = CheckedMul3(size_t(g.TotalSlidingLayers()), size_t(cap_rows), size_t(g.KvDim()) * eb);
-    swa_arena = DeviceArena(2 * Align256(bytes));
+    const size_t kv_row_b = CheckedMulBytes(size_t(g.KvDim()), eb);
+    const size_t bytes = CheckedMul3(size_t(g.TotalSlidingLayers()), size_t(cap_rows), kv_row_b);
+    swa_arena = DeviceArena(CheckedMulBytes(2, Align256(bytes)));
     swa_k = swa_arena.AllocBytes(bytes);
     swa_v = swa_arena.AllocBytes(bytes);
   }
@@ -152,11 +165,21 @@ struct MuseDFlashDeviceState {
   int pending_pos0 = 0;
   int pending_count = 0;
 
-  explicit MuseDFlashDeviceState(const MuseGlimmerDFlashGeometry& g) : geom(g) {
+  struct Plan {
+    size_t kv_bytes, pending_bytes;
+    size_t Total() const { return CheckedAddBytes(CheckedMulBytes(2, Align256(kv_bytes)), Align256(pending_bytes)); }
+  };
+  static Plan Size(const MuseGlimmerDFlashGeometry& g) {
     if (!g.IsValid()) throw std::invalid_argument("muse_glimmer dflash: invalid device state geometry");
-    const size_t kv_bytes = CheckedMul3(size_t(g.layers), size_t(g.sliding_window), size_t(g.KvDim()) * sizeof(uint16_t));
-    const size_t pend_bytes = CheckedMul3(size_t(kPendingCap), size_t(g.FeatureWidth()), sizeof(float));
-    arena = DeviceArena(2 * Align256(kv_bytes) + Align256(pend_bytes));
+    const size_t kv_row_b = CheckedMulBytes(size_t(g.KvDim()), sizeof(uint16_t));
+    return {CheckedMul3(size_t(g.layers), size_t(g.sliding_window), kv_row_b),
+            CheckedMul3(size_t(kPendingCap), size_t(g.FeatureWidth()), sizeof(float))};
+  }
+
+  explicit MuseDFlashDeviceState(const MuseGlimmerDFlashGeometry& g) : geom(g) {
+    const auto plan = Size(g);
+    const auto [kv_bytes, pend_bytes] = plan;
+    arena = DeviceArena(plan.Total());
     k = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
     v = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
     pending_taps = reinterpret_cast<float*>(arena.AllocBytes(pend_bytes));
@@ -211,15 +234,18 @@ struct MusePrefixCache {
 
   size_t SnapshotBytes(const MuseGlimmerGeometry& g, int pos, KvFormat fmt,
                        const MuseGlimmerDFlashGeometry* dg) const {
+    if (pos < 0) throw std::invalid_argument("muse_glimmer: negative snapshot position");
     const size_t eb = KvElementBytes(fmt);
+    const size_t kv_row_b = CheckedMulBytes(size_t(g.KvDim()), eb);
     const size_t swa_rows = size_t(std::min(pos, g.sliding_window));
-    const size_t swa_b = CheckedMul3(size_t(g.TotalSlidingLayers()), swa_rows, size_t(g.KvDim()) * eb);
-    const size_t full_b = CheckedMul3(size_t(g.TotalFullLayers()), size_t(pos), size_t(g.KvDim()) * eb);
-    size_t tot = 2 * Align256(swa_b) + 2 * Align256(full_b);
+    const size_t swa_b = CheckedMul3(size_t(g.TotalSlidingLayers()), swa_rows, kv_row_b);
+    const size_t full_b = CheckedMul3(size_t(g.TotalFullLayers()), size_t(pos), kv_row_b);
+    size_t tot = CheckedAddBytes(CheckedMulBytes(2, Align256(swa_b)), CheckedMulBytes(2, Align256(full_b)));
     if (dg) {
       const size_t df_rows = size_t(std::min(pos, dg->sliding_window));
-      const size_t df_b = CheckedMul3(size_t(dg->layers), df_rows, size_t(dg->KvDim()) * sizeof(uint16_t));
-      tot += 2 * Align256(df_b);
+      const size_t df_row_b = CheckedMulBytes(size_t(dg->KvDim()), sizeof(uint16_t));
+      const size_t df_b = CheckedMul3(size_t(dg->layers), df_rows, df_row_b);
+      tot = CheckedAddBytes(tot, CheckedMulBytes(2, Align256(df_b)));
     }
     return tot;
   }
@@ -227,7 +253,9 @@ struct MusePrefixCache {
   void Capture(const std::array<uint8_t, 32>& tenant, const std::vector<int>& prompt_tokens,
                const MuseDeviceState& st, const MuseDFlashDeviceState* df, hipStream_t stream,
                bool refresh = false) {
-    if (max_bytes == 0 || prompt_tokens.empty() || st.pos != int(prompt_tokens.size())) return;
+    // Paged requests reuse full pages through the pool, not flat snapshots.
+    if (st.page_table || max_bytes == 0 || prompt_tokens.empty() || st.pos <= 0 ||
+        size_t(st.pos) != prompt_tokens.size()) return;
     const MuseGlimmerDFlashGeometry* dg = (df && df->end == st.pos) ? &df->geom : nullptr;
     const size_t need = SnapshotBytes(st.geom, st.pos, st.kv_format, dg);
     // Reuse or replace an existing exact cached prefix for the same tenant (upgrading if DFlash state is newly present).
@@ -243,7 +271,7 @@ struct MusePrefixCache {
       }
     }
     if (need > max_bytes) return;
-    while (!entries.empty() && used_bytes + need > max_bytes) {
+    while (!entries.empty() && need > max_bytes - used_bytes) {
       used_bytes -= entries.back().bytes;
       entries.pop_back();
     }
@@ -314,7 +342,7 @@ struct MusePrefixCache {
   // for longer wrapped snapshots, only full snapshot prefix matches are reused.
   int RestoreBestPrefix(const std::array<uint8_t, 32>& tenant, const std::vector<int>& prompt_tokens,
                         MuseDeviceState& st, MuseDFlashDeviceState* df, hipStream_t stream) {
-    if (entries.empty() || prompt_tokens.size() < 2) return 0;
+    if (st.page_table || entries.empty() || prompt_tokens.size() < 2) return 0;
     const int max_usable = std::min(int(prompt_tokens.size()) - 1, st.max_ctx - 1);
     if (max_usable < 1) return 0;
     auto best = entries.end();
@@ -453,23 +481,25 @@ struct MuseDeviceWorkspace {
       throw std::invalid_argument("muse_glimmer: invalid workspace parameters");
     }
     const size_t R = size_t(max_toks);
-    const size_t R_panel = ((R + 127u) / 128u) * 128u;
+    const size_t R_panel = CheckedAlignUp(R, 128u);
     const size_t D = size_t(g.hidden), I = size_t(g.intermediate), Q = size_t(g.QDim()), KV = size_t(g.KvDim());
     // Pre-transformed WHT / panel scratch: supports 4-job QKVGate or mlp_down for full PanelRows(R).
     exl3_xh_cap_halves = std::max(CheckedMul3(4, R_panel, D), CheckedMulBytes(R_panel, I));
     // Split-K partials: supports FrontDecode (R=1..8) and FrontWmmaSplitK (R=9..32) across all shapes.
-    const size_t max_o = std::max({2 * Q + 2 * KV, 2 * I, size_t(head_stride)});
+    const size_t qkvg = CheckedAddBytes(CheckedMulBytes(2, Q), CheckedMulBytes(2, KV));
+    const size_t two_i = CheckedMulBytes(2, I);
+    const size_t max_o = std::max({qkvg, two_i, size_t(head_stride)});
     exl3_partial_cap_floats = std::max({
         CheckedMulBytes(8, max_o),
-        CheckedMul3(32, 2, 2 * I),
+        CheckedMul3(32, 2, two_i),
         CheckedMul3(32, 6, D),
-        CheckedMul3(32, 4, 2 * Q + 2 * KV),
+        CheckedMul3(32, 4, qkvg),
     });
-    exl3_done_cap = (max_o + 127u) / 128u;
+    exl3_done_cap = CheckedAlignUp(max_o, 128u) / 128u;
 
     size_t total = 0;
     auto add = [&](size_t bytes) { total = CheckedAddBytes(total, Align256(bytes)); };
-    add(R * sizeof(int));
+    add(CheckedMulBytes(R, sizeof(int)));
     add(sizeof(int));
     add(sizeof(SlotMeta8));
     add(CheckedMul3(R, D, sizeof(float)));       // residual
@@ -486,17 +516,17 @@ struct MuseDeviceWorkspace {
     add(CheckedMulBytes(exl3_xh_cap_halves, sizeof(__half)));
     add(CheckedMulBytes(exl3_partial_cap_floats, sizeof(float)));
     add(CheckedMulBytes(exl3_done_cap, sizeof(unsigned)));
-    add(CheckedMul3(size_t(g.q_heads), size_t(kSplitKvMaxSplits), size_t(g.head_dim) * sizeof(float)));
+    add(CheckedMul3(size_t(g.q_heads), size_t(kSplitKvMaxSplits), CheckedMulBytes(size_t(g.head_dim), sizeof(float))));
     add(CheckedMul3(size_t(g.q_heads), size_t(kSplitKvMaxSplits), sizeof(float)));
     add(CheckedMul3(size_t(g.q_heads), size_t(kSplitKvMaxSplits), sizeof(float)));
-    add(size_t(kMaxSlotBatch) * sizeof(dflash::TreePaths));
-    add(size_t(kSampleMaxRows) * size_t(kSampleChunks) * sizeof(int));
-    add(size_t(kSampleMaxRows) * size_t(kSampleChunks) * sizeof(float));
-    add(size_t(kSampleMaxRows) * size_t(kSampleChunks) * sizeof(double));
-    add(size_t(kSampleMaxRows) * sizeof(int));
-    add(size_t(kSampleMaxRows) * sizeof(uint64_t));
-    add(size_t(kSampleMaxRows) * sizeof(uint64_t));
-    add(size_t(kSampleMaxRows) * sizeof(float));
+    add(CheckedMulBytes(size_t(kMaxSlotBatch), sizeof(dflash::TreePaths)));
+    add(CheckedMul3(size_t(kSampleMaxRows), size_t(kSampleChunks), sizeof(int)));
+    add(CheckedMul3(size_t(kSampleMaxRows), size_t(kSampleChunks), sizeof(float)));
+    add(CheckedMul3(size_t(kSampleMaxRows), size_t(kSampleChunks), sizeof(double)));
+    add(CheckedMulBytes(size_t(kSampleMaxRows), sizeof(int)));
+    add(CheckedMulBytes(size_t(kSampleMaxRows), sizeof(uint64_t)));
+    add(CheckedMulBytes(size_t(kSampleMaxRows), sizeof(uint64_t)));
+    add(CheckedMulBytes(size_t(kSampleMaxRows), sizeof(float)));
 
     arena = DeviceArena(total);
     auto alloc_f = [&](size_t count) { return reinterpret_cast<float*>(arena.AllocBytes(count * sizeof(float))); };
@@ -593,49 +623,74 @@ struct MuseDFlashDeviceWorkspace {
     if (!g.IsValid() || commit_rows < 1 || batch < 1 || batch > kMaxSlotBatch) {
       throw std::invalid_argument("muse_glimmer dflash: invalid workspace parameters");
     }
-    logits_stride_cap = int(((size_t(g.vocab) + 127u) / 128u) * 128u);
+    logits_stride_cap = CheckedIntSize(CheckedAlignUp(size_t(g.vocab), 128u));
     const size_t B = size_t(batch);
-    const size_t Bk = size_t(g.block_size) * B;
-    const size_t P = size_t(g.Proposals()) * B;
+    const size_t Bk = CheckedMulBytes(size_t(g.block_size), B);
+    const size_t P = CheckedMulBytes(size_t(g.Proposals()), B);
     const size_t D = size_t(g.hidden), I = size_t(g.intermediate), K = size_t(g.selector_top_k);
     const size_t C = size_t(commit_rows);
     const size_t F = size_t(g.FeatureWidth());
-    const size_t batch_commit = size_t(kDFlashMaxBlock * kMaxSlotBatch);
+    const size_t batch_commit = CheckedMulBytes(size_t(kDFlashMaxBlock), size_t(kMaxSlotBatch));
     exl3_xh_cap_halves = std::max({CheckedMulBytes(C, F), CheckedMul3(3, Bk, D), CheckedMulBytes(Bk, I)});
-    const size_t df_max_o = std::max({size_t(g.QDim() + 2 * g.KvDim()), 2 * I, D});
+    const size_t df_qkv = CheckedAddBytes(size_t(g.QDim()), CheckedMulBytes(2, size_t(g.KvDim())));
+    const size_t two_i = CheckedMulBytes(2, I);
+    const size_t df_max_o = std::max({df_qkv, two_i, D});
     exl3_partial_cap_floats = std::max({
         CheckedMul3(32, 10, D),
-        CheckedMul3(32, 2, 2 * I),
-        CheckedMul3(32, 4, size_t(g.QDim() + 2 * g.KvDim())),
+        CheckedMul3(32, 2, two_i),
+        CheckedMul3(32, 4, df_qkv),
     });
-    exl3_done_cap = (df_max_o + 127u) / 128u;
+    exl3_done_cap = CheckedAlignUp(df_max_o, 128u) / 128u;
 
     const std::vector<size_t> f32 = {
-        batch_commit * F, C * D, C * D, C * size_t(g.KvDim()), C * size_t(g.KvDim()),
-        Bk * D, Bk * D, Bk * D, Bk * D, Bk * size_t(g.ConvProjOut()), Bk * size_t(g.ConvProjOut()),
-        Bk * size_t(g.QDim()), Bk * size_t(g.KvDim()), Bk * size_t(g.KvDim()), Bk * size_t(g.QDim()),
-        Bk * I, Bk * I, P * D,
-        P * size_t(logits_stride_cap), P * size_t(kDFlashTopKChunks) * K,
-        P * K, P * size_t(g.selector_rank), P * K * K, P * K};
-    const std::vector<size_t> i32 = {Bk, P * size_t(kDFlashTopKChunks) * K, P * K, P, P};
+        CheckedMulBytes(batch_commit, F),
+        CheckedMulBytes(C, D),
+        CheckedMulBytes(C, D),
+        CheckedMulBytes(C, size_t(g.KvDim())),
+        CheckedMulBytes(C, size_t(g.KvDim())),
+        CheckedMulBytes(Bk, D),
+        CheckedMulBytes(Bk, D),
+        CheckedMulBytes(Bk, D),
+        CheckedMulBytes(Bk, D),
+        CheckedMulBytes(Bk, size_t(g.ConvProjOut())),
+        CheckedMulBytes(Bk, size_t(g.ConvProjOut())),
+        CheckedMulBytes(Bk, size_t(g.QDim())),
+        CheckedMulBytes(Bk, size_t(g.KvDim())),
+        CheckedMulBytes(Bk, size_t(g.KvDim())),
+        CheckedMulBytes(Bk, size_t(g.QDim())),
+        CheckedMulBytes(Bk, I),
+        CheckedMulBytes(Bk, I),
+        CheckedMulBytes(P, D),
+        CheckedMulBytes(P, size_t(logits_stride_cap)),
+        CheckedMul3(P, size_t(kDFlashTopKChunks), K),
+        CheckedMulBytes(P, K),
+        CheckedMulBytes(P, size_t(g.selector_rank)),
+        CheckedMul3(P, K, K),
+        CheckedMulBytes(P, K)};
+    const std::vector<size_t> i32 = {
+        Bk, CheckedMul3(P, size_t(kDFlashTopKChunks), K), CheckedMulBytes(P, K), P, P};
 
     size_t total = Align256(CheckedMulBytes(exl3_xh_cap_halves, sizeof(__half)));
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(exl3_partial_cap_floats, sizeof(float))));
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(exl3_done_cap, sizeof(unsigned))));
     total = CheckedAddBytes(total, Align256(sizeof(MuseDFlashBatchMeta8)));
-    for (size_t n : f32) total = CheckedAddBytes(total, Align256(n * sizeof(float) + 16));
-    for (size_t n : i32) total = CheckedAddBytes(total, Align256(n * sizeof(int) + 16));
+    for (size_t n : f32) total = CheckedAddBytes(total, Align256(CheckedAddBytes(CheckedMulBytes(n, sizeof(float)), 16)));
+    for (size_t n : i32) total = CheckedAddBytes(total, Align256(CheckedAddBytes(CheckedMulBytes(n, sizeof(int)), 16)));
     arena = DeviceArena(total);
     HIP_OK(hipMemset(arena.base, 0, arena.capacity));
 
-    exl3_xh = reinterpret_cast<__half*>(arena.AllocBytes(exl3_xh_cap_halves * sizeof(__half)));
-    exl3_partial = reinterpret_cast<float*>(arena.AllocBytes(exl3_partial_cap_floats * sizeof(float)));
-    exl3_done = reinterpret_cast<unsigned*>(arena.AllocBytes(exl3_done_cap * sizeof(unsigned)));
+    exl3_xh = reinterpret_cast<__half*>(arena.AllocBytes(CheckedMulBytes(exl3_xh_cap_halves, sizeof(__half))));
+    exl3_partial = reinterpret_cast<float*>(arena.AllocBytes(CheckedMulBytes(exl3_partial_cap_floats, sizeof(float))));
+    exl3_done = reinterpret_cast<unsigned*>(arena.AllocBytes(CheckedMulBytes(exl3_done_cap, sizeof(unsigned))));
     meta_dev = reinterpret_cast<MuseDFlashBatchMeta8*>(arena.AllocBytes(sizeof(MuseDFlashBatchMeta8)));
     size_t fi = 0;
-    auto Fp = [&]() { return reinterpret_cast<float*>(arena.AllocBytes(f32[fi++] * sizeof(float) + 16)); };
+    auto Fp = [&]() {
+      return reinterpret_cast<float*>(arena.AllocBytes(CheckedAddBytes(CheckedMulBytes(f32[fi++], sizeof(float)), 16)));
+    };
     size_t ii = 0;
-    auto Ip = [&]() { return reinterpret_cast<int*>(arena.AllocBytes(i32[ii++] * sizeof(int) + 16)); };
+    auto Ip = [&]() {
+      return reinterpret_cast<int*>(arena.AllocBytes(CheckedAddBytes(CheckedMulBytes(i32[ii++], sizeof(int)), 16)));
+    };
     ctx_taps = Fp(); ctx_proj = Fp(); ctx_hidden = Fp(); ctx_k = Fp(); ctx_v = Fp();
     res = Fp(); h = Fp(); y = Fp(); m = Fp(); cp = Fp(); mp = Fp();
     q = Fp(); kb = Fp(); vb = Fp(); att = Fp();
@@ -682,20 +737,30 @@ struct VisionWorkspace {
   size_t tmp_bytes = 0;
 
   VisionWorkspace(const VisionGeometry& v, int context, const std::function<void(size_t)>& check = {})
-      : geom(v), patches(4 * std::min(context, v.max_tokens)) {
-    const int wide = std::max({v.intermediate, 3 * v.hidden, v.patch_dim, v.projector / 4});
-    const int residual = std::max({v.hidden, v.text / 4, v.projector / 4});
-    const size_t pixels = Align256(size_t(patches) * (v.patch_dim / 2));
-    const size_t indices = Align256(size_t(patches) * sizeof(VisionPatch));
-    auto bytes = [&](int cols) { return Align256(size_t(patches) * cols * sizeof(float)); };
-    const size_t total = pixels + indices + bytes(residual) + bytes(v.hidden) + bytes(wide);
+      : geom(v), patches(0) {
+    if (context <= 0 || v.max_tokens <= 0 || v.hidden <= 0 || v.intermediate <= 0 ||
+        v.patch_dim <= 0 || (v.patch_dim % 2) != 0 || v.projector <= 0 || v.text <= 0) {
+      throw std::invalid_argument("muse_glimmer: invalid vision workspace geometry");
+    }
+    const size_t patch_count = CheckedMulBytes(4, size_t(std::min(context, v.max_tokens)));
+    patches = CheckedIntSize(patch_count);
+    const size_t wide = std::max({size_t(v.intermediate), CheckedMulBytes(3, size_t(v.hidden)),
+                                  size_t(v.patch_dim), size_t(v.projector / 4)});
+    const size_t residual = std::max({size_t(v.hidden), size_t(v.text / 4), size_t(v.projector / 4)});
+    const size_t pixels = Align256(CheckedMulBytes(patch_count, size_t(v.patch_dim / 2)));
+    const size_t indices = Align256(CheckedMulBytes(patch_count, sizeof(VisionPatch)));
+    auto bytes = [&](size_t cols) { return Align256(CheckedMul3(patch_count, cols, sizeof(float))); };
+    const size_t x_bytes = bytes(residual);
+    const size_t norm_bytes = bytes(size_t(v.hidden));
+    tmp_bytes = bytes(wide);
+    const size_t total = CheckedAddBytes(CheckedAddBytes(pixels, indices),
+                                         CheckedAddBytes(CheckedAddBytes(x_bytes, norm_bytes), tmp_bytes));
     if (check) check(total);
     arena = DeviceArena(total);
     rgb = arena.AllocBytes(pixels);
     order = reinterpret_cast<VisionPatch*>(arena.AllocBytes(indices));
-    x = reinterpret_cast<float*>(arena.AllocBytes(bytes(residual)));
-    norm = reinterpret_cast<float*>(arena.AllocBytes(bytes(v.hidden)));
-    tmp_bytes = bytes(wide);
+    x = reinterpret_cast<float*>(arena.AllocBytes(x_bytes));
+    norm = reinterpret_cast<float*>(arena.AllocBytes(norm_bytes));
     tmp = reinterpret_cast<float*>(arena.AllocBytes(tmp_bytes));
   }
 };

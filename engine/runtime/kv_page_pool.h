@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <list>
 #include <stdexcept>
 #include <unordered_map>
@@ -116,6 +117,8 @@ class KvPagePool {
   bool IdleShrinkReleasesAll() const noexcept { return config_.cold_max_idle_seconds > 0.0 && sequences_.empty(); }
   uint32_t ExpiredColdPages() const noexcept { return expired_cold_pages_; }
   inline void ExpireColdPages(double now_s) noexcept;
+  template <class Stored>
+  inline uint32_t ExpireStrandedPages(double now_s, std::span<const uint32_t> off_grid_nodes, Stored&& stored);
   inline bool CanShrinkTailSegment() const noexcept;
   inline ShrinkResult BeginShrinkTailSegment(PoolClock clock, bool allow_spill_cold,
                                              ShrinkReason reason = ShrinkReason::Manual);
@@ -275,7 +278,8 @@ class KvPagePool {
                             std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                             const PrefixPlan& plan, AdmitResult* out_result = nullptr,
                             size_t max_prefix_match_tokens = std::numeric_limits<size_t>::max(),
-                            bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {}) {
+                            bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {},
+                            PrefixUse use = PrefixUse::Prompt) {
     if (seq_id == 0 || tokens.empty() ||
         tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
         sequences_.contains(seq_id)) {
@@ -310,10 +314,10 @@ class KvPagePool {
     }
     if (!valid || cold != plan.cold_matched_pages) {
       return OpenSequence(seq_id, tenant, tokens, images, clock, admit_order, out_result,
-                          max_prefix_match_tokens, canonicalize_unmatched, chain);
+                          max_prefix_match_tokens, canonicalize_unmatched, chain, use);
     }
     return OpenSequenceFromPlan(seq_id, tenant, tokens, images, clock, admit_order, plan, out_result,
-                                canonicalize_unmatched, chain);
+                                canonicalize_unmatched, chain, use);
   }
 
   // Opens an active sequence, sharing matched prefix pages (up to max_prefix_match_tokens) zero-copy
@@ -324,7 +328,8 @@ class KvPagePool {
                     std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                     AdmitResult* out_result = nullptr,
                     size_t max_prefix_match_tokens = std::numeric_limits<size_t>::max(),
-                    bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {}) {
+                    bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {},
+                    PrefixUse use = PrefixUse::Prompt) {
     if (seq_id == 0 || tokens.empty() ||
         tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
         sequences_.contains(seq_id)) {
@@ -332,19 +337,20 @@ class KvPagePool {
     }
     const PrefixPlan plan = PlanPrefix(tenant, tokens, images, max_prefix_match_tokens, chain);
     return OpenSequenceFromPlan(seq_id, tenant, tokens, images, clock, admit_order, plan, out_result,
-                                canonicalize_unmatched, chain);
+                                canonicalize_unmatched, chain, use);
   }
 
  private:
   bool OpenSequenceFromPlan(uint64_t seq_id, const StateTenant& tenant, std::span<const int32_t> tokens,
                             std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                             const PrefixPlan& plan, AdmitResult* out_result,
-                            bool canonicalize_unmatched, std::span<const TenantSpan> chain) {
+                            bool canonicalize_unmatched, std::span<const TenantSpan> chain, PrefixUse use) {
     if (!CanAdmitPlan(plan)) return false;
 
     ActiveSequence seq;
     seq.request_id = seq_id;
     seq.admit_order = admit_order;
+    seq.use = use;
     seq.tenant = tenant;
     seq.chain.assign(chain.begin(), chain.end());
     seq.tokens.assign(tokens.begin(), tokens.end());
@@ -356,7 +362,7 @@ class KvPagePool {
     for (size_t i = 0; i < plan.matched_nodes.size(); ++i) {
       const uint32_t node_id = plan.matched_nodes[i];
       const int32_t page_id = plan.matched_page_ids[i];
-      PinTreeNodeActive(node_id, /*promote=*/true);
+      PinTreeNodeActive(node_id, use == PrefixUse::Prompt);
       seq.page_ids.push_back(page_id);
       seq.block_hashes.push_back(plan.matched_hashes[i]);
       ++stats_.prefix_page_hits;
@@ -764,6 +770,8 @@ class KvPagePool {
     node.gdp_checkpoint = GdpCheckpointMeta{checkpoint_id, token_pos, bytes};
     gdp_checkpoint_bytes_ = KvSaturatingAdd(gdp_checkpoint_bytes_, bytes);
     ++stats_.gdp_checkpoints_attached;
+    RestartColdAge(it->second);  // A resume can use these pages again.
+    RestartUse(it->second);
     return true;
   }
 
@@ -824,6 +832,7 @@ class KvPagePool {
     }
 
     RestartColdAge(parent);
+    RestartUse(parent);  // Before the pin, which would give the parent alone a new use.
     // Only cold leaves can be evicted. Pinning the parent protects the entire ancestor chain.
     const bool pin_parent = parent != kInvalidTreeNode && AllocatableFreePages() == 0;
     if (pin_parent) PinTreeNodeActive(parent, /*promote=*/false);
@@ -849,10 +858,17 @@ class KvPagePool {
   bool ReleaseSequence(uint64_t seq_id, bool keep_in_cache = true) {
     const auto it = sequences_.find(seq_id);
     if (it == sequences_.end()) return false;
+    ++use_clock_;
     // Release from tip toward root so children detach cleanly before parents if keep_in_cache is false.
     const auto page_ids = std::move(it->second.page_ids);
     sequences_.erase(it);
+    // A hit deep in a sequence, unlike a shared system prompt, indicates reuse of a large session.
+    constexpr size_t kLargePages = (100000 + kKvPageTokens - 1) / kKvPageTokens;
+    const auto anchor = page_ids.size() >= kLargePages ? pages_[page_ids[kLargePages - 1]].tree_node : kInvalidTreeNode;
+    const bool hot = keep_in_cache && anchor != kInvalidTreeNode && nodes_[anchor].proven;
     for (auto rit = page_ids.rbegin(); rit != page_ids.rend(); ++rit) {
+      const auto node = pages_[*rit].tree_node;
+      if (hot && node != kInvalidTreeNode) nodes_[node].hot_large = true;
       ReleaseActivePage(*rit, keep_in_cache);
     }
     return true;
@@ -915,76 +931,43 @@ class KvPagePool {
     };
   }
 
-  // Evicts one cold leaf (probation first, then LRU protected) in O(1).
-  // When allow_spill is true, reserve space through SpillBudget before queuing the victim.
-  EvictResult EvictOneColdLeaf(PoolClock clock, bool allow_spill = true) {
-    EvictResult out;
-    if (allow_spill && ColdLeafCount() != 0) {
-      const uint32_t victim = probation_leaves_.empty() ? protected_leaves_.front() : probation_leaves_.front();
-      const auto& checkpoint = nodes_[victim].gdp_checkpoint;
-      // Background eviction can wait for checkpoint space. Urgent allocation remains nonblocking.
-      if (checkpoint && spill_budget_.CheckpointQueueBusy(checkpoint->bytes)) {
-        QueueWriteThrough(victim);
-        return out;
-      }
-    }
-    uint32_t node_id = kInvalidTreeNode;
-    if (!probation_leaves_.empty()) {
-      node_id = probation_leaves_.front();
-      probation_leaves_.pop_front();
-      out.from_probation = true;
-      ++stats_.probation_evictions;
-    } else if (!protected_leaves_.empty()) {
-      node_id = protected_leaves_.front();
-      protected_leaves_.pop_front();
-      out.from_probation = false;
-      ++stats_.protected_evictions;
-    } else {
-      return out;
-    }
+  // An allocation takes the leaves that no prompt used again first, so one long prompt does not flush the proven prefixes.
+  // A contraction takes the least recently used leaf. The last turn of a conversation is not proven and its earlier turns
+  // are, so the first order would take the last turn of each conversation in turn.
+  enum class EvictOrder : uint8_t { UnprovenFirst, LeastRecentlyUsed };
 
-    TreeNode& node = nodes_[node_id];
-    node.in_eviction_list = EvictionTier::None;
-    const int32_t page_id = node.page_id;
-    const PageKey key = node.key;
-    out.evicted_gdp_checkpoint = DetachColdLeafNode(node_id);
-
-    PageDesc& page = pages_[static_cast<size_t>(page_id)];
-    page.tree_node = kInvalidTreeNode;
-    page.partial_len = 0;
-
-    out.evicted = true;
-    out.page_id = page_id;
-    ++stats_.cold_evictions;
-
-    if (!allow_spill) {
-      TransitionColdToFree(page_id);
-      out.bypassed_spill = true;
-      ++stats_.urgent_spill_bypasses;
-      return out;
-    }
-
-    SpillTicket ticket;
-    const SpillDecision decision =
-        spill_budget_.TryEnqueue(config_.page_bytes, clock.now_s, clock.day_id, clock.nvme_temp_c, ticket);
-    out.spill_decision = decision;
-
-    if (decision == SpillDecision::Enqueue) {
-      ClearColdAge(page_id);
-      page.state = PageState::Spilling;
-      --counts_.cold_cached_pages;
-      ++counts_.spilling_pages;
-      SegmentDesc& seg = SegmentForPage(page_id);
-      --seg.pages_cold;
-      ++seg.pages_spilling;
-      spilling_.emplace(page_id, SpillingEntry{key, ticket});
-      enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, out.evicted_gdp_checkpoint, !out.from_probation});
-      ++stats_.spills_enqueued;
-    } else {
-      TransitionColdToFree(page_id);
-    }
-    return out;
+  // The host can evict a payload while its page still carries the checkpoint ID. Each controller
+  // owns its pool and installs a read-only probe of the live store before the first open.
+  enum class CheckpointRetention { Missing, Resident, Shared };
+  void SetCheckpointRetention(std::function<CheckpointRetention(uint64_t)> probe) {
+    checkpoint_retention_ = std::move(probe);
   }
+
+  struct TailCharge {
+    size_t full_pages = 0;
+    size_t count = 0;
+    size_t suffix_rows = 0;
+    double bytes = 0;
+  };
+  // A partial state of the host store: `full_pages` pages of a text, of which the last one has the key, and then `suffix`.
+  struct TailState {
+    const PageKey* last_full_key;
+    size_t full_pages;
+    std::span<const int32_t> suffix;
+    std::optional<uint32_t> node{};  // of the key, from its first lookup
+  };
+  using TailStates = std::vector<TailState>;
+  // `list` appends each partial state that has a full page. The pool calls it at most once for each victim and uses the
+  // keys and tokens before it returns, so the store can change between two evictions.
+  void SetTailCharge(std::function<TailCharge(const PageKey&)> probe, std::function<void(TailStates&)> list) {
+    tail_charge_ = std::move(probe);
+    list_tail_states_ = std::move(list);
+  }
+
+  // A fixed window of leaves bounds the number of checkpoint probes.
+  // When allow_spill is true, reserve space through SpillBudget before queuing the victim.
+  inline EvictResult EvictOneColdLeaf(PoolClock clock, bool allow_spill = true,
+                                     EvictOrder order = EvictOrder::UnprovenFirst);
 
   SpillDecision TryReservePageWriteThrough(PoolClock clock, SpillTicket& ticket_out) {
     return spill_budget_.TryReserveWriteThrough(config_.page_bytes, clock.now_s, clock.day_id,
@@ -1007,9 +990,12 @@ class KvPagePool {
   }
 
   // A page and its checkpoint are independent writes. Keep the node queued until both have reservations.
+  // A decode step can call this with thousands of active pages in the queue. A scan offers and drops nothing until a
+  // queued page becomes cold or its node ends (write_through_changes_), so the calls between return at once.
   template<class Enqueue>
   void DrainProvenWriteThroughs(Enqueue enqueue) {
-    if (write_through_nodes_.empty()) return;
+    if (write_through_nodes_.empty() || write_through_scanned_ == write_through_changes_) return;
+    const uint64_t changes = write_through_changes_;
     std::vector<uint32_t> remaining;
     remaining.reserve(write_through_nodes_.size());
     bool stopped = false;
@@ -1026,6 +1012,7 @@ class KvPagePool {
       remaining.push_back(id);
     }
     write_through_nodes_.swap(remaining);
+    if (!stopped) write_through_scanned_ = changes;
   }
 
   // Completes an async SSD spill for `page_id`, returning the physical page to Free in O(1).
@@ -1079,12 +1066,15 @@ class KvPagePool {
     bool alive = false;
     bool proven = false;
     bool write_through_queued = false;
+    bool hot_large = false;
     int32_t page_id = kInvalidPageId;
     uint32_t parent = kInvalidTreeNode;
     PageKey key{};
     std::array<int32_t, kKvPageTokens> tokens{};
     std::vector<uint32_t> children;
     std::optional<GdpCheckpointMeta> gdp_checkpoint;
+    uint64_t last_use = 0;    // use_clock_ when its page became cold. No ancestor has a lower value.
+    uint64_t reach_mark = 0;  // reach_scan_ of the last scan that found a checkpoint at or after this node
     EvictionTier in_eviction_list = EvictionTier::None;
     std::list<uint32_t>::iterator list_it{};
   };
@@ -1099,6 +1089,7 @@ class KvPagePool {
     uint64_t admit_order = 0;
     StateTenant tenant = kLocalTenant;
     TenantChain chain;
+    PrefixUse use = PrefixUse::Prompt;
     std::vector<int32_t> tokens;
     std::vector<ImageSpanDesc> images;
     // Change the generation with every physical ID edit, including same-length
@@ -1109,30 +1100,64 @@ class KvPagePool {
     uint32_t partial_tokens = 0;
   };
 
-  void RemoveFromEvictionList(uint32_t node_id) noexcept {
-    TreeNode& node = nodes_[node_id];
-    if (node.in_eviction_list == EvictionTier::Probation) {
-      probation_leaves_.erase(node.list_it);
-    } else if (node.in_eviction_list == EvictionTier::Protected) {
-      protected_leaves_.erase(node.list_it);
-    }
-    node.in_eviction_list = EvictionTier::None;
+  inline CheckpointRetention Retention(const TreeNode& node) const;
+  inline double RecoveryPrice(uint32_t node_id, bool grid, const TailCharge& tails, std::optional<TailStates>& states) const;
+  inline std::list<uint32_t>::iterator AllocationVictim(std::list<uint32_t>& leaves) const;
+
+  bool NextVictimIsUnproven(EvictOrder order) const {
+    if (probation_leaves_.empty() || protected_leaves_.empty()) return !probation_leaves_.empty();
+    return order == EvictOrder::UnprovenFirst ||
+           nodes_[probation_leaves_.front()].last_use <= nodes_[protected_leaves_.front()].last_use;
   }
 
-  void AddToEvictionListIfColdLeaf(uint32_t node_id) {
+  // The place of a leaf that left its eviction list: `at` is the leaf after it in the list of `tier`.
+  struct LeafGap {
+    EvictionTier tier = EvictionTier::None;
+    std::list<uint32_t>::iterator at{};
+  };
+
+  LeafGap RemoveFromEvictionList(uint32_t node_id) noexcept {
+    TreeNode& node = nodes_[node_id];
+    LeafGap gap{node.in_eviction_list, {}};
+    if (node.in_eviction_list == EvictionTier::Probation) {
+      gap.at = probation_leaves_.erase(node.list_it);
+    } else if (node.in_eviction_list == EvictionTier::Protected) {
+      gap.at = protected_leaves_.erase(node.list_it);
+    }
+    node.in_eviction_list = EvictionTier::None;
+    return gap;
+  }
+
+  // A reload uses the whole prefix, as an open does. The pages of one reload share a stamp, so only the first walk is long.
+  void RestartUse(uint32_t node_id) {
+    if (node_id == kInvalidTreeNode || nodes_[node_id].last_use == use_clock_) return;
+    RemoveFromEvictionList(node_id);
+    for (uint32_t up = node_id; up != kInvalidTreeNode && nodes_[up].last_use < use_clock_; up = nodes_[up].parent) {
+      nodes_[up].last_use = use_clock_;
+    }
+    AddToEvictionListIfColdLeaf(node_id);
+  }
+
+  void AddToEvictionListIfColdLeaf(uint32_t node_id) { AddToEvictionListIfColdLeaf(node_id, LeafGap{}); }
+  // `near`: where the search for the place starts, when it is in the list of this node. The place does not depend on it.
+  void AddToEvictionListIfColdLeaf(uint32_t node_id, LeafGap near) {
     TreeNode& node = nodes_[node_id];
     if (!node.alive || node.in_eviction_list != EvictionTier::None) return;
     const PageDesc& page = pages_[static_cast<size_t>(node.page_id)];
     if (page.state != PageState::ColdCached || !node.children.empty()) return;
-    if (node.proven) {
-      protected_leaves_.push_back(node_id);
-      node.list_it = std::prev(protected_leaves_.end());
-      node.in_eviction_list = EvictionTier::Protected;
-    } else {
-      probation_leaves_.push_back(node_id);
-      node.list_it = std::prev(probation_leaves_.end());
-      node.in_eviction_list = EvictionTier::Probation;
+    // Oldest use first. The parent of an evicted leaf is as old as the leaf, so it goes next in its list: the pool gives up
+    // one conversation from its end and does not take the end of each one in turn.
+    const EvictionTier tier = node.proven ? EvictionTier::Protected : EvictionTier::Probation;
+    auto& leaves = node.proven ? protected_leaves_ : probation_leaves_;
+    auto at = leaves.end();
+    if (!leaves.empty() && nodes_[leaves.back()].last_use > node.last_use) {
+      // The place is before the first leaf that is not older.
+      at = near.tier == tier ? near.at : leaves.begin();
+      while (at != leaves.begin() && nodes_[*std::prev(at)].last_use >= node.last_use) --at;
+      while (at != leaves.end() && nodes_[*at].last_use < node.last_use) ++at;
     }
+    node.list_it = leaves.insert(at, node_id);
+    node.in_eviction_list = tier;
   }
 
   void QueueWriteThrough(uint32_t node_id) {
@@ -1140,6 +1165,7 @@ class KvPagePool {
     if (node.write_through_queued) return;
     write_through_nodes_.push_back(node_id);
     node.write_through_queued = true;
+    ++write_through_changes_;
   }
 
   void PromoteNode(uint32_t node_id) {
@@ -1166,6 +1192,8 @@ class KvPagePool {
     std::vector<int32_t> free_list;
   };
 
+  struct ColdPageScan;  // kv_page_pool_segments.h
+
   uint32_t SegmentIndex(int32_t page_id) const noexcept {
     return static_cast<uint32_t>(page_id) / pages_per_segment_;
   }
@@ -1177,11 +1205,13 @@ class KvPagePool {
   // kv_page_pool_segments.h: private dynamic segment helpers.
   inline uint32_t AppendSegmentInternal(bool count_as_expand);
   inline void RecordShrinkEvictions(const ShrinkResult& res, ShrinkReason reason, double now_s);
-  inline void EvictColdSubtree(uint32_t node_id, uint32_t retiring_seg_id, PoolClock clock,
-                               bool allow_spill_retiring);
+  inline void EvictColdSubtree(uint32_t root, uint32_t retiring_seg_id, PoolClock clock, bool allow_spill_retiring);
+  inline void EvictColdLeafOfSegment(uint32_t node_id, uint32_t retiring_seg_id, PoolClock clock,
+                                     bool allow_spill_retiring);
   inline int32_t PopLowestFreePage() noexcept;
   inline int32_t AllocateOneFreePageOutsideRetiring(PoolClock clock);
-  inline void RelocateActivePage(int32_t src_pid, int32_t dst_pid, std::unordered_set<uint64_t>& remapped_set);
+  inline void RelocateActivePage(int32_t src_pid, int32_t dst_pid);
+  inline void RelocateColdPage(int32_t src_pid, int32_t dst_pid);
 
   // kv_page_pool_invariants.h: private invariant verifier sub-checks.
   inline std::vector<uint32_t> CheckActiveSequencesInvariants() const;
@@ -1259,7 +1289,7 @@ class KvPagePool {
       const TreeNode& existing = nodes_[it->second];
       if (existing.alive && existing.parent == parent_node &&
           std::equal(existing.tokens.begin(), existing.tokens.end(), block_tokens.begin())) {
-        PinTreeNodeActive(it->second, /*promote=*/true);
+        PinTreeNodeActive(it->second, seq.use == PrefixUse::Prompt);
         seq.page_ids[block_idx] = existing.page_id;
         seq.mapping_generation = ++mapping_nonce_;
         seq.block_hashes.push_back(block_hash);
@@ -1291,7 +1321,8 @@ class KvPagePool {
     return dedup_count;
   }
 
-  std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id) {
+  // `gap`: the place that the node had in its eviction list. Its parent is as old or newer, so it goes near there.
+  std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id, LeafGap gap) {
     TreeNode& node = nodes_[node_id];
     const uint32_t parent_id = node.parent;
     std::optional<GdpCheckpointMeta> evicted_gdp = node.gdp_checkpoint;
@@ -1306,6 +1337,7 @@ class KvPagePool {
       hash_index_.erase(it);
     }
     node.alive = false;
+    if (node.write_through_queued) ++write_through_changes_;
     node.gdp_checkpoint.reset();
     node.children.clear();
     free_node_slots_.push_back(node_id);
@@ -1317,7 +1349,7 @@ class KvPagePool {
         *it = parent.children.back();
         parent.children.pop_back();
       }
-      AddToEvictionListIfColdLeaf(parent_id);
+      AddToEvictionListIfColdLeaf(parent_id, gap);
     }
     return evicted_gdp;
   }
@@ -1380,6 +1412,8 @@ class KvPagePool {
     if (page.tree_node != kInvalidTreeNode) {
       if (keep_in_cache || !nodes_[page.tree_node].children.empty()) {
         page.state = PageState::ColdCached;
+        if (nodes_[page.tree_node].write_through_queued) ++write_through_changes_;
+        nodes_[page.tree_node].last_use = use_clock_;
         --counts_.active_unique_pages;
         ++counts_.cold_cached_pages;
         --seg.pages_active;
@@ -1387,8 +1421,7 @@ class KvPagePool {
         AddToEvictionListIfColdLeaf(page.tree_node);
       } else {
         const uint32_t node_id = page.tree_node;
-        RemoveFromEvictionList(node_id);
-        DetachColdLeafNode(node_id);
+        DetachColdLeafNode(node_id, RemoveFromEvictionList(node_id));
         page.state = PageState::Free;
         page.tree_node = kInvalidTreeNode;
         page.partial_len = 0;
@@ -1436,13 +1469,19 @@ class KvPagePool {
     return out;
   }
 
+  std::function<CheckpointRetention(uint64_t)> checkpoint_retention_;
+  std::function<TailCharge(const PageKey&)> tail_charge_;
+  std::function<void(TailStates&)> list_tail_states_;
   KvPagePoolConfig config_{};
   SpillBudget spill_budget_;
   PoolCounts counts_{};
   PoolStats stats_{};
   double last_shrink_log_s_ = -std::numeric_limits<double>::infinity();
   double last_expire_scan_s_ = -std::numeric_limits<double>::infinity();
+  double last_stranded_scan_s_ = -std::numeric_limits<double>::infinity();
   uint32_t expired_cold_pages_ = 0;  // Part of counts_.cold_cached_pages.
+  uint64_t use_clock_ = 0;           // the number of released sequences
+  uint64_t reach_scan_ = 0;
 
   uint32_t pages_per_segment_ = 0;
   uint32_t min_segments_ = 1;
@@ -1453,6 +1492,8 @@ class KvPagePool {
   std::unordered_map<int32_t, SpillingEntry> spilling_;
   std::vector<EnqueuedSpillDesc> enqueued_spills_;
   std::vector<uint32_t> write_through_nodes_;
+  uint64_t write_through_changes_ = 0;  // counts each event that can give DrainProvenWriteThroughs work
+  uint64_t write_through_scanned_ = 0;  // the count at the start of its last scan that offered every cold page
 
   std::vector<TreeNode> nodes_;
   std::vector<uint32_t> free_node_slots_;
@@ -1470,6 +1511,7 @@ class KvPagePool {
 }  // namespace crucible
 
 // Member definitions and FIFO admission controller, one header for each concern.
+#include "kv_page_pool_eviction.h"
 #include "kv_page_pool_segments.h"
 #include "kv_page_pool_invariants.h"
 #include "kv_page_pool_admission.h"

@@ -16,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -103,6 +104,8 @@ class Constraint {
   bool Free() const { return phase_ == Phase::kInThink && (start_ || think_min_token_ <= 0) && !text_mask_; }
   int Vocab() const { return vocab_; }
   int StopToken() const { return stop_; }
+  double LastFillUs() const { return last_fill_us_; }
+  void SetLastFillUs(double us) { last_fill_us_ = us; }
   // A model can list a second end-of-turn ID as ordinary vocabulary. Only the grammar stop can
   // finish a mandatory answer. Usually all other stops are already absent from the shared mask.
   bool ExcludeOtherStops(std::span<const int> ids) {
@@ -142,7 +145,8 @@ class Constraint {
     }
     if (phase_ == Phase::kInThink) {
       if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
-      if (start_ && token == call_start_) return OpenThoughtCall(token);
+      // A grammar without calls refuses the call start. The thought then holds it as text, as the mask permits.
+      if (start_ && token == call_start_ && AllowsReasoning(token) && OpenThoughtCall(token)) return true;
       if (!AllowsReasoning(token)) return false;
       history_.push_back(kFree);
       return true;
@@ -219,17 +223,17 @@ class Constraint {
       if (think_end_ >= 0 && think_end_ < vocab_) words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
       return;
     }
-    words.assign((size_t(vocab_) + 31) / 32, 0);
     if (phase_ == Phase::kInThink) {
-      if (start_ || think_min_token_ <= 0) {
-        for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
-      } else {
-        if (think_end_ >= 0 && think_end_ < vocab_)
-          words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
-        for (int t = think_min_token_; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
-      }
+      const int first = start_ ? 0 : std::clamp(think_min_token_, 0, vocab_);
+      words.assign((size_t(vocab_) + 31) / 32, ~uint32_t{0});
+      std::fill_n(words.begin(), first / 32, 0);
+      if (first % 32) words[size_t(first) / 32] <<= first % 32;
+      if (think_end_ >= 0 && think_end_ < vocab_)
+        words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+      if (vocab_ % 32) words.back() &= (1u << (vocab_ % 32)) - 1;
       return;
     }
+    words.assign((size_t(vocab_) + 31) / 32, 0);
     if (phase_ == Phase::kThoughtCall) {
       if (!thought_calls_.back()->Terminated()) {
         thought_calls_.back()->FillMask(words);
@@ -290,6 +294,7 @@ class Constraint {
   std::shared_ptr<const std::vector<uint32_t>> text_mask_;
   Phase phase_;
   bool dead_end_ = false;
+  double last_fill_us_ = -1.0;
   std::vector<uint8_t> history_;
 };
 
@@ -504,7 +509,7 @@ inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Option
 // candidate is legal (with at least one extra legal finite token), the unmasked top-k set equals the masked top-k set
 // bit-for-bit without building a full vocabulary bitmask.
 inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampling::Options& options,
-                       uint64_t seed, uint64_t position) {
+                       uint64_t seed, uint64_t position, std::span<const uint32_t> prefilled_mask = {}) {
   const bool filtered = options.top_k > 0 || options.top_p < 1 || options.min_p > 0;
   if (c.Free() || !filtered) {
     const int drawn = sampling::FromLogits(logits, options).KeyedSample(seed, position);
@@ -518,8 +523,8 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
     c.counts.fallback_us += constraint_detail::Since(start);
     return target;
   }
-  if (options.temperature > 0 && options.top_k > 0 && options.top_k <= constraint_detail::kFastTopKMax &&
-      size_t(options.top_k) < logits.size()) {
+  if (prefilled_mask.empty() && options.temperature > 0 && options.top_k > 0 &&
+      options.top_k <= constraint_detail::kFastTopKMax && size_t(options.top_k) < logits.size()) {
     if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
       throw std::invalid_argument(error);
     auto top = sampling::TopCandidates(logits, {}, size_t(options.top_k));
@@ -537,8 +542,12 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
   }
   const auto start = std::chrono::steady_clock::now();
   std::vector<uint32_t> mask;
-  c.FillMask(mask);
-  const int target = MaskedKeyedDraw(logits, options, mask, seed, position);
+  std::span<const uint32_t> active_mask = prefilled_mask;
+  if (active_mask.empty()) {
+    c.FillMask(mask);
+    active_mask = mask;
+  }
+  const int target = MaskedKeyedDraw(logits, options, active_mask, seed, position);
   if (target < 0 || !c.Accept(target)) return constraint_detail::DeadEndToken(c);
   c.counts.fallback_us += constraint_detail::Since(start);
   return target;
@@ -549,7 +558,8 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
 // reads legal IDs only, so a penalty can change which legal ID wins but never makes a refused ID possible. A neutral
 // request never calls this: it keeps ChooseGreedy (the device ID) or ChooseKeyed on the raw row. Commits the token.
 inline int ChoosePenalized(Constraint& c, std::span<const float> logits, const sampling::Options& options,
-                           const sampling::PenaltyHistory& history, uint64_t position) {
+                           const sampling::PenaltyHistory& history, uint64_t position,
+                           std::span<const uint32_t> prefilled_mask = {}) {
   if (!options.Penalized() || !history.Active()) throw std::logic_error("ChoosePenalized needs an active penalty");
   if (options.temperature == 0) {
     // The penalized argmax of the full row stands in for the device ID: legal, it is the masked argmax too.
@@ -562,7 +572,7 @@ inline int ChoosePenalized(Constraint& c, std::span<const float> logits, const s
   }
   std::vector<float> row(logits.begin(), logits.end());
   history.Apply(row, options);
-  return ChooseKeyed(c, row, options, options.seed, position);
+  return ChooseKeyed(c, row, options, options.seed, position, prefilled_mask);
 }
 
 // Cuts a draft chain at its first draft that the grammar refuses: that draft never equals a masked target, so the
@@ -584,11 +594,13 @@ inline int CutDrafts(Constraint& c, std::vector<int>& drafts) {
 // penalties: a penalized request's history (its prompt and emitted tokens); row r then takes ChoosePenalized on
 // logits row r, with the drafts before r counted (as a run without drafts counts them), and the history is the
 // same again at the return. Null or inactive: the neutral rule above, unchanged.
-template <class CopyRow>
+// A compact draw is tentative. Only this loop commits it and advances the provisional history.
+template <class CopyRow, class Compact = std::nullptr_t>
 std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span<const int> greedy,
                             const sampling::Options& options, uint64_t next, std::span<const float> logits, size_t vocab,
                             CopyRow&& copy_row, sampling::PenaltyHistory* penalties = nullptr,
-                            const sampling::Phases& phases = {}, sampling::Phase phase = sampling::Phase::Output) {
+                            const sampling::Phases& phases = {}, sampling::Phase phase = sampling::Phase::Output,
+                            Compact compact = nullptr) {
   if (!c) throw std::logic_error("AcceptRows needs a constraint");
   const int depth = int(input.size()) - 1;
   const bool history_active = penalties && penalties->Active();
@@ -613,8 +625,12 @@ std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span
       }
       return copy_row(row);
     };
+    std::optional<int> choice;
+    if constexpr (!std::is_same_v<Compact, std::nullptr_t>) choice = compact(row, active);
     int target;
-    if (row_penalized) {
+    if (choice) {
+      target = c->Accept(*choice) ? *choice : constraint_detail::DeadEndToken(*c);
+    } else if (row_penalized) {
       if (!history_active) throw std::logic_error("ChoosePenalized needs an active penalty");
       target = ChoosePenalized(*c, row_logits(), active, *penalties, next + uint64_t(row));
     } else if (row_sampled) {

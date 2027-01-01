@@ -106,6 +106,8 @@ pub struct CompletionResponse {
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
     muse_glimmer: Option<Box<crucible_chat::muse_glimmer::MuseGlimmerStreamParser>>,
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
+    /// Whether the prompt prefilled `[THINK][/THINK]` (thinking off), so the reply memory remembers the pair.
+    thinking_off_prefill: bool,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
     /// Native calls wait for validation. Retain their positions in the visible text for the two wire formats.
@@ -143,6 +145,7 @@ pub struct CompletionResponse {
     place: Option<choices::Place>,
     /// True when the engine ended generation due to max_tokens (distinct from streamed tool fallback).
     upstream_truncated: bool,
+    pub(crate) capture_finish: u8,
     /// The parts of the output that are complete or went out. A new part starts the tool loop guard again.
     call_parts: usize,
     /// The tool loop guard ended the generation inside a held call.
@@ -248,8 +251,31 @@ fn call_forms(request: &Request) -> CallForms {
     CallForms::Any { strict: request.tools.iter().filter(strict).filter_map(name).collect() }
 }
 
+/// Whether a NemoChonk generation prompt prefilled `[THINK][/THINK]` (thinking off). `append_empty_think` adds the
+/// pair only after `[/INST]` or `[/TOOL_RESULTS]`, so the actual prompt IDs decide, not the request flag alone.
+fn prefilled_empty_think(nemochonk: bool, enable_thinking: bool, prompt_ids: &[i64]) -> bool {
+    nemochonk
+        && !enable_thinking
+        && prompt_ids.ends_with(&[
+            i64::from(crucible_chat::nemochonk::THINK),
+            i64::from(crucible_chat::nemochonk::END_THINK),
+        ])
+}
+
 impl CompletionResponse {
     pub fn new(
+        service: &Service,
+        request: &Request,
+        prompt_ids: &[i64],
+        sink: Option<Box<dyn Sink>>,
+    ) -> Res<CompletionResponse> {
+        let mut output = CompletionResponse::before_submit(service, request, prompt_ids, sink)?;
+        output.start_text(service)?;
+        Ok(output)
+    }
+
+    /// An output without a job: it can send headers and keepalives. start_text comes before its first token.
+    pub fn before_submit(
         service: &Service,
         request: &Request,
         prompt_ids: &[i64],
@@ -262,7 +288,6 @@ impl CompletionResponse {
         base.insert("created".into(), Value::Int(wall_time() as i64));
         base.insert("model".into(), Value::Str(request.model.clone()));
         base.insert("seed".into(), crate::pyval::IntoValue::into_value(request.seed));
-        let stream = service.tokenizer.stream()?;
         let stop = stop_strings(request);
         let stream_calls = request.stream && service.opt.stream_tool_calls;
         let glm5next = service.tokenizer.flag("glm5next");
@@ -286,9 +311,10 @@ impl CompletionResponse {
             _ => None,
         };
         let inkling = (chat && service.tokenizer.flag("inkling2"))
-            .then(|| Box::new(crucible_chat::inkling2::Inkling2StreamParser::new().with_forms(call_forms(request))));
+            .then(|| crucible_chat::inkling2::Inkling2StreamParser::new().with_ignore_eos(request.ignore_eos))
+            .map(|parser| Box::new(parser.with_forms(call_forms(request))));
         let muse_glimmer = (chat && service.tokenizer.flag("muse_glimmer")).then(|| {
-            let parser = crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new();
+            let parser = crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new().with_ignore_eos(request.ignore_eos);
             Box::new(match &tools {
                 Some(output) => parser.with_definitions(output.definitions.clone()),
                 None => parser,
@@ -308,12 +334,15 @@ impl CompletionResponse {
         if nemochonk.is_some() {
             think.enabled = false;
         }
+        // append_empty_think prefills [THINK][/THINK] only when the prompt ends with [/INST] or [/TOOL_RESULTS],
+        // so read the actual prompt IDs rather than the request flag alone.
+        let thinking_off_prefill = prefilled_empty_think(nemochonk.is_some(), request.enable_thinking, prompt_ids);
         Ok(CompletionResponse {
             request: request.clone(),
             prompt_count: prompt_ids.len() as i64,
             base,
             text_frame: String::new(),
-            stream,
+            stream: StreamState::Value(Value::Null),
             ids: vec![],
             text: String::new(),
             raw_text: String::new(),
@@ -326,6 +355,7 @@ impl CompletionResponse {
             inkling,
             muse_glimmer,
             nemochonk,
+            thinking_off_prefill,
             native_invalid: None,
             native_sites: vec![],
             reasoning_sites: vec![],
@@ -352,6 +382,7 @@ impl CompletionResponse {
             retried: None,
             place: None,
             upstream_truncated: false,
+            capture_finish: 0,
             call_parts: 0,
             looped: false,
         })
@@ -367,6 +398,7 @@ impl CompletionResponse {
             matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
             call_sites: vec![],
             reasoning_sites: vec![],
+            reasoning: None,
             max_tokens_truncated: Some(self.upstream_truncated),
             streamed_tool_fallback: self.streamed_tool_fallback(),
         }
@@ -400,6 +432,7 @@ impl CompletionResponse {
             let mut view = self.view();
             view.call_sites = self.call_sites().to_vec();
             view.reasoning_sites = std::mem::take(&mut self.reasoning_sites);
+            view.reasoning = self.think.enabled.then(|| self.think.reasoning.clone());
             let reply = sink.reply(&body, &view);
             self.sink = Some(sink);
             reply
@@ -417,6 +450,11 @@ impl CompletionResponse {
     }
 
     /// Send the stream's HTTP 200 headers (at admission).
+    pub fn start_text(&mut self, service: &Service) -> Res<()> {
+        self.stream = service.tokenizer.stream()?;
+        Ok(())
+    }
+
     pub fn headers(&mut self, wire: &mut Wire) -> Res<()> {
         if !self.request.stream || self.headers_sent {
             return Ok(());
@@ -617,12 +655,8 @@ impl CompletionResponse {
             let delta = parser.feed(id, &raw_delta);
             // A multibyte code point can span several ordinary IDs, even when step returns no text.
             if delta.reasoning_tokens > 0 || !delta.reasoning.is_empty() {
-                self.think.enabled = true;
-                // Even an empty step can start the last item: decode flushes a cut UTF-8 scalar at the limit.
-                if !self.request.stream {
-                    self.mark_reasoning_site();
-                }
-                self.think.reasoning.push_str(&delta.reasoning);
+                self.think.enabled = true; // also for an ID without text: usage counts it
+                self.add_native_reasoning(&delta.reasoning, self.text.len());
                 self.reasoning_tokens += delta.reasoning_tokens;
                 return self.reasoning(wire, &delta.reasoning, Some(token));
             }
@@ -656,11 +690,20 @@ impl CompletionResponse {
         self.text.push_str(&delta);
         let Some(tools) = self.tools.as_mut() else { return self.content(wire, &delta, token) };
         let base = tools.content_len();
-        let shown = tools.feed(&delta).map_err(tool_fail)?;
+        let mut shown = tools.feed(&delta).map_err(tool_fail)?;
         let deltas = tools.take_deltas();
         // One token can complete a valid call or an example and fail the call after it. The first part then goes out.
         if self.retry && !self.answered && tools.invalid.is_some() && deltas.is_empty() && tools.failed_first() {
             return Ok(());
+        }
+        // A sink keeps the order of the items. When calls wait for the end, the text after the first one waits too.
+        let waits = self.sink.is_some() && self.request.stream && !self.stream_tool_calls;
+        if let Some(&site) = tools.call_sites().first().filter(|_| waits) {
+            // The loop guard and the retry rule count this text in the JSON reply, so they count it here too.
+            let held = shown.len() > site.saturating_sub(base);
+            self.answered |= held;
+            self.call_parts += usize::from(held);
+            shown.truncate(site.saturating_sub(base));
         }
         self.content_and_calls(wire, &shown, base, deltas, token)
     }
@@ -721,12 +764,17 @@ impl CompletionResponse {
         }
     }
 
-    /// Two consecutive reasoning deltas form one item, just as in ResponsesSink::current.
-    fn mark_reasoning_site(&mut self) {
-        let at = self.text.len();
-        if at != 0 && self.reasoning_sites.last().is_none_or(|&(previous, _)| previous != at) {
+    /// Add thought text that a native parser released after `at` bytes of answer text. The stream opens an item for it
+    /// only when it has text. Two consecutive reasoning deltas form one item, just as in ResponsesSink::current.
+    fn add_native_reasoning(&mut self, reasoning: &str, at: usize) {
+        if reasoning.is_empty() {
+            return;
+        }
+        if !self.request.stream && at != 0 && self.reasoning_sites.last().is_none_or(|&(previous, _)| previous != at) {
             self.reasoning_sites.push((at, self.think.reasoning.len()));
         }
+        self.think.enabled = true;
+        self.think.reasoning.push_str(reasoning);
     }
 
     pub(crate) fn continues_thought(&self, token: i64) -> bool {
@@ -803,8 +851,6 @@ impl CompletionResponse {
         let mut upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
         let (reasoning_tail, answer, mut native) = if let Some(parser) = &mut self.nemochonk {
             let delta = parser.text(&rest);
-            self.think.enabled |= !delta.reasoning.is_empty();
-            self.think.reasoning.push_str(&delta.reasoning);
             let (reasoning, answer) = (delta.reasoning.into_owned(), delta.content.into_owned());
             let eos_seen = parser.stopped();
             let calls = parser.finish();
@@ -826,8 +872,11 @@ impl CompletionResponse {
                     upstream = "stop";
                 }
             }
+            // Decode flushes a cut UTF-8 scalar at the limit. It can be the only text of the last thought.
+            self.add_native_reasoning(&reasoning, self.text.len());
             (reasoning, answer, Some(NativeCalls { calls, held, plain, eos_seen }))
         } else if self.inkling.is_some() {
+            let at = self.text.len();
             let (reasoning, _) = self.inkling_feed(None, &rest);
             if self.stopped() {
                 // The stop string came before the token limit.
@@ -840,17 +889,17 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen && !self.looped {
+            } else if upstream == "length" && (self.request.ignore_eos || !native.eos_seen) && !self.looped {
                 // Text can follow a call, so a group that the token limit cuts is not the end of the content. It stays
                 // out. The end of a looped call is known: nothing follows it.
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);
             native.plain.last_mut().expect("one run or more").push_str(&last);
-            self.think.reasoning.push_str(&tail);
-            self.think.enabled |= !self.think.reasoning.is_empty();
+            self.add_native_reasoning(&tail, at);
             (reasoning + &tail, answer, Some(native))
         } else if self.muse_glimmer.is_some() {
+            let at = self.text.len();
             let (reasoning, _) = self.muse_glimmer_feed(None, &rest);
             if self.stopped() {
                 upstream = "stop";
@@ -861,13 +910,12 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen && !self.looped {
+            } else if upstream == "length" && (self.request.ignore_eos || !native.eos_seen) && !self.looped {
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);
             native.plain.last_mut().expect("one run or more").push_str(&last);
-            self.think.reasoning.push_str(&tail);
-            self.think.enabled |= !self.think.reasoning.is_empty();
+            self.add_native_reasoning(&tail, at);
             (reasoning + &tail, answer, Some(native))
         } else if let (Some(dsml), Some(tools)) = (self.deepseek_dsml_id, self.tools.as_mut()) {
             let (reasoning, answer) = tools.deepseek_token(&mut self.think, &rest, None, dsml, true);
@@ -957,7 +1005,7 @@ impl CompletionResponse {
         // A bypass leaves no state that a later prompt can match.
         let reusable = self.request.kind == "chat" && self.request.cache_control != "bypass";
         if reusable && service.tokenizer.has("remember_output") {
-            service.tokenizer.remember_output(&self.ids, &message)?;
+            service.tokenizer.remember_output(&self.ids, &message, self.thinking_off_prefill)?;
         }
         let n = self.ids.len() as i64;
         let mut usage = dict! {"prompt_tokens" => self.prompt_count, "completion_tokens" => n, "total_tokens" => self.prompt_count + n};
@@ -1045,6 +1093,14 @@ impl CompletionResponse {
         if let Some(session_key) = wire.jobs.last().and_then(|j| j.session_key()) {
             service.backend.record_finish_outcome(session_key, &reason);
         }
+        // Capture the client-visible result after stop filtering, tool parsing and retries.
+        self.capture_finish = match reason.as_str() {
+            "stop" => 1,
+            "length" => 2,
+            "tool_calls" => 3,
+            "content_filter" => 4,
+            _ => 0,
+        };
         let draft = crate::timings::draft_counters(&wire.jobs, event, n);
         let timing = crate::timings::timings(&wire.jobs, self.prompt_count, n, cached.as_ref(), None, draft.as_ref());
         let mut timing = timing.map(|t| dict! {"timings" => Value::Dict(t)});
@@ -1206,7 +1262,7 @@ mod tests {
         fn has(&self, name: &str) -> bool {
             name == "remember_output"
         }
-        fn remember_output(&self, _: &[i64], _: &Value) -> Res<()> {
+        fn remember_output(&self, _: &[i64], _: &Value, _: bool) -> Res<()> {
             self.remembered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
@@ -1241,20 +1297,13 @@ mod tests {
         replay(request, family, text, offsets, last_id).0
     }
 
-    /// The frames of the response, and how many replies the tokenizer got to remember.
-    fn replay(
-        request: &Request,
-        family: &'static str,
-        text: &str,
-        offsets: [usize; 2],
-        last_id: i64,
-    ) -> (Vec<Value>, usize) {
+    fn setup(family: &'static str, text: &str, offsets: [usize; 2]) -> (Arc<Pieces>, Service, Wire) {
         let [a, b] = offsets.map(|offset| text.floor_char_boundary(offset % (text.len() + 1)));
         let pieces =
             Arc::new(Pieces { family, text: text.into(), cuts: [0, a.min(b), a.max(b)], remembered: 0.into() });
         let log = Arc::new(StderrLog);
         let service = Service::new(pieces.clone(), pieces.clone(), Default::default(), None, None, log.clone());
-        let mut wire = Wire {
+        let wire = Wire {
             conn: Box::new(Capture(vec![])),
             response_started: false,
             close_connection: false,
@@ -1264,6 +1313,30 @@ mod tests {
             log,
             canary: false,
         };
+        (pieces, service, wire)
+    }
+
+    #[test]
+    fn a_pro_worker_can_read_the_thoughts_after_its_reply() {
+        let text = "<|message_model|><|content_thinking|>Therefore n = 1.";
+        let (_, service, mut wire) = setup("inkling2", text, [text.len(); 2]);
+        let sink = Box::new(crate::pro::transport::Capture::default());
+        let request = Request::new("chat", "m", 1, 0);
+        let mut response = CompletionResponse::new(&service, &request, &[1], Some(sink)).unwrap();
+        response.token(&mut wire, &service, 0, Value::Null).unwrap();
+        response.finish(&mut wire, &service, &dict! {"finish_reason" => "length"}).unwrap();
+        assert_eq!(response.think.reasoning, "Therefore n = 1.");
+    }
+
+    /// The frames of the response, and how many replies the tokenizer got to remember.
+    fn replay(
+        request: &Request,
+        family: &'static str,
+        text: &str,
+        offsets: [usize; 2],
+        last_id: i64,
+    ) -> (Vec<Value>, usize) {
+        let (pieces, service, mut wire) = setup(family, text, offsets);
         let mut response = CompletionResponse::new(&service, request, &[1], None).unwrap();
         response.start(&mut wire).unwrap();
         if !text.is_empty() {
@@ -1416,6 +1489,21 @@ mod tests {
     }
 
     #[test]
+    fn thinking_off_prefill_reads_the_prompt_ids() {
+        let (think, end_think) =
+            (i64::from(crucible_chat::nemochonk::THINK), i64::from(crucible_chat::nemochonk::END_THINK));
+        // The generation prompt of a thinking-off turn ends with the prefilled pair after [/INST] or [/TOOL_RESULTS].
+        assert!(prefilled_empty_think(true, false, &[4, think, end_think]));
+        assert!(prefilled_empty_think(true, false, &[8, think, end_think]));
+        // A prompt ending with another message (system, developer, assistant) never prefilled the pair.
+        assert!(!prefilled_empty_think(true, false, &[4, 100, 17, 18]));
+        assert!(!prefilled_empty_think(true, false, &[think, end_think, 100]));
+        // Thinking enabled, or a non-NemoChonk tokenizer, never prefills the pair.
+        assert!(!prefilled_empty_think(true, true, &[4, think, end_think]));
+        assert!(!prefilled_empty_think(false, false, &[4, think, end_think]));
+    }
+
+    #[test]
     fn stop_strings_preserved_for_nemochonk_tool_token_mask() {
         let mut req = Request::new("chat", "nemochonk", 16, 0);
         req.stop = vec!["END".into()];
@@ -1551,5 +1639,163 @@ mod tests {
             choice(&qwen_whole[0]).get("message").unwrap().get("reasoning_content").and_then(Value::as_str),
             Some("plan step 1")
         );
+    }
+
+    #[test]
+    fn conclude_clears_held_group_when_ignore_eos_hits_length_limit() {
+        let mut request = Request::new("chat", "m", 2, 0);
+        request.ignore_eos = true;
+        request.tools = vec![Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => "lookup"}})];
+        let eos = crucible_chat::inkling2::EOS_TOKEN;
+        let answer = format!("<|message_model|><|content_text|>Hello{eos} world<|end_message|><|message_model|>");
+        let open = format!("{answer}<|content_invoke_tool_json|>{{\"name\":\"lookup\",\"args\":{{");
+        let muse = " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke>\
+                    </atem:function_calls><|eot|>";
+        let hello = format!("Hello{eos} world");
+        for (family, text, content) in [
+            ("inkling2", open.clone(), hello.as_str()),
+            ("inkling2", format!("{open}}}}}<|end_message|>"), &hello),
+            ("muse_glimmer", muse.into(), ""),
+        ] {
+            for stream in [false, true] {
+                request.stream = stream;
+                request.include_usage = stream;
+                for offset in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                    let output = frames(&request, family, &text, [offset, text.len()], 1);
+                    let last = pyjson::dumps(output.last().unwrap());
+                    let note = format!("{family} stream {stream} cut {offset}: {last}");
+                    let choices: Vec<_> = output
+                        .iter()
+                        .filter_map(|frame| frame.get("choices").and_then(Value::as_list)?.first())
+                        .collect();
+                    let reason = choices.last().and_then(|c| c.get("finish_reason")).and_then(Value::as_str);
+                    assert_eq!(reason, Some("length"), "{note}");
+                    let shown: String = choices
+                        .iter()
+                        .filter_map(|c| c.get(if stream { "delta" } else { "message" })?.get("content")?.as_str())
+                        .collect();
+                    assert_eq!(shown, content, "{note}");
+                    let usage = output.last().and_then(|frame| frame.get("usage")).expect("usage");
+                    assert!(usage.get("tool_call_fallback").is_none(), "{note}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_ignore_eos_continues_past_mid_stream_eot_and_eos() {
+        use crucible_chat::muse_glimmer::{EOS_TOKEN, EOS_TOKEN_ID, EOT_TOKEN, EOT_TOKEN_ID};
+
+        struct SeqTokenizer(Vec<(i64, String)>);
+        impl Backend for SeqTokenizer {
+            fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+                unreachable!()
+            }
+        }
+        impl Tokenizer for SeqTokenizer {
+            fn has(&self, _: &str) -> bool {
+                false
+            }
+            fn flag(&self, name: &str) -> bool {
+                name == "muse_glimmer"
+            }
+            fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+                unreachable!()
+            }
+            fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+                unreachable!()
+            }
+            fn render_chat(&self, _: &Request) -> Res<String> {
+                unreachable!()
+            }
+            fn stream(&self) -> Res<StreamState> {
+                Ok(Value::Null.into())
+            }
+            fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+                Ok(self.0.iter().find(|(id, _)| *id == token).map(|(_, s)| s.clone()).unwrap_or_default())
+            }
+            fn decode(&self, ids: &[i64]) -> Res<String> {
+                Ok(ids
+                    .iter()
+                    .map(|id| self.0.iter().find(|(t, _)| t == id).map(|(_, s)| s.as_str()).unwrap_or(""))
+                    .collect())
+            }
+        }
+
+        let eot = i64::from(EOT_TOKEN_ID);
+        let eos = i64::from(EOS_TOKEN_ID);
+        let cases = [
+            (
+                "decoded-stop-tokens-and-literal-markers",
+                vec![
+                    (1000, " to=user<|message|>".into()),
+                    (1001, "Hello".into()),
+                    (eot, EOT_TOKEN.into()),
+                    (1002, " after-eot ".into()),
+                    (eos, EOS_TOKEN.into()),
+                    (1003, " after-eos ".into()),
+                    (1004, EOT_TOKEN.into()),
+                    (1005, "+".into()),
+                    (1006, EOS_TOKEN.into()),
+                    (1007, "!".into()),
+                ],
+                format!("Hello after-eot  after-eos {EOT_TOKEN}+{EOS_TOKEN}!"),
+            ),
+            (
+                "delayed-utf8-prefix-before-stop-token",
+                vec![
+                    (1000, " to=user<|message|>".into()),
+                    (1001, "Hi".into()),
+                    (eot, format!("\u{FFFD}{EOT_TOKEN}")),
+                    (1002, "!".into()),
+                ],
+                "Hi\u{FFFD}!".into(),
+            ),
+        ];
+
+        for (label, pieces, expected) in &cases {
+            for stream in [false, true] {
+                let mut request = Request::new("chat", "m", pieces.len() as i64, 0);
+                request.ignore_eos = true;
+                request.stream = stream;
+                let tok = Arc::new(SeqTokenizer(pieces.clone()));
+                let log = Arc::new(StderrLog);
+                let service = Service::new(tok.clone(), tok, Default::default(), None, None, log.clone());
+                let mut wire = Wire {
+                    conn: Box::new(Capture(vec![])),
+                    response_started: false,
+                    close_connection: false,
+                    last_write: 0.0,
+                    jobs: vec![],
+                    client_request_id: None,
+                    log,
+                    canary: false,
+                };
+                let mut response = CompletionResponse::new(&service, &request, &[1], None).unwrap();
+                response.start(&mut wire).unwrap();
+                for (id, _) in pieces {
+                    response.token(&mut wire, &service, *id, Value::Null).unwrap();
+                }
+                response.finish(&mut wire, &service, &dict! {"finish_reason" => "length"}).unwrap();
+                let raw = wire.conn.into_any().downcast::<Capture>().unwrap().0;
+                let body = String::from_utf8(raw).unwrap();
+                let frames: Vec<Value> = if !stream {
+                    vec![pyjson::loads(&body).unwrap()]
+                } else {
+                    body.strip_suffix("data: [DONE]\n\n")
+                        .unwrap()
+                        .split_terminator("\n\n")
+                        .map(|s| pyjson::loads(s.strip_prefix("data: ").unwrap()).unwrap())
+                        .collect()
+                };
+                let content: String = frames
+                    .iter()
+                    .filter_map(|f| choice(f).get(if stream { "delta" } else { "message" })?.get("content")?.as_str())
+                    .collect();
+                let reason = choice(frames.last().unwrap()).get("finish_reason").and_then(Value::as_str);
+                assert_eq!(content, *expected, "{label} stream={stream}");
+                assert_eq!(reason, Some("length"), "{label} stream={stream}");
+            }
+        }
     }
 }

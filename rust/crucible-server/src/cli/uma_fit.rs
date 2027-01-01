@@ -15,10 +15,12 @@ use super::run::{CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
 use crucible_chat::{pyjson, Dict, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+mod bf16;
 mod dsv41_sidecar;
 mod ladders;
+pub(super) mod lora;
 mod qsa;
 pub(super) use qsa::cache_bytes as qsa_cache_bytes;
 mod startup_check;
@@ -27,7 +29,9 @@ use dsv41_sidecar::dsv41_expert_sidecar_layout;
 pub(super) use dsv41_sidecar::{resolve_dsv41_expert_stream, validate_dsv41_expert_stream, Dsv41ExpertStream};
 #[cfg(test)]
 pub(super) use dsv41_sidecar::{dsv41_checkpoint_fingerprint, write_dsv41_test_sidecar, DSV41_HASH_CALLS};
-pub(super) use ladders::{hy4flash_defaults, qsa_cache_mib, recommend_with_run};
+pub(super) use ladders::{hy4flash_defaults, qsa_cache_mib, recommend_with_checkpoint, RecommendRunOpts};
+#[cfg(test)]
+pub(super) use ladders::recommend_with_run;
 pub use ladders::{
     recommend_defaults, recommend_muse_glimmer_defaults, recommend_muse_glimmer_defaults_with_prefill,
     DEEPSEEKV41_RESERVE_MIB_128G,
@@ -52,13 +56,13 @@ fn mtp_rows(context: i64, window: i64) -> i64 {
     if window == 0 { context } else { context.min((window + 32_768 + 256).min(crate::api::MAX_MTP_WINDOW)) }
 }
 /// Runtime scratch and working set for wide layouts, including four dense streams.
-const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
+pub(super) const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 /// VisionEncoder::ScratchBytesFor at the largest accepted image (16,384 patches).
 pub const QWEN_VISION_SCRATCH_BYTES: u64 = 456 * BYTES_PER_MIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
 /// Smaller default conversation caches for a layout that does not fit with the first choice.
-pub(super) const SMALLER_CACHES_MIB: [i64; 3] = [CACHE_96G_MIB, CACHE_TIGHT_MIB, 0];
+const SMALLER_CACHES_MIB: [i64; 4] = [CACHE_96G_MIB, CACHE_TIGHT_MIB, 1024, 0];
 
 /// Device footprint (2-bit front-ordered table + scales + workspace) of the EXL3 lm_head screen
 /// matching `engine/exl3/head_screen_policy.h::HeadScreenTotalBytes`.
@@ -66,7 +70,7 @@ pub const fn head_screen_total_bytes(hidden: u64, vocab: u64) -> u64 {
     let groups = hidden / 64;
     let weights = vocab * groups * (16 + 2);
     let n_blocks = vocab / 128;
-    let scratch = 16 * (n_blocks * 4 + 64 * 4 + 64 * 128 * 4 + 64 * 4 * 128 * 4 + 64 * 4 + hidden * 4);
+    let scratch = 32 * (n_blocks * 4 + 64 * 4 + 64 * 128 * 4 + 64 * 4 * 128 * 4 + 64 * 4 + hidden * 4);
     weights + scratch
 }
 
@@ -177,7 +181,7 @@ pub(super) struct SlotStorage {
 
 impl SlotStorage {
     fn qsa_layer_bytes(self, rows: i64) -> u64 {
-        qsa_layer_bytes_with(rows as u64, self.compact, self.kv_layout, self.pool_bf16)
+        qsa_layer_bytes_with(u64::try_from(rows).unwrap_or(0), self.compact, self.kv_layout, self.pool_bf16)
     }
 
     fn moe_slot_bytes(self, qwen4: bool) -> u64 {
@@ -245,6 +249,15 @@ pub enum MemoryClass {
 }
 
 impl MemoryClass {
+    /// Initial GPU batch width for the large-context paged engines, before the workspace check.
+    pub(super) fn step_width(self) -> i64 {
+        match self {
+            Self::Full128G => 8,
+            Self::Mid96G => 4,
+            Self::Low64G | Self::Small | Self::Unknown => 2,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             MemoryClass::Full128G => "128 GB",
@@ -493,14 +506,53 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
     measure_checkpoint_for_window(checkpoint, window, None, MoeFit::resolve(None, None, false)).0
 }
 
+fn fail_closed_measurement(
+    checkpoint: &Path,
+    compact: bool,
+    window: i64,
+    kv_layout: KvCacheLayout,
+    pending_rows: u64,
+) -> (CheckpointFootprint, SlotStorage, MoePack) {
+    let family = detect_family(checkpoint);
+    let storage = SlotStorage {
+        pending_rows,
+        compact,
+        pool_bf16: false,
+        kv_layout,
+        window,
+        has_mtp: false,
+    };
+    let footprint = CheckpointFootprint {
+        weights_bytes: u64::MAX,
+        ple_bytes: 0,
+        head_screen_bytes: 0,
+        family,
+        inkling2_config: None,
+        muse_glimmer_config: None,
+        glm5next_config: None,
+        deepseekv41_config: None,
+        slot_256k_bytes: FamilyConfigs::default().slot_256k_bytes(family, checkpoint, storage),
+        mtp_window: window,
+    };
+    (footprint, storage, MoePack::default())
+}
+
 pub(super) fn measure_checkpoint_for_window(
     checkpoint: &Path,
     window: i64,
     dtype: Option<&str>,
     moe: MoeFit,
 ) -> (CheckpointFootprint, SlotStorage, MoeFit) {
-    measure_checkpoint_for_run(checkpoint, window, dtype, moe, false, None)
-        .expect("default checkpoint measurement cannot fail")
+    measure_checkpoint_for_run(checkpoint, window, dtype, moe, false, None).unwrap_or_else(|_| {
+        let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
+        let exact = std::env::var("CRUCIBLE_EXACT").ok();
+        let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
+        let kv_layout = KvCacheLayout::resolve(exact.as_deref(), dtype.or(env_kv.as_deref()));
+        let span = std::env::var("CRUCIBLE_SPEC_SPAN").unwrap_or_default();
+        let (fp, storage, pack) =
+            fail_closed_measurement(checkpoint, compact, window, kv_layout, pending_rows(&span));
+        (fp, storage, MoeFit { pack, ..moe })
+    })
 }
 
 pub(super) fn measure_checkpoint_for_run(
@@ -510,6 +562,18 @@ pub(super) fn measure_checkpoint_for_run(
     moe: MoeFit,
     vision: bool,
     expert_stream: Option<&Dsv41ExpertStream>,
+) -> Result<(CheckpointFootprint, SlotStorage, MoeFit), String> {
+    measure_checkpoint_for_run_with_overlay(checkpoint, window, dtype, moe, vision, expert_stream, None)
+}
+
+pub(super) fn measure_checkpoint_for_run_with_overlay(
+    checkpoint: &Path,
+    window: i64,
+    dtype: Option<&str>,
+    moe: MoeFit,
+    vision: bool,
+    expert_stream: Option<&Dsv41ExpertStream>,
+    draft_overlay: Option<&Path>,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoeFit), String> {
     let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
     let exact = std::env::var("CRUCIBLE_EXACT").ok();
@@ -537,6 +601,7 @@ pub(super) fn measure_checkpoint_for_run(
             head_screen: &head_screen,
             vision,
             expert_stream,
+            draft_overlay,
         },
         kv_layout,
         pending_rows(&span),
@@ -557,9 +622,16 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let window = detect_family(checkpoint).caps().default_mtp_window;
-    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
+    let modes = StorageModes {
+        exact: false,
+        pool: "auto",
+        head_screen: "auto",
+        vision: false,
+        expert_stream: None,
+        draft_overlay: None,
+    };
     measure_storage(checkpoint, compact, window, modes, kv_layout, 8)
-        .expect("default checkpoint measurement cannot fail")
+        .unwrap_or_else(|_| fail_closed_measurement(checkpoint, compact, window, kv_layout, 8))
         .0
 }
 
@@ -672,7 +744,19 @@ fn inkling_screen_shape(path: &Path) -> Option<bool> {
     )
 }
 
-/// Read one header at a time. No tensor data, including Engram embedding rows, enters host RAM here.
+/// read for each shard, on several cores: a large checkpoint has more than 100 headers, and the time of each one is
+/// mostly its JSON parse. Each worker holds one header at a time.
+pub(super) fn for_each_shard<T: Sync, R: Send + Sync>(
+    shards: &[T],
+    read: impl Fn(&T) -> Option<R> + Sync,
+) -> Vec<Option<R>> {
+    use crucible_chat::parallel::{map_ordered, MIN_TOTAL_BYTES};
+    let Ok(found) = map_ordered(shards, |_| MIN_TOTAL_BYTES, |_, shard| Ok::<_, std::convert::Infallible>(read(shard)));
+    // Workers can run out of file descriptors together where one reader does not.
+    shards.iter().zip(found).map(|(shard, found)| found.or_else(|| read(shard))).collect()
+}
+
+/// No tensor data, including Engram embedding rows, enters host RAM here.
 /// Returns (all counted tensor bytes, main-layer routed-expert tensor bytes).
 fn deepseekv41_shard_bytes(
     path: &Path,
@@ -712,6 +796,7 @@ struct StorageModes<'a> {
     head_screen: &'a str,
     vision: bool,
     expert_stream: Option<&'a Dsv41ExpertStream>,
+    draft_overlay: Option<&'a Path>,
 }
 
 /// The checkpoint config of a family with its own sizing model. An unreadable config gives `None`.
@@ -756,16 +841,34 @@ impl FamilyConfigs {
                 }
                 None => memory_fit::glm5next_stream_bytes(&formats::Glm5NextConfig::flash_53(true), CTX_DEFAULT, mtp),
             },
+            UmaSizing::Inkling => {
+                let stock = formats::Inkling2Config::mini(true);
+                memory_fit::inkling_lane_bytes(self.inkling2.as_ref().unwrap_or(&stock), CTX_DEFAULT)
+            }
             UmaSizing::MuseGlimmer => {
                 let stock = formats::MuseGlimmerConfig::model_15_30b();
-                memory_fit::muse_glimmer_stream_bytes(self.muse_glimmer.as_ref().unwrap_or(&stock), CTX_DEFAULT)
+                memory_fit::muse_lane_bytes(self.muse_glimmer.as_ref().unwrap_or(&stock), CTX_DEFAULT)
             }
             UmaSizing::DenseQsa => formats::qwen4_dense_config(checkpoint)
                 .map(|cfg| storage.dense_slot_bytes(&cfg, CTX_DEFAULT, CTX_DEFAULT))
                 .unwrap_or_else(|_| storage.moe_slot_bytes(true)),
-            UmaSizing::Inkling | UmaSizing::Qsa => storage.moe_slot_bytes(family.is_qwen4()),
+            UmaSizing::Qsa => storage.moe_slot_bytes(family.is_qwen4()),
         }
     }
+}
+
+fn is_plain_shard_name(name: &str) -> bool {
+    if name.is_empty()
+        || !name.ends_with(".safetensors")
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
 }
 
 /// What the weight index and the shard files say about a checkpoint.
@@ -799,7 +902,12 @@ impl WeightScan {
         window: i64,
         modes: StorageModes<'_>,
     ) -> Result<(), String> {
-        let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) else { return Ok(()) };
+        let Ok(text) = super::mtp_fetch::read_bounded_utf8(
+            &checkpoint.join("model.safetensors.index.json"),
+            super::mtp_fetch::MAX_INDEX_BYTES,
+        ) else {
+            return Ok(());
+        };
         let Ok(doc) = pyjson::loads(&text) else { return Ok(()) };
         if let Some(Value::Dict(wm)) = doc.get("weight_map") {
             self.read_weight_map(wm, checkpoint, sizing, configs, window, modes)?;
@@ -838,7 +946,16 @@ impl WeightScan {
             if k.starts_with("mtp.") {
                 self.has_mtp = true;
             }
-            let Some(name) = v.as_str().filter(|name| !name.contains("..") && !name.contains('/')) else { continue };
+            let Some(name) = v.as_str() else {
+                return Err(format!(
+                    "model.safetensors.index.json weight_map entry for {k:?} is not a string"
+                ));
+            };
+            if !is_plain_shard_name(name) {
+                return Err(format!(
+                    "model.safetensors.index.json weight_map shard {name:?} for {k:?} is not a plain .safetensors filename"
+                ));
+            }
             if is_deepseekv41 && memory_fit::is_engram_sidecar(name) {
                 if let Some(cfg) = &configs.deepseekv41 {
                     projections = projections.saturating_add(memory_fit::engram_projection_bytes(k, cfg));
@@ -870,18 +987,28 @@ impl WeightScan {
             }
         }
         if let Some(cfg) = &mut configs.glm5next {
-            for name in rank_shards {
-                if let Some(rank) = super::glm5next_fit::kda_rank(&checkpoint.join(name)) {
-                    cfg.max_kda_rank = cfg.max_kda_rank.max(rank);
-                }
-            }
+            let rank_shards: Vec<&str> = rank_shards.into_iter().collect();
+            let ranks = for_each_shard(&rank_shards, |name| super::glm5next_fit::kda_rank(&checkpoint.join(name)));
+            cfg.max_kda_rank = ranks.into_iter().flatten().fold(cfg.max_kda_rank, i64::max);
         }
-        for (shard, keys) in shards {
-            let path = checkpoint.join(shard);
-            if let Some(tower) = &mut self.muse_vision {
-                tower.charge(&path);
+        let shards: Vec<(&str, Vec<&str>)> = shards.into_iter().collect();
+        let mut device_bytes = match &configs.deepseekv41 {
+            Some(cfg) => {
+                let mtp = window != 0 && cfg.num_nextn_predict_layers > 0 && modes.draft_overlay.is_none();
+                let vision = modes.vision && cfg.has_vision;
+                for_each_shard(&shards, |(shard, keys)| {
+                    deepseekv41_shard_bytes(&checkpoint.join(shard), keys, cfg, mtp, vision)
+                })
             }
-            self.add_shard(&path, &keys, configs.deepseekv41.as_ref(), window, modes)?;
+            None => Vec::new(),
+        }
+        .into_iter();
+        let shards: Vec<PathBuf> = shards.into_iter().map(|(shard, _)| checkpoint.join(shard)).collect();
+        for path in &shards {
+            self.add_shard(path, device_bytes.next(), modes)?;
+        }
+        if let Some(tower) = &mut self.muse_vision {
+            tower.charge_all(&shards);
         }
         if self.weights_bytes != 0 {
             self.weights_bytes = self.weights_bytes.saturating_add(projections);
@@ -889,20 +1016,33 @@ impl WeightScan {
         Ok(())
     }
 
+    /// deepseekv41: deepseekv41_shard_bytes of this shard, for a checkpoint of that family.
     fn add_shard(
         &mut self,
         path: &Path,
-        keys: &[&str],
-        deepseekv41: Option<&formats::DeepseekV41Config>,
-        window: i64,
+        deepseekv41: Option<Option<(u64, u64)>>,
         modes: StorageModes<'_>,
     ) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                    return Err(format!(
+                        "indexed shard {} in model.safetensors.index.json is not a regular file",
+                        path.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect indexed shard {} in model.safetensors.index.json: {e}",
+                    path.display()
+                ));
+            }
+        }
         let mut device_bytes = None;
-        if let Some(cfg) = deepseekv41 {
-            let mtp = window != 0 && cfg.num_nextn_predict_layers > 0;
-            if let Some((total, routed)) =
-                deepseekv41_shard_bytes(path, keys, cfg, mtp, modes.vision && cfg.has_vision)
-            {
+        if let Some(sizes) = deepseekv41 {
+            if let Some((total, routed)) = sizes {
                 device_bytes = Some(total);
                 self.routed_expert_bytes = self.routed_expert_bytes.saturating_add(routed);
             } else if modes.expert_stream.is_some() {
@@ -913,7 +1053,7 @@ impl WeightScan {
             }
         }
         // Keep the file-size fallback for other families and incomplete or unreadable headers.
-        if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().map(|m| m.len())) {
+        if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())) {
             self.weights_bytes = self.weights_bytes.saturating_add(bytes);
         }
         Ok(())
@@ -922,6 +1062,7 @@ impl WeightScan {
     /// Sum the weight files of a checkpoint whose index gives no size.
     fn add_folder(&mut self, checkpoint: &Path, sizing: UmaSizing, vision: bool) {
         let Ok(entries) = fs::read_dir(checkpoint) else { return };
+        let mut shards = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
@@ -945,12 +1086,13 @@ impl WeightScan {
                         }
                     }
                 }
-                if let Some(tower) = &mut self.muse_vision {
-                    tower.charge(&entry.path());
-                }
                 // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
                 self.add_file(&entry.path());
+                shards.push(entry.path());
             }
+        }
+        if let Some(tower) = &mut self.muse_vision {
+            tower.charge_all(&shards);
         }
     }
 
@@ -972,8 +1114,50 @@ impl WeightScan {
 
     fn add_file(&mut self, path: &Path) {
         if let Ok(meta) = fs::metadata(path) {
-            self.weights_bytes = self.weights_bytes.saturating_add(meta.len());
+            if meta.is_file() {
+                self.weights_bytes = self.weights_bytes.saturating_add(meta.len());
+            }
         }
+    }
+
+    fn charge_dsv41_draft_overlay(
+        &mut self,
+        cfg: Option<&formats::DeepseekV41Config>,
+        overlay: &Path,
+    ) -> Result<(), String> {
+        let cfg = cfg.ok_or_else(|| "DeepSeek-V4.1 --draft-overlay needs a readable config.json".to_string())?;
+        if cfg.num_nextn_predict_layers <= 0 {
+            return Err("--draft-overlay requires a DeepSeek-V4.1 checkpoint with num_nextn_predict_layers > 0".into());
+        }
+        match fs::symlink_metadata(overlay) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("--draft-overlay must be a regular file, not a symbolic link: {}", overlay.display()));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!("--draft-overlay must be an existing file: {}", overlay.display()));
+            }
+            Err(e) => return Err(format!("cannot inspect --draft-overlay {}: {e}", overlay.display())),
+            Ok(_) => {}
+        }
+        let bytes = if let Some((_, Value::Dict(header))) = super::mtp_fetch::read_safetensors_header(overlay) {
+            let mut total = 0u64;
+            for (key, value) in &header {
+                if key == "__metadata__" {
+                    continue;
+                }
+                if let Some(b) = memory_fit::deepseekv41_tensor_bytes(cfg, key, value, true, false) {
+                    total = total.saturating_add(b);
+                } else {
+                    total = fs::metadata(overlay).map(|m| m.len()).unwrap_or(0);
+                    break;
+                }
+            }
+            total
+        } else {
+            fs::metadata(overlay).map(|m| m.len()).unwrap_or(0)
+        };
+        self.weights_bytes = self.weights_bytes.saturating_add(bytes);
+        Ok(())
     }
 
     /// Replace the exact counted safetensors device bytes (not the padded sidecar file size)
@@ -1029,7 +1213,7 @@ fn measure_storage(
     kv_layout: KvCacheLayout,
     pending_rows: u64,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoePack), String> {
-    let StorageModes { exact, pool, head_screen, vision, expert_stream } = modes;
+    let StorageModes { exact, pool, head_screen, vision, expert_stream, draft_overlay } = modes;
     let family = detect_family(checkpoint);
     let caps = family.caps();
     let policy = family.uma_policy();
@@ -1077,6 +1261,11 @@ fn measure_storage(
         let hidden = policy.qsa_head_screen_hidden.filter(|_| screen_on && scan.exl3);
         hidden.map_or(0, |hidden| head_screen_total_bytes(hidden, 248_320))
     };
+    if scan.weights_bytes != 0 && window != 0 {
+        if let Some(overlay) = draft_overlay.filter(|_| sizing == UmaSizing::DeepseekV41) {
+            scan.charge_dsv41_draft_overlay(configs.deepseekv41.as_ref(), overlay)?;
+        }
+    }
     if let Some(stream) = expert_stream.filter(|_| sizing == UmaSizing::DeepseekV41) {
         scan.charge_expert_stream(configs.deepseekv41.as_ref(), stream)?;
     }
@@ -1242,7 +1431,7 @@ impl QsaLayout {
         let paged = !self.static_backend && self.short_streams == 0;
         let cache = qsa_cache_bytes(self.cache_mib, paged);
         let mut state = fp.head_screen_bytes
-            .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4) })
+            .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4).saturating_add(moe.score_growth_bytes(ctx)) })
             .saturating_add(self.auxiliary(fp, moe, hidden));
         let (kv, kv_label) = if !paged {
             let short = self.short_streams.clamp(0, self.streams.max(1)) as u64;
@@ -1266,44 +1455,17 @@ impl QsaLayout {
             };
             let live = (cache / checkpoint.max(1)).max(4).saturating_add(1).saturating_mul(checkpoint);
             state = state.saturating_add(slots).saturating_add(live.saturating_sub(cache));
+            if fp.family.is_qsa() && super::stage_fit::uses_paged_cut(moe.prefill) {
+                state = state.saturating_add(checkpoint);
+            }
             (pool, label)
         };
         let ple = if !fp.family.caps().has_ple_table || self.ple_host_active { 0 } else { fp.ple_bytes };
         UmaBudget {
             weights: fp.weights_bytes.saturating_add(ple), state_and_scratch: state, kv, kv_label,
             cache,
-            reserve: (self.reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB),
+            reserve: u64::try_from(self.reserve_mib).unwrap_or(0).saturating_mul(BYTES_PER_MIB),
         }
-    }
-}
-
-impl UmaDefaults {
-    // DFlash replaces the MTP cache. Price its own buffers at the actual batch width
-    // for the default ladder, explicit options, and the final server layout.
-    pub(super) fn inkling_fit(
-        &self,
-        budget: u64,
-        fp: &CheckpointFootprint,
-        cfg: &formats::Inkling2Config,
-        moe: MoeFit,
-        exact: bool,
-    ) -> Result<u64, u64> {
-        let mtp = cfg.has_mtp && !moe.dflash;
-        let draft = if mtp {
-            super::moe_fit::INKLING_MTP_EXPANSION + moe.inkling_mtp_bytes(exact)
-        } else {
-            moe.inkling_draft_bytes(self.streams, exact)
-        };
-        let weights = fp.weights_bytes.saturating_add(draft);
-        let reserve = (self.host_reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
-        let load = fp.weights_bytes.saturating_add(reserve).saturating_add(moe.inkling_upload_bytes(mtp));
-        let fixed = reserve.saturating_add(fp.head_screen_bytes).saturating_add(moe.inkling_workspace(self.streams, exact));
-        let session = memory_fit::inkling2_layout_fits_uma(
-            u64::MAX, weights, fixed, cfg, self.streams - self.short_streams, self.ctx,
-            self.short_streams, self.short_ctx, self.conversation_cache_mib, mtp,
-        )?;
-        let need = session.max(load);
-        if need < u64::MAX && need <= budget { Ok(need) } else { Err(need) }
     }
 }
 
@@ -1327,6 +1489,8 @@ pub(super) fn glm5next_head_bytes(cfg: &formats::Glm5NextConfig, run: memory_fit
 mod admission_tests;
 #[cfg(test)]
 mod family_golden_tests;
+#[cfg(test)]
+pub(super) mod lora_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1335,6 +1499,21 @@ mod tests {
     use std::path::PathBuf;
 
     use proptest::prelude::*;
+
+    #[test]
+    fn a_shard_that_fails_among_the_workers_is_read_again_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let shards: Vec<(usize, AtomicUsize)> = (0..20).map(|n| (n, AtomicUsize::new(0))).collect();
+        // Shard 3 fails once, shard 7 always.
+        let found = for_each_shard(&shards, |(n, reads)| {
+            let first = reads.fetch_add(1, Ordering::Relaxed) == 0;
+            (*n != 7 && (*n != 3 || !first)).then_some(*n)
+        });
+        let expected: Vec<Option<usize>> = (0..20).map(|n| (n != 7).then_some(n)).collect();
+        assert_eq!(found, expected);
+        assert_eq!(shards[3].1.load(Ordering::Relaxed), 2);
+        assert_eq!(shards[4].1.load(Ordering::Relaxed), 1);
+    }
 
     proptest! {
         #[test]
@@ -1403,14 +1582,14 @@ mod tests {
 
         #[test]
         fn offline_auto_fit_rechecks_the_emitted_layout(
-            family in 0usize..3, ram in 32u64..=128, free in 0u64..=128,
+            family in 0usize..4, ram in 32u64..=128, free in 0u64..=128,
             weights in 12u64..=76, floor in 1u64..=256, reserve in 1i64..=16,
         ) {
             use crate::cli::{options, zero_config};
             let dir = std::env::temp_dir().join(format!("crucible-offline-grid-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
-            let model = ["glm5_next", "deepseek_v41", "inkling2_loop"][family];
+            let model = ["glm5_next", "deepseek_v41", "inkling2_loop", "muse_glimmer"][family];
             fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}"}}"#)).unwrap();
             let index = format!(r#"{{"metadata":{{"total_size":{}}}}}"#, weights << 30);
             fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
@@ -1420,7 +1599,7 @@ mod tests {
                 kfd_gfx: vec![], class: classify_mem_kb(total) };
             let mut argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", dir.to_str().unwrap()].map(String::from).to_vec();
             argv.push(format!("--memory-reserve-gib={reserve}"));
-            if family != 2 { argv.push(format!("--kv-min-segments={floor}")); }
+            argv.push(format!("--kv-min-segments={floor}"));
             let result = zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
             match result {
                 Ok(prepared) => {
@@ -1433,23 +1612,29 @@ mod tests {
                         cache_mib: parsed.int("conversation_cache_mib").unwrap(), reserve_override_mib: Some(reserve * 1024),
                         static_backend: false, kv_min_segments: parsed.kv_pool_controls().unwrap().2,
                         moe_base: MoeFit::default(), ple_host_active: false, mtp_window: parsed.int("mtp_window").unwrap_or(0),
-                        kv_cache_dtype: None, expert_stream: None,
+                        kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
                     };
-                    // The ladder emits the minimum even on an impossible host. Only the
-                    // final native check admits the run. Compare that decision with slot bytes.
+                    // Compare the emitted layout with an independent shared-pool calculation.
                     let decision = check_serve_text_uma(&req);
-                    if family == 2 {
-                        let cfg = formats::Inkling2Config::mini(false);
+                    if family >= 2 {
                         let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
-                        let work = req.moe_base.inkling_workspace(streams, exact);
-                        let slots = streams as u64 * memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+                        let table = ((ctx as u64).div_ceil(64) + 1) * 8;
+                        let (work, pool, lane) = if family == 2 {
+                            (req.moe_base.inkling_workspace(streams, exact),
+                             (ctx as u64).div_ceil(8192).max(floor) * (256 << 20),
+                             162 * BYTES_PER_MIB + 3_833_856 + table)
+                        } else {
+                            let cfg = formats::MuseGlimmerConfig::model_15_30b();
+                            (crate::cli::muse_fit::workspace(&cfg, streams, if exact { 256 } else { 2048 }, None, exact),
+                             (ctx as u64).div_ceil(16384).max(floor) * (208 << 20),
+                             78 * BYTES_PER_MIB + 64 * 13_312 + table)
+                        };
+                        let slots = pool + streams as u64 * lane;
                         let need = ((weights + reserve as u64) << 30) + work + slots + ((req.cache_mib as u64) << 20);
                         let budget_gib = if free == 0 { 0 } else { ram.min(free + 4) };
                         let fits = need <= budget_gib << 30;
                         prop_assert_eq!(matches!(decision, VisionUmaOutcome::Fit), fits);
-                        if !fits {
-                            prop_assert_eq!((streams, ctx, req.cache_mib), (1, 32_768, 0));
-                        }
+                        prop_assert!(fits);
                     } else {
                         prop_assert!(matches!(decision, VisionUmaOutcome::Fit));
                     }
@@ -1480,7 +1665,11 @@ mod tests {
                 options::Args(options::parser("crucible", "", 80).parse_args(&p.argv[1..]).unwrap())
             };
             let base = prepare(&args);
-            if lora { args.push("--lora=adapter".into()); }
+            if lora {
+                let adapter = dir.join("adapter");
+                lora_tests::write_gate(&adapter, qwen4);
+                args.push(format!("--lora={}", adapter.display()));
+            }
             if ablate { args.push("--ablate=sidecar".into()); }
             let extra = prepare(&args);
             prop_assert_eq!(extra.flag("serial"), serial);
@@ -1572,7 +1761,7 @@ mod tests {
         let draft = 1_836_511_232;
         assert_eq!(moe.inkling_draft_bytes(8, false), draft);
         for ctx in [4096, 262_144] {
-            let slots = 8 * memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+            let slots = memory_fit::inkling2_fits_uma(u64::MAX, 0, 0, &cfg, 8, ctx, 0, false).unwrap();
             // Include the standalone sidecar in measured weights, but not a second draft KV cache.
             let need = 15 * BYTES_PER_GIB + 1024 + slots + moe.inkling_workspace(8, false) + draft;
             let kb = need.div_ceil(1024);
@@ -1590,7 +1779,7 @@ mod tests {
                 let outcome = check_serve_text_uma(&ServeVisionCheck {
                     checkpoint: dir, host: &host, streams: 8, ctx, short_streams: 0, short_ctx: 0,
                     cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
-                    moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+                    moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
                 });
                 assert_eq!(matches!(outcome, VisionUmaOutcome::Fit), fits, "ctx {ctx}, {host:?}");
                 let result = zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
@@ -1608,16 +1797,16 @@ mod tests {
         let moe = MoeFit { dflash: true, prefill: Some(256), ..Default::default() };
         let ctx = 262_144;
         let cfg = formats::Inkling2Config::mini(false);
-        let target = memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+        let target = memory_fit::inkling2_fits_uma(u64::MAX, 0, 0, &cfg, 2, ctx, 0, false).unwrap();
         // 81 BF16 tensors, two rings and pending buffers, three verify buffers, taps and workspace.
         let draft = 1_198_561_792;
-        let need = 15 * BYTES_PER_GIB + moe.inkling_workspace(2, false) + 2 * target + draft;
+        let need = 15 * BYTES_PER_GIB + moe.inkling_workspace(2, false) + target + draft;
         let check = |kb| {
             let host = HostMemory { mem_total_kb: Some(kb), mem_available_kb: None, hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small };
             check_serve_text_uma(&ServeVisionCheck {
                 checkpoint: dir, host: &host, streams: 2, ctx, short_streams: 0, short_ctx: 0,
                 cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
-                moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+                moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
             })
         };
         let kb = need.div_ceil(1024);
@@ -1642,7 +1831,7 @@ mod tests {
         let mut req = ServeVisionCheck {
             checkpoint: dir, host: &host, streams: 1, ctx: 1_048_576, short_streams: 0, short_ctx: 0,
             cache_mib: 0, reserve_override_mib: None, static_backend: true, kv_min_segments: 0, moe_base: MoeFit::default(),
-            ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+            ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
         };
         let large = check_serve_text_uma(&req);
         req.ctx = 32_768;
@@ -1812,7 +2001,7 @@ mod tests {
         let decision = check_serve_text_uma(&ServeVisionCheck {
             checkpoint: root, host: &host, streams: 1, ctx: 4096, short_streams: 0, short_ctx: 0,
             cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 1,
-            moe_base: MoeFit::default(), ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+            moe_base: MoeFit::default(), ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
         });
         assert!(matches!(decision, VisionUmaOutcome::Refuse(msg) if msg.contains("50.0 GiB budget")));
         fs::write(parent.join("memory.current"), u64::MAX.to_string()).unwrap();
@@ -2021,14 +2210,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
         let measure = |exact, head_screen| {
-            let modes = StorageModes { exact, pool: "auto", head_screen, vision: false, expert_stream: None };
+            let modes = StorageModes { exact, pool: "auto", head_screen, vision: false, expert_stream: None, draft_overlay: None };
             measure_storage(&dir, true, 0, modes, KvCacheLayout::Fp16, 8).unwrap().0.head_screen_bytes
         };
         let index = dir.join("model.safetensors.index.json");
         fs::write(&index, r#"{"weight_map":{"model.llm.unembed.weight":"dense.safetensors"}}"#).unwrap();
         assert_eq!(measure(false, "1"), 0);
         fs::write(&index, r#"{"weight_map":{"model.llm.unembed.trellis":"head.safetensors"}}"#).unwrap();
-        assert_eq!(measure(false, "auto"), 133_182_656);
+        assert_eq!(measure(false, "auto"), 136_060_288);
         assert_eq!(measure(false, "1"), head_screen_total_bytes(2304, 201_088));
         assert_eq!(measure(false, "0"), 0);
         assert_eq!(measure(true, "1"), 0);
@@ -2059,7 +2248,7 @@ mod tests {
                 &dir,
                 true,
                 window,
-                StorageModes { exact, pool, head_screen, vision: false, expert_stream: None },
+                StorageModes { exact, pool, head_screen, vision: false, expert_stream: None, draft_overlay: None },
                 kv,
                 8,
             )
@@ -2390,13 +2579,14 @@ mod tests {
         // M4: Qwen4-27B Dense slot scaling changes with ctx and short slots instead of hardcoding slot_256k_bytes.
         let need = |ctx, short_streams| QsaLayout {
             streams: 2, ctx, short_streams, short_ctx: 32_768, vision: true, ..Default::default()
-        }.budget(&dir, &fp_vis, st_vis, moe_vis).total();
+        }.budget(&dir, &fp_vis, st_vis, moe_vis);
         let need_32k = need(32_768, 0);
         let need_256k = need(262_144, 0);
         let need_524k = need(524_288, 0);
         let need_short = need(262_144, 1);
-        assert!(need_32k < need_256k && need_256k < need_524k);
-        assert!(need_256k < need_short, "the short slot disables the shared pool");
+        assert!(need_32k.total() < need_256k.total() && need_256k.total() < need_524k.total());
+        // Compare KV directly: only the paged layout pays for the checkpoint store and cut buffer.
+        assert!(need_256k.kv < need_short.kv, "the short slot disables the shared pool");
         let cfg = formats::qwen4_dense_config(&dir).unwrap();
         let dense = QsaLayout { streams: 3, ctx: 524_288, ..Default::default() };
         // This dense config has four 256-wide KV heads. The standard two-head page would omit 16 GiB.
@@ -2411,7 +2601,7 @@ mod tests {
         let larger = QsaLayout { kv_min_segments: 33, ..dense };
         assert_eq!(larger.budget(&dir, &fp_vis, st_vis, moe_vis).kv, 33 * segment);
         let images = 2 * ((72 << 20) + (19_968 + 8190) * 4096 * 2) + (262_144 + 32_768 + 8) * 16;
-        assert_eq!(need_short, fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES + images
+        assert_eq!(need_short.total(), fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES + images
             + st_vis.dense_slot_bytes(&cfg, 262_144, 262_144)
             + st_vis.dense_slot_bytes(&cfg, 32_768 + crate::sched::batch::PASS_ROWS, 262_144));
 
@@ -2439,7 +2629,8 @@ mod tests {
                 streams: 3, ctx: 524_288, short_streams: 1, short_ctx: 32_768, ..Default::default()
             }.budget(&dir, &fp, storage, moe).total();
             let is_qwen4 = fp.family.is_qwen4();
-            assert_eq!(mixed, moe.stage_bytes(is_qwen4) + 2 * storage.serve_slot_bytes(is_qwen4, 524_288, 524_288)
+            // The block scores of a 2048-row pass grow with the context. The reserve covers 256K.
+            assert_eq!(mixed, moe.stage_bytes(is_qwen4) + 2048 * 262_144 + 2 * storage.serve_slot_bytes(is_qwen4, 524_288, 524_288)
                 + storage.serve_slot_bytes(is_qwen4, 32_768 + crate::sched::batch::PASS_ROWS, 524_288));
             assert!(need(3, 524_288, 0) < mixed);
         }
@@ -2499,7 +2690,7 @@ mod tests {
             &dir,
             true,
             0,
-            StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None },
+            StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None, draft_overlay: None },
             KvCacheLayout::Fp16,
             8,
         )
@@ -2521,6 +2712,7 @@ mod tests {
                 head_screen: "auto",
                 vision: false,
                 expert_stream: Some(&stream),
+                draft_overlay: None,
             },
             KvCacheLayout::Fp16,
             8,
@@ -2595,6 +2787,7 @@ mod tests {
             reserve_override_mib: Some(reserve_mib),
             kv_min_segments: 0,
             expert_stream: None,
+            draft_overlay: None,
         };
         assert!(matches!(check_serve_text_uma(&make_req(&host_fit)), VisionUmaOutcome::Fit));
         assert!(matches!(check_serve_vision_uma(&make_req(&host_fit)), VisionUmaOutcome::Refuse(_)));
@@ -2604,5 +2797,330 @@ mod tests {
             VisionUmaOutcome::DegradeToText(msg) => panic!("unexpected degrade: {msg}"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtf09_weight_scan_read_index_rejects_fifo_and_oversized_index() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-uma-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let modes = StorageModes {
+        exact: false,
+        pool: "auto",
+        head_screen: "auto",
+        vision: false,
+        expert_stream: None,
+        draft_overlay: None,
+    };
+
+        // 1. FIFO at model.safetensors.index.json must return immediately without blocking.
+        let fifo = dir.join("model.safetensors.index.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut scan = WeightScan::default();
+            let mut configs = FamilyConfigs::default();
+            let res = scan.read_index(&dir_clone, UmaSizing::Qsa, &mut configs, 0, modes);
+            let _ = tx.send((res, scan.weights_bytes));
+        });
+        let (res, bytes) = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("WeightScan::read_index blocked on FIFO");
+            }
+        };
+        assert!(res.is_ok());
+        assert_eq!(bytes, 0);
+        fs::remove_file(&fifo).unwrap();
+
+        // 2. 9 MiB valid JSON index succeeds (<= 64 MiB cap); > MAX_INDEX_BYTES is rejected.
+        let prefix = br#"{"metadata":{"total_size":12345}}"#;
+        let mut nine = Vec::with_capacity(9 << 20);
+        nine.extend_from_slice(prefix);
+        nine.resize(9 << 20, b' ');
+        fs::write(&fifo, &nine).unwrap();
+        let mut ok_scan = WeightScan::default();
+        let mut ok_configs = FamilyConfigs::default();
+        ok_scan.read_index(&dir, UmaSizing::Qsa, &mut ok_configs, 0, modes).unwrap();
+        assert_eq!(ok_scan.weights_bytes, 12345, "9 MiB index.json (<= 64 MiB) must be parsed");
+
+        let mut big_f = fs::File::create(&fifo).unwrap();
+        std::io::Write::write_all(&mut big_f, prefix).unwrap();
+        big_f.set_len(crate::cli::mtp_fetch::MAX_INDEX_BYTES + 1).unwrap();
+        drop(big_f);
+        let mut scan = WeightScan::default();
+        let mut configs = FamilyConfigs::default();
+        scan.read_index(&dir, UmaSizing::Qsa, &mut configs, 0, modes).unwrap();
+        assert_eq!(scan.weights_bytes, 0, "oversized index.json (> MAX_INDEX_BYTES) must not be parsed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cru_h5_weight_scan_rejects_dot_empty_non_safetensors_and_dir_shards() {
+        let tmp = TempDir::new("crucible-cru-h5-weight-map");
+        let dir = &tmp.0;
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let shard_bytes = 1_048_576u64;
+        fs::write(dir.join("model-00001.safetensors"), vec![0u8; shard_bytes as usize]).unwrap();
+        fs::create_dir_all(dir.join("dir.safetensors")).unwrap();
+
+        // 1. "." shard name with metadata.total_size must fail closed rather than skip or stat the directory.
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":21474836480},"weight_map":{"w":"."}}"#,
+        )
+        .unwrap();
+        assert!(measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).is_err());
+        assert_eq!(measure_checkpoint_with(dir, true).weights_bytes, u64::MAX);
+
+        // 2. "", ".", "..", non-.safetensors, directory shard, hidden, and backslash names must all fail closed.
+        for bad_shard in ["", ".", "..", "config.json", "dir.safetensors", ".hidden.safetensors", "sub\\\\a.safetensors"] {
+            fs::write(
+                dir.join("model.safetensors.index.json"),
+                format!(r#"{{"weight_map":{{"w":"{bad_shard}"}}}}"#),
+            )
+            .unwrap();
+            assert!(
+                measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).is_err(),
+                "bad shard {bad_shard:?} must fail closed in measure_checkpoint_for_run"
+            );
+            assert_eq!(
+                measure_checkpoint_with(dir, true).weights_bytes,
+                u64::MAX,
+                "bad shard {bad_shard:?} must fail closed to u64::MAX in measure_checkpoint_with"
+            );
+        }
+    }
+
+    #[test]
+    fn r1_h1_weight_map_repros_a_b_c_fail_closed() {
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let assert_refused = |dir: &Path, case: &str| {
+            assert!(
+                measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).is_err(),
+                "{case}: measure_checkpoint_for_run must return Err"
+            );
+            assert_eq!(
+                measure_checkpoint_with(dir, true).weights_bytes,
+                u64::MAX,
+                "{case}: measure_checkpoint_with must fail closed to u64::MAX"
+            );
+            assert_eq!(
+                measure_checkpoint(dir).weights_bytes,
+                u64::MAX,
+                "{case}: measure_checkpoint must fail closed to u64::MAX"
+            );
+            assert_eq!(
+                measure_checkpoint_for_window(dir, 0, None, MoeFit::default()).0.weights_bytes,
+                u64::MAX,
+                "{case}: measure_checkpoint_for_window must fail closed to u64::MAX"
+            );
+            let argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", dir.to_str().unwrap()]
+                .map(String::from);
+            assert!(
+                crate::cli::zero_config::prepare_serve_with(
+                    &argv,
+                    None,
+                    &host,
+                    &Default::default(),
+                    &Default::default(),
+                )
+                .is_err(),
+                "{case}: prepare_serve_with must refuse invalid weight_map"
+            );
+            let text_uma = check_serve_text_uma(&ServeVisionCheck {
+                checkpoint: dir,
+                host: &host,
+                mtp_window: 0,
+                kv_cache_dtype: None,
+                moe_base: MoeFit::default(),
+                ple_host_active: false,
+                static_backend: false,
+                streams: 1,
+                ctx: 4096,
+                short_streams: 0,
+                short_ctx: 0,
+                cache_mib: 0,
+                reserve_override_mib: None,
+                kv_min_segments: 0,
+                expert_stream: None,
+                draft_overlay: None,
+            });
+            assert!(
+                matches!(text_uma, VisionUmaOutcome::Refuse(_)),
+                "{case}: check_serve_text_uma must return Refuse"
+            );
+        };
+
+        // Repro A: non-.safetensors shard (`weights.bin`) with no metadata.total_size must fail closed.
+        let repro_a = TempDir::new("crucible-r1-h1-repro-a");
+        fs::write(repro_a.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(repro_a.0.join("weights.bin"), vec![0u8; 4096]).unwrap();
+        fs::write(
+            repro_a.0.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"weights.bin"}}"#,
+        )
+        .unwrap();
+        assert_refused(&repro_a.0, "Repro A (weights.bin)");
+
+        // Repro B: valid tiny.safetensors paired with leading-dot (.big.safetensors) or non-safetensors (big.bin).
+        let repro_b = TempDir::new("crucible-r1-h1-repro-b");
+        fs::write(repro_b.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(repro_b.0.join("tiny.safetensors"), vec![0u8; 128]).unwrap();
+        fs::write(repro_b.0.join(".big.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(repro_b.0.join("big.bin"), vec![0u8; 4096]).unwrap();
+        for (case, hidden_name) in [
+            ("Repro B (.big.safetensors)", ".big.safetensors"),
+            ("Repro B (big.bin)", "big.bin"),
+        ] {
+            fs::write(
+                repro_b.0.join("model.safetensors.index.json"),
+                format!(
+                    r#"{{"metadata":{{"total_size":85899345920}},"weight_map":{{"a":"tiny.safetensors","b":"{hidden_name}"}}}}"#
+                ),
+            )
+            .unwrap();
+            assert_refused(&repro_b.0, case);
+        }
+
+        // Repro C: valid tiny.safetensors paired with ".", "../x.safetensors", real directory "dir.safetensors",
+        // non-string JSON value, or dangling symlink.
+        let repro_c = TempDir::new("crucible-r1-h1-repro-c");
+        fs::write(repro_c.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(repro_c.0.join("tiny.safetensors"), vec![0u8; 128]).unwrap();
+        fs::create_dir_all(repro_c.0.join("dir.safetensors")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            repro_c.0.join("nonexistent-target.safetensors"),
+            repro_c.0.join("dangling.safetensors"),
+        )
+        .unwrap();
+        let mut cases = vec![
+            ("Repro C (.)", r#"{"weight_map":{"a":"tiny.safetensors","b":"."}}"#),
+            ("Repro C (../x.safetensors)", r#"{"weight_map":{"a":"tiny.safetensors","b":"../x.safetensors"}}"#),
+            ("Repro C (dir.safetensors)", r#"{"weight_map":{"a":"tiny.safetensors","b":"dir.safetensors"}}"#),
+            ("Repro C (non-string value)", r#"{"weight_map":{"a":"tiny.safetensors","b":123}}"#),
+        ];
+        #[cfg(unix)]
+        cases.push((
+            "Repro C (dangling symlink)",
+            r#"{"weight_map":{"a":"tiny.safetensors","b":"dangling.safetensors"}}"#,
+        ));
+        for (case, index_json) in cases {
+            fs::write(repro_c.0.join("model.safetensors.index.json"), index_json).unwrap();
+            assert_refused(&repro_c.0, case);
+        }
+
+        // Valid controls: HF-style symlink to regular file and index-only absent shard must still work.
+        let control = TempDir::new("crucible-r1-h1-control");
+        fs::write(control.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(
+            control.0.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":21474836480},"weight_map":{"a":"absent.safetensors"}}"#,
+        )
+        .unwrap();
+        let (absent_fp, _, _) = measure_checkpoint_for_run(&control.0, 0, None, MoeFit::default(), false, None)
+            .expect("index-only preflight with absent plain shard must still succeed");
+        assert_eq!(absent_fp.weights_bytes, 21_474_836_480);
+
+        #[cfg(unix)]
+        {
+            fs::write(control.0.join("blob.bin"), vec![0u8; 256]).unwrap();
+            std::os::unix::fs::symlink(control.0.join("blob.bin"), control.0.join("linked.safetensors")).unwrap();
+            fs::write(
+                control.0.join("model.safetensors.index.json"),
+                r#"{"weight_map":{"a":"linked.safetensors"}}"#,
+            )
+            .unwrap();
+            let (sym_fp, _, _) = measure_checkpoint_for_run(&control.0, 0, None, MoeFit::default(), false, None)
+                .expect("symlinked plain .safetensors shard pointing to regular file must succeed");
+            assert_eq!(sym_fp.weights_bytes, 256);
+        }
+    }
+
+    #[test]
+    fn deepseekv41_draft_overlay_replaces_base_mtp_weight_accounting() {
+        let dir = TempDir::new("crucible-uma-dsv41-overlay");
+        fs::write(
+            dir.0.join("config.json"),
+            r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128,"num_nextn_predict_layers":1}}"#,
+        )
+        .unwrap();
+        let make_st = |header: &str| {
+            let mut out = (header.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out
+        };
+        let base_header = r#"{"model.layers.0.attn_norm.weight":{"dtype":"BF16","shape":[128],"data_offsets":[0,256]},"mtp.0.attn_norm.weight":{"dtype":"BF16","shape":[128],"data_offsets":[256,512]},"mtp.0.ffn.experts.0.w1.weight":{"dtype":"BF16","shape":[128,128],"data_offsets":[512,33280]}}"#;
+        fs::write(dir.0.join("base.safetensors"), make_st(base_header)).unwrap();
+        fs::write(
+            dir.0.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layers.0.attn_norm.weight":"base.safetensors","mtp.0.attn_norm.weight":"base.safetensors","mtp.0.ffn.experts.0.w1.weight":"base.safetensors"}}"#,
+        )
+        .unwrap();
+        // Overlay replaces BF16 expert (65,536 B on device) with EXL3 2-bit trellis (16,384 B) + scales (512 B) + mul1 (0 B).
+        let overlay = dir.0.join("dspark_overlay.safetensors");
+        let overlay_header = r#"{"__metadata__":{"crucible_provenance":"public"},"mtp.0.attn_norm.weight":{"dtype":"BF16","shape":[128],"data_offsets":[0,256]},"mtp.0.ffn.experts.0.w1.trellis":{"dtype":"I16","shape":[8,8,32],"data_offsets":[256,4352]},"mtp.0.ffn.experts.0.w1.suh":{"dtype":"F16","shape":[128],"data_offsets":[4352,4608]},"mtp.0.ffn.experts.0.w1.svh":{"dtype":"F16","shape":[128],"data_offsets":[4608,4864]},"mtp.0.ffn.experts.0.w1.mul1":{"dtype":"I32","shape":[],"data_offsets":[4864,4868]}}"#;
+        fs::write(&overlay, make_st(overlay_header)).unwrap();
+
+        let (base_no_mtp, _, _) =
+            measure_checkpoint_for_run_with_overlay(&dir.0, 0, None, MoeFit::default(), false, None, None).unwrap();
+        let (base_with_mtp, _, _) =
+            measure_checkpoint_for_run_with_overlay(&dir.0, 4096, None, MoeFit::default(), false, None, None).unwrap();
+        let (overlaid, _, _) = measure_checkpoint_for_run_with_overlay(
+            &dir.0,
+            4096,
+            None,
+            MoeFit::default(),
+            false,
+            None,
+            Some(&overlay),
+        )
+        .unwrap();
+        let trunk_norm = 128 * 4;
+        let base_mtp = 128 * 4 + 128 * 128 * 4;
+        let overlay_mtp = 128 * 4 + (8 * 8 * 32 * 2) + 256 + 256;
+        assert_eq!(base_no_mtp.weights_bytes, trunk_norm);
+        assert_eq!(base_with_mtp.weights_bytes, trunk_norm + base_mtp);
+        assert_eq!(overlaid.weights_bytes, trunk_norm + overlay_mtp);
+
+        #[cfg(unix)]
+        {
+            let link = dir.0.join("overlay_link.safetensors");
+            std::os::unix::fs::symlink(&overlay, &link).unwrap();
+            let err = measure_checkpoint_for_run_with_overlay(
+                &dir.0,
+                4096,
+                None,
+                MoeFit::default(),
+                false,
+                None,
+                Some(&link),
+            )
+            .err()
+            .expect("symlinked overlay must be refused in UMA accounting");
+            assert!(err.contains("symbolic link"), "{err}");
+        }
     }
 }

@@ -7,8 +7,9 @@ ExLlamaV3
 ---------
 
 Crucible's EXL3 format specification and its CPU reference checks use ExLlamaV3 as a format
-reference. The verified upstream source is commit
-d3739fd393337b1ff4d6c2a342b12f0c87a9592f of https://github.com/turboderp-org/exllamav3.
+reference. The verified upstream sources are commit
+d3739fd393337b1ff4d6c2a342b12f0c87a9592f and tag v1.7.6 of
+https://github.com/turboderp-org/exllamav3.
 
 The ExLlamaV3 license is the MIT License:
 
@@ -41,12 +42,36 @@ The structured output support of this product includes XGrammar v0.2.9
 (https://github.com/mlc-ai/xgrammar, commit 8f9a1279fdbed47739bd75b4099d1d059a1ce3e0),
 Copyright (c) 2024 by XGrammar Contributors, under the Apache License, Version 2.0. Its
 license and notice are in third_party/xgrammar/. The files there are the upstream files.
-The build modifies one of them (cpp/json_schema_converter.cc) with the patch file
-third_party/patches/xgrammar/0001-bounded-string-control-characters.patch (see
-third_party/README.md). XGrammar includes PicoJSON (Copyright 2009-2010 Cybozu Labs, Inc.,
+The build modifies copies of cpp/json_schema_converter.cc, cpp/grammar_matcher.cc,
+cpp/grammar_functor.cc, cpp/compiled_grammar.cc, cpp/grammar_parser.cc,
+cpp/grammar_compiler.cc, cpp/tokenizer_info.cc, cpp/structural_tag.cc, and
+cpp/grammar_printer.cc with the patches in third_party/patches/xgrammar/
+(see third_party/README.md). Patches 0003 through 0011 backport and adapt upstream
+mlc-ai/xgrammar PRs #1006, #1052, #1069, #1084, #1091, #1136, #1196, #1199, and
+#1231 under Apache-2.0. Patch 0012 adapts mlc-ai/xgrammar PR #1108
+(https://github.com/mlc-ai/xgrammar/pull/1108), commit
+fa88f9b02ec66998d5600ebe8dce1dd0f4f30109, under Apache-2.0.
+XGrammar includes PicoJSON (Copyright 2009-2010 Cybozu Labs, Inc.,
 Copyright 2011-2014 Kazuho Oku, BSD-2-Clause, license in the header of
 third_party/xgrammar/3rdparty/picojson/picojson.h) and DLPack (Apache License, Version 2.0,
 third_party/xgrammar/3rdparty/dlpack/LICENSE).
+
+Pillow
+------
+
+The Rust image preprocessing routines in rust/crucible-server/src/vision/pil/ implement
+clean-room parity with Pillow (https://github.com/python-pillow/Pillow) and Pillow-SIMD
+(https://github.com/uploadcare/pillow-simd):
+
+The Python Imaging Library (PIL) is
+  Copyright (c) 1997-2011 by Secret Labs AB
+  Copyright (c) 1995-2011 by Fredrik Lundh and contributors
+Pillow is the friendly PIL fork (MIT-CMU / HPND license).
+
+Additional permissive algorithmic references and acknowledgements (including gufo-org/gufo,
+vllm-project/vllm, sgl-project/sglang, z-lab/dflash, flashinfer-ai/flashinfer,
+kvcache-ai/Mooncake, Dao-AILab/flash-attention, triton-lang/triton, ggml-org/llama.cpp,
+openai/tiktoken, and pnggroup/libpng) are listed in docs/THIRD_PARTY.md.
 
 Model weights
 -------------

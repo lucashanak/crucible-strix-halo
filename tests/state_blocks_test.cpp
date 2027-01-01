@@ -34,10 +34,38 @@ int hipStreamSynchronize(int) { return 0; }
 #include "../engine/runtime/lazy_snapshot.h"
 #include "support/disk_test_dir.h"
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <fstream>
 #include <future>
 #include <thread>
+
+#include <sys/syscall.h>
+
+// A slow disk: each fsync of this process takes this much longer.
+std::atomic<int> sync_delay_ms{0};
+// The sync of the shared ledger that fails, counted down from this number (0: none).
+std::atomic<int> ledger_sync_fault{0};
+std::function<void()> on_busy_lock;  // runs one time, after the next flock that another holder refuses
+extern "C" int flock(int fd, int operation) noexcept {
+  const int result = int(::syscall(SYS_flock, fd, operation));
+  const int saved = errno;
+  if (result != 0 && on_busy_lock) std::exchange(on_busy_lock, nullptr)();
+  errno = saved;
+  return result;
+}
+extern "C" int fsync(int fd) {
+  if (const int delay = sync_delay_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+  if (ledger_sync_fault.load() > 0) {
+    std::error_code error;
+    const auto name = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd), error).filename().string();
+    if (name.starts_with("write-ledger") && ledger_sync_fault.fetch_sub(1) == 1) {
+      errno = EIO;
+      return -1;
+    }
+  }
+  return int(::syscall(SYS_fsync, fd));
+}
 
 using namespace crucible;
 namespace fs = std::filesystem;
@@ -413,6 +441,70 @@ void Sha256Paths() {
   std::printf("sha256: extensions %s\n", Sha256::Accelerated() ? "on" : "off");
 }
 
+// PR-T1a: Sha256::Update(nullptr, 0) must not invoke memcpy(dst, nullptr, 0) (UBSan nonnull-attribute),
+// and concurrent UseExtensions()/Accelerated() toggles must be TSan-clean.
+void Sha256NullptrZeroAndConcurrentUseExtensions() {
+  const std::string kEmptyHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const std::string kSingleAHex = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+  std::array<uint8_t, 64> block64{};
+  for (size_t i = 0; i < block64.size(); ++i) block64[i] = uint8_t(i * 3 + 1);
+  Sha256 ref64_hash;
+  ref64_hash.Update(block64.data(), block64.size());
+  const std::string ref64_hex = ref64_hash.HexDigest();
+
+  for (const bool ni : {false, true}) {
+    Sha256::UseExtensions() = ni;
+    Sha256 empty;
+    empty.Update(nullptr, 0);
+    assert(empty.HexDigest() == kEmptyHex);
+
+    Sha256 partial;
+    const uint8_t a = 'a';
+    partial.Update(&a, 1);
+    partial.Update(nullptr, 0);
+    assert(partial.HexDigest() == kSingleAHex);
+
+    Sha256 exact64;
+    exact64.Update(block64.data(), block64.size());
+    exact64.Update(nullptr, 0);
+    assert(exact64.HexDigest() == ref64_hex);
+  }
+  Sha256::UseExtensions() = true;
+
+  std::vector<uint8_t> payload(4096);
+  for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t((i * 131 + 17) & 0xff);
+  Sha256 ref_hash;
+  ref_hash.Update(payload.data(), payload.size());
+  const auto expected = ref_hash.Digest();
+
+  constexpr int kReaders = 4;
+  constexpr int kIters = 2000;
+  std::barrier start(kReaders + 1);
+  std::atomic<bool> done{false};
+  std::vector<std::thread> readers;
+  readers.reserve(kReaders);
+  for (int t = 0; t < kReaders; ++t) {
+    readers.emplace_back([&] {
+      start.arrive_and_wait();
+      for (int i = 0; i < kIters; ++i) {
+        Sha256 h;
+        h.Update(payload.data(), payload.size());
+        assert(h.Digest() == expected);
+      }
+    });
+  }
+  std::thread writer([&] {
+    start.arrive_and_wait();
+    for (uint64_t i = 0; !done.load(std::memory_order_acquire); ++i) {
+      Sha256::UseExtensions() = (i & 1u) != 0;
+    }
+  });
+  for (auto& th : readers) th.join();
+  done.store(true, std::memory_order_release);
+  writer.join();
+  Sha256::UseExtensions() = true;
+}
+
 // the digest of a composed snapshot equals the digest of its flat copy.
 void ComposedDigestEqualsFlat() {
   const auto base = Make(Tokens(3 * kRows), 2 * kRows, 4);
@@ -511,6 +603,134 @@ void MissingResumeSection() {
       } catch (const std::runtime_error&) {}
     }
   }
+}
+
+// The checksum of the file format, written out: a change of the stream form would make every stored block unreadable.
+uint64_t PlainChecksum(const uint8_t* p, size_t n) {
+  constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+  uint64_t lane[4] = {0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull};
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32)
+    for (int k = 0; k < 4; ++k) {
+      uint64_t word;
+      std::memcpy(&word, p + i + 8 * k, 8);
+      lane[k] = (lane[k] ^ word) * kMul;
+      lane[k] ^= lane[k] >> 29;
+    }
+  uint64_t h = uint64_t(n) * kMul;
+  for (const uint64_t v : lane) h = (h ^ v) * kMul, h ^= h >> 31;
+  for (; i < n; ++i) h = (h ^ p[i]) * kMul, h ^= h >> 31;
+  return h;
+}
+// Any split of the bytes gives the checksum of the whole, and one pass over a snapshot gives the digest and the chunk
+// checksums that separate passes give.
+void ChecksumStreams() {
+  std::mt19937 rng(31);
+  std::vector<uint8_t> bytes(5000);
+  for (auto& b : bytes) b = uint8_t(rng());
+  for (size_t n = 0; n < bytes.size(); n = n < 200 ? n + 1 : n * 2 + rng() % 7) {
+    const uint64_t want = PlainChecksum(bytes.data(), n);
+    assert(StateChecksum(bytes.data(), n) == want);
+    StateChecksumStream empty;  // an empty piece can have no address
+    empty.Update(bytes.data(), n);
+    empty.Update(nullptr, 0);
+    assert(empty.Value() == want);
+    for (int round = 0; round < 8; ++round) {
+      StateChecksumStream sum;
+      for (size_t at = 0; at < n;) {
+        const size_t take = std::min<size_t>(n - at, rng() % (round < 4 ? 40 : 900));
+        sum.Update(bytes.data() + at, take);
+        at += take;
+      }
+      assert(sum.Value() == want);
+    }
+  }
+  const auto s = Make(Tokens(3 * kRows + 5), kRows, 77);
+  for (const auto& block : PlanBlocks(Geometry(*s), kRows).blocks) {
+    const uint64_t total = RangeBytes(block.ranges);
+    std::vector<uint8_t> flat(total);
+    GatherRanges(s->bytes, block.ranges, 0, total, flat.data());
+    for (const size_t chunk : {size_t(1), size_t(4096), size_t(100000), size_t(total), size_t(total + 1), SnapshotChunkPool::kChunkBytes}) {
+      if (chunk == 1 && total > (size_t(1) << 16)) continue;
+      std::vector<uint64_t> sums = {1, 2, 3}, want;
+      assert(DigestAndChecksumRanges(s->bytes, block.ranges, chunk, sums) == DigestRanges(s->bytes, block.ranges));
+      for (size_t at = 0; at < total; at += chunk) want.push_back(PlainChecksum(flat.data() + at, std::min<size_t>(chunk, total - at)));
+      assert(sums == want);
+    }
+    bool refused = false;
+    std::vector<uint64_t> sums;
+    try {
+      DigestAndChecksumRanges(s->bytes, block.ranges, 0, sums);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    assert(refused);
+  }
+}
+
+// Threads charge a counter that sometimes fails. A caller comes back only after an update that holds its bytes, each byte
+// counts once, one update runs at a time, also after a failure, and the caller of a failed update gets its exception.
+void ChargeGroupCountsOnce() {
+  for (uint32_t seed = 0; seed < 6; ++seed) {
+    ChargeGroup<uint64_t> group;
+    std::atomic<uint64_t> total{0}, accepted{0}, updates{0};
+    std::atomic<int> running{0};
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < 8; ++t)
+      threads.emplace_back([&, t] {
+        std::mt19937 rng(seed * 100 + t);
+        for (int i = 0; i < 300; ++i) {
+          const uint64_t bytes = 1 + rng() % 1000;
+          const bool fails = seed % 2 && rng() % 5 == 0;
+          const std::thread::id caller = std::this_thread::get_id();
+          uint64_t seen = 0;
+          try {
+            const uint64_t result = group.Run(bytes, [&](uint64_t sum) {
+              assert(std::this_thread::get_id() == caller && sum >= bytes);
+              assert(running.fetch_add(1) == 0);
+              ++updates;
+              if (rng() % 8 == 0) std::this_thread::yield();
+              running.fetch_sub(1);
+              if (fails) throw std::bad_alloc();
+              seen = total.fetch_add(sum) + sum;
+              return seen;
+            });
+            accepted += bytes;
+            assert(result >= bytes && result <= total.load() && (!seen || seen == result));
+          } catch (const std::bad_alloc&) {
+            assert(fails);
+          }
+        }
+      });
+    for (auto& thread : threads) thread.join();
+    assert(total == accepted && updates <= 8 * 300 && updates > 0);
+  }
+  // An update can also report a failure (a busy lock, a full disk). Then each other member tries for itself, so a result
+  // with ok always means that the bytes of that caller are in the count.
+  struct Update { bool ok = false; uint64_t total = 0; };
+  ChargeGroup<Update> failing;
+  std::atomic<uint64_t> total{0}, accepted{0}, calls{0}, refused{0}, failed{0};
+  std::atomic<int> running{0};
+  std::vector<std::thread> threads;
+  for (uint32_t t = 0; t < 8; ++t)
+    threads.emplace_back([&, t] {
+      for (uint64_t i = 0; i < 300; ++i) {
+        const uint64_t bytes = 1 + t * 1000 + i;
+        const Update result = failing.Run(bytes, [&](uint64_t sum) {
+          assert(running.fetch_add(1) == 0);
+          std::this_thread::yield();
+          running.fetch_sub(1);
+          if (++calls % 4 == 0) return ++failed, Update{false, sum};
+          return Update{true, total.fetch_add(sum) + sum};
+        });
+        if (result.ok) accepted += bytes;
+        else ++refused;
+      }
+    });
+  for (auto& thread : threads) thread.join();
+  assert(total == accepted && refused == failed && failed > 0);
+  ChargeGroup<uint64_t> full;  // the sum of a group stops at the largest value
+  assert(full.Run(UINT64_MAX, [](uint64_t sum) { return sum; }) == UINT64_MAX);
 }
 
 // A state file whose ranges miss or overlap one byte is refused: the parser checks the cover itself.
@@ -822,6 +1042,66 @@ void CrashTornFiles() {
   assert(disk.Bytes() == DiskBytes(dir));
 }
 
+// A start with 8 threads gives what a start with one thread gives, for a folder with good, cut, foreign and temporary
+// files: the same files stay, the same counts, and the same eviction order (the log names each victim).
+void RebuildThreadsSameResult() {
+  const auto options = [](const std::string& name, int threads) {
+    auto o = Options('r', name);
+    o.io_threads = threads;
+    return o;
+  };
+  fs::path dir;
+  {
+    Disk disk(options("rebuild0", 8));
+    for (int k = 0; k < 30; ++k) {
+      const auto ids = Tokens(4 * kRows + size_t(k), (k / 3) * 100 + 1);  // three turns of ten sessions
+      SpillOk(disk, Make(Prefix(ids, (2 + size_t(k) % 3) * kRows + size_t(k)), 0, uint8_t(k)));
+    }
+    dir = disk.Directory();
+  }
+  std::mt19937 rng(5);
+  const auto damage = [&](const char* suffix, size_t step) {
+    const auto files = Files(dir, suffix);
+    for (size_t i = 0; i < files.size(); i += step) {
+      if (i % 2) fs::resize_file(files[i], fs::file_size(files[i]) - 4096);
+      else Corrupt(files[i], 60 + rng() % 200);
+    }
+  };
+  damage(".state", 9);
+  damage(".block", 11);
+  std::ofstream(dir / "a.state.tmp.7") << "partial";
+  std::ofstream(dir / "z.block.tmp.7") << "partial";
+  // Equal times too: the order of the names decides then.
+  const auto states = Files(dir, ".state");
+  const auto when = fs::last_write_time(states[0]);
+  for (size_t i = 0; i < states.size(); ++i) fs::last_write_time(states[i], when + std::chrono::nanoseconds(rng() % 6));
+  std::vector<std::string> results;
+  for (const int threads : {1, 8, 8, 3}) {
+    const std::string name = "rebuild-t" + std::to_string(results.size());
+    fs::create_directories(Root() / ".cache");
+    fs::copy(Root() / ".cache" / "rebuild0", Root() / ".cache" / name, fs::copy_options::recursive);
+    const fs::path copy = Root() / ".cache" / name / dir.filename();
+    for (const auto& file : fs::directory_iterator(dir)) fs::last_write_time(copy / file.path().filename(), fs::last_write_time(file.path()));
+    auto o = options(name, threads);
+    o.max_states = 9;
+    std::string text;
+    o.log = [&](const std::string& line) { text += std::regex_replace(line, std::regex("rebuild_ms=[0-9.]+"), "") + "\n"; };
+    {
+      Disk disk(o);
+      assert(disk.Entries() == 9 && disk.Bytes() == DiskBytes(copy));
+      text += std::to_string(disk.Bytes()) + " " + std::to_string(disk.Blocks()) + "\n";
+      for (const auto& file : fs::directory_iterator(copy)) assert(fs::exists(dir / file.path().filename()));
+      for (const char* suffix : {".state", ".block"})
+        for (const auto& file : Files(copy, suffix)) text += file.filename().string() + "\n";
+    }
+    results.push_back(std::regex_replace(text, std::regex(name), "folder"));
+    assert(results.back().find("broken=0") == std::string::npos && results.back().find("evict") != std::string::npos);
+    assert(results.back() == results.front());
+    fs::remove_all(Root() / ".cache" / name);
+  }
+  fs::remove_all(Root() / ".cache" / "rebuild0");
+}
+
 // A block file of another identity, or a valid block of another size under a listed block's name (a size or count
 // mismatch), leaves at start with the states that list it; a block that another state uses under its own name stays.
 void ForeignBlockHeader() {
@@ -940,6 +1220,38 @@ LazyState MakeLazy(const TestSnapshot& eager, size_t settled, LazySource::Reader
   state.snapshot->bytes = SnapshotBytes::Compose(parts, copies);
   CopySnapshotRanges(copies, state.snapshot->bytes, true);
   return state;
+}
+
+// Device rows that change between the hash and the write, with a source that still says valid: the writer checks each chunk
+// of a lazy snapshot again and refuses the spill (digest). A derived spill counts as an eager job in the queue, but its
+// snapshot can hold device rows too, so its new blocks get the same check.
+void LazyRowsChangeAfterHash() {
+  const auto s = Make(Tokens(4 * kRows + 3), 0, 64);
+  for (const bool derived : {false, true}) {
+    LazyState lazy = MakeLazy(*s, 4 * kRows);
+    auto options = Options('o', derived ? "lazy-digest-derived" : "lazy-digest");
+    std::atomic<bool> armed = false;
+    options.before_chunk = [&] { if (armed.exchange(false)) for (auto& byte : lazy.device) byte ^= 0x5a; };
+    options.io_threads = 1;  // the hook runs before the first gather
+    Disk disk(options);
+    if (derived) {
+      // The base shares the first block only: the point writes the others.
+      auto ids = s->hist;
+      ids.push_back(1);
+      SpillOk(disk, Make(ids, 0, 65, [&](int lane, uint64_t index, uint64_t at) {
+        return uint8_t(BlockByte(lane, index, at) + uint8_t(ids[0] * 7) + (index ? 1 : 0));
+      }));
+      armed = true;
+      assert(disk.SpillDerived(s->hist, Policy(), false, false, lazy.snapshot, *lazy.snapshot, ids, 1).empty());
+    } else {
+      armed = true;
+      assert(Spill(disk, lazy.snapshot).empty());
+    }
+    assert(disk.Drain(kDrainS) && !armed);
+    assert(disk.Entries() == size_t(derived) && disk.Stats().refused == 1);
+    assert(Find("state_disk spill").find("result=refused reason=digest") != std::string::npos);
+    assert(disk.Bytes() == DiskBytes(disk.Directory()));
+  }
 }
 
 void LazySpillRoundTrip() {
@@ -1398,6 +1710,165 @@ void DerivedRefusals() {
   assert(disk.Entries() == 1);
 }
 
+// CRU-M2: When a full queue drops superseded prefix P (40K) for a derived fork point F (60K) whose base tail T (100K)
+// sits behind P in the queue, F must never be placed ahead of T. T writes first, then F derives its trunk blocks from
+// T and restores bit-for-bit, ahead of unrelated job U queued behind T.
+void DerivedSupersessionKeepsBaseFirst() {
+  struct CompactKvlSnapshot {
+    std::vector<int> hist;
+    RetainedPrefix retained;
+    ConversationResume resume;
+    SnapshotBytes bytes;
+    std::vector<std::pair<int, int>> qsa_layout;
+    bool qsa_pool_bf16 = true;
+    int kv_layout = kQsaKvLayoutQ8Q4_1;
+  };
+  constexpr size_t kBlockRows = 4096;
+  constexpr size_t kPTokens = 40000;
+  constexpr size_t kFTokens = 60000;
+  constexpr size_t kTTokens = 100000;
+  constexpr size_t kUTokens = 5000;
+  constexpr uint64_t kDerivedBlocks = kFTokens / kBlockRows;  // 14 full blocks (57,344 rows)
+  const Layout layout = {{3, kQsaRawSlots}};
+  const auto span_bytes = [&](size_t rows) {
+    uint64_t b = 0;
+    for (const auto& sp : QsaSnapshotSpans(kQsaKvLayoutQ8Q4_1, kQsaRawSlots, rows, true)) b += sp.bytes;
+    return b;
+  };
+  const auto make_fast = [&](const std::vector<int>& hist, uint8_t rest_seed, uint64_t hollow_blocks) {
+    auto s = std::make_shared<CompactKvlSnapshot>();
+    s->hist = hist;
+    RetainedPrefix::FromFields({hist.size(), hist.size() - 1, hist.size() - 2, 1}, s->retained);
+    s->resume.length = hist.size();
+    s->resume.prompt_only = true;
+    s->resume.next_id = -1;
+    s->qsa_layout = layout;
+    const uint64_t total = kHead + span_bytes(hist.size()) + kTail;
+    s->bytes = SnapshotBytes(size_t(total));
+    const BlockPlan plan = PlanBlocks(SnapshotGeometry{layout, kQsaKvLayoutQ8Q4_1, hist.size(), 0, kHead, kTail, total,
+                                                       kLayers, true},
+                                      kBlockRows);
+    assert(!plan.whole && plan.blocks.size() == hist.size() / kBlockRows);
+    for (const auto& blk : plan.blocks) {
+      const uint8_t val = blk.index < hollow_blocks ? uint8_t(0) : uint8_t(0x30 + (blk.index * 11) % 199);
+      ForEachStreamPiece(blk.ranges, 0, RangeBytes(blk.ranges), [&](uint64_t off, uint64_t, uint64_t count) {
+        s->bytes.ForEachPiece(size_t(off), size_t(count), [&](const SnapshotChunk& c, size_t in, size_t n, size_t) {
+          std::memset(c.host + in, val, n);
+        });
+      });
+    }
+    ForEachStreamPiece(plan.rest, 0, RangeBytes(plan.rest), [&](uint64_t off, uint64_t, uint64_t count) {
+      s->bytes.ForEachPiece(size_t(off), size_t(count), [&](const SnapshotChunk& c, size_t in, size_t n, size_t) {
+        std::memset(c.host + in, rest_seed, n);
+      });
+    });
+    return s;
+  };
+
+  const auto branch = Tokens(kTTokens, 17);
+  const auto snap_w = make_fast(Tokens(kUTokens, 301), 1, 0);
+  const auto snap_p = make_fast(Prefix(branch, kPTokens), 2, 0);
+  const auto snap_t = make_fast(branch, 3, 0);
+  const auto snap_u = make_fast(Tokens(kUTokens, 401), 4, 0);
+  const auto snap_f_full = make_fast(Prefix(branch, kFTokens), 5, 0);
+  const auto snap_f_hollow = make_fast(Prefix(branch, kFTokens), 5, kDerivedBlocks);
+
+  const uint64_t p_bytes = snap_p->bytes.size();
+  const uint64_t t_bytes = snap_t->bytes.size();
+  const uint64_t u_bytes = snap_u->bytes.size();
+  const uint64_t f_bytes = snap_f_hollow->bytes.size();
+  // Queue fits P + T + U, overflows on P + T + U + F, and fits T + U + F once P is dropped.
+  assert(f_bytes > p_bytes);
+  const uint64_t queue_cap = t_bytes + u_bytes + f_bytes + 4096;
+  assert(p_bytes + t_bytes + u_bytes <= queue_cap);
+  assert(p_bytes + t_bytes + u_bytes + f_bytes > queue_cap);
+
+  auto options = Options('F', "derived-supersession-m2");
+  options.block_rows = kBlockRows;
+  options.qsa_pool_bf16 = true;
+  options.kv_layout = kQsaKvLayoutQ8Q4_1;
+  options.queue_bytes = queue_cap;
+  options.budget = uint64_t(1) << 30;
+  std::promise<void> release;
+  std::shared_future<void> gate = release.get_future().share();
+  std::atomic<int> waiting = 0;
+  options.before_write = [&] {
+    if (++waiting == 1) gate.wait();
+  };
+
+  size_t log_start = 0;
+  {
+    std::lock_guard lock(logs.mutex);
+    log_start = logs.lines.size();
+  }
+  StateDisk<CompactKvlSnapshot> disk(options);
+  assert(disk.Spill(snap_w->hist, Policy(), false, false, false, snap_w, *snap_w).empty());
+  while (waiting == 0) std::this_thread::yield();  // writer holds W
+
+  // Waiting queue order: [P (40K), T (100K), U (5K)].
+  assert(disk.Spill(snap_p->hist, Policy(), false, false, false, snap_p, *snap_p).empty());
+  assert(disk.Spill(snap_t->hist, Policy(), false, false, false, snap_t, *snap_t).empty());
+  assert(disk.Spill(snap_u->hist, Policy(), false, false, false, snap_u, *snap_u).empty());
+  assert(disk.QueueFull(f_bytes));
+
+  // F (60K, derived from base T) supersedes P (40K) and drops P, but MUST stay behind its base T (and ahead of U).
+  assert(disk.SpillDerived(snap_f_hollow->hist, Policy(), false, false, snap_f_hollow, *snap_f_hollow, snap_t->hist,
+                           kDerivedBlocks)
+             .empty());
+  assert(!disk.Waiting(snap_p->hist, Policy(), false));
+  assert(disk.Waiting(snap_t->hist, Policy(), false));
+  assert(disk.Waiting(snap_f_hollow->hist, Policy(), false));
+  assert(disk.Waiting(snap_u->hist, Policy(), false));
+
+  release.set_value();
+  assert(disk.Drain(kDrainS));
+  assert(disk.Present(snap_t->hist, Policy(), false));
+  assert(disk.Present(snap_f_hollow->hist, Policy(), false));
+  assert(disk.Present(snap_u->hist, Policy(), false));
+  assert(!disk.Present(snap_p->hist, Policy(), false));
+
+  const auto write_pos = [&](size_t tokens) {
+    std::lock_guard lock(logs.mutex);
+    const std::string needle = "state_disk spill tokens=" + std::to_string(tokens) + " ";
+    for (size_t i = log_start; i < logs.lines.size(); ++i) {
+      if (logs.lines[i].rfind(needle, 0) == 0 && logs.lines[i].find("result=written") != std::string::npos) return i;
+    }
+    assert(false);
+    return size_t(0);
+  };
+  const size_t pos_t = write_pos(kTTokens);
+  const size_t pos_f = write_pos(kFTokens);
+  // U shares kUTokens with W, so locate U as the second written 5000-token line.
+  size_t pos_u = 0;
+  {
+    std::lock_guard lock(logs.mutex);
+    const std::string needle = "state_disk spill tokens=" + std::to_string(kUTokens) + " ";
+    int seen = 0;
+    for (size_t i = log_start; i < logs.lines.size(); ++i) {
+      if (logs.lines[i].rfind(needle, 0) == 0 && logs.lines[i].find("result=written") != std::string::npos) {
+        if (++seen == 2) { pos_u = i; break; }
+      }
+    }
+  }
+  assert(pos_t < pos_f && pos_f < pos_u);
+
+  // Restore F and confirm its 14 trunk blocks were derived bit-for-bit from T.
+  const auto meta_f = disk.Best(snap_f_full->hist, Policy(), false, Any);
+  assert(meta_f && meta_f->key.size() == kFTokens);
+  for (int i = 0; i < 4000; ++i) {
+    const auto st = disk.Stage(*meta_f, UINT64_MAX);
+    if (st.state != StageState::Reading) {
+      assert(st.state == StageState::Ready);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  const auto ready = disk.Ready(snap_f_full->hist, Policy(), false, Any);
+  assert(ready.snapshot && ready.snapshot->bytes == snap_f_full->bytes);
+  disk.Consume(ready);
+  fs::remove_all(options.root);
+}
+
 // The state file limit (max_states): the least recently used leaves.
 void StateFileLimit() {
   auto options = Options('s', "limit");
@@ -1408,9 +1879,11 @@ void StateFileLimit() {
   assert(disk.Present(Tokens(kRows + 1, 800), Policy(), false) && disk.Bytes() == DiskBytes(disk.Directory()));
 }
 
-// A stop after the last new block: the state file is written, and the next start restores it.
+// A stop after the last new block: the state file is written, and the next start restores it. The ledger has the bytes of
+// that file too, so the next start counts them against the daily limit.
 void StopFinishesState() {
   auto options = Options('t', "stop");
+  options.today = [] { return std::string("2026-12-30"); };
   std::promise<void> blocks_done;
   options.after_blocks = [&] {
     blocks_done.set_value();
@@ -1425,7 +1898,32 @@ void StopFinishesState() {
   options.after_blocks = nullptr;
   Disk disk(options);
   assert(disk.Entries() == 1 && disk.Blocks() == 4);
+  assert(disk.DayWritten() == DiskBytes(disk.Directory()));
   Restores(disk, *s);
+}
+
+// Security review H-3: an exception after the new blocks have their names, or on the thread that writes one,
+// refuses the spill and leaves no file and no pin. The next spill of the same state writes all of it.
+void FaultLeavesNoBlock() {
+  using Hook = std::function<void(StateDiskOptions&, std::function<void()>)>;
+  const std::vector<Hook> hooks = {
+      [](StateDiskOptions& options, std::function<void()> fault) { options.after_blocks = std::move(fault); },
+      [](StateDiskOptions& options, std::function<void()> fault) { options.after_ledger = std::move(fault); },
+      [](StateDiskOptions& options, std::function<void()> fault) { options.before_chunk = std::move(fault); }};
+  for (const auto& hook : hooks) {
+    auto options = Options('9', "fault-blocks");
+    std::atomic<bool> armed = true;
+    hook(options, [&] { if (armed.exchange(false)) throw std::runtime_error("broken"); });
+    Disk disk(options);
+    const auto s = Make(Tokens(3 * kRows), kRows, 50);
+    SpillOk(disk, s);
+    assert(!armed && disk.Entries() == 0 && disk.Blocks() == 0 && disk.Bytes() == 0 && disk.Stats().refused == 1);
+    assert(DiskBytes(disk.Directory()) == 0 && Files(disk.Directory(), "").size() == 1);  // .lock
+    SpillOk(disk, s);
+    assert(disk.Entries() == 1 && disk.Blocks() == 4 && disk.Bytes() == DiskBytes(disk.Directory()));
+    Restores(disk, *s);
+    for (const auto& file : Files(disk.Directory(), "")) if (file.filename() != ".lock") fs::remove(file);
+  }
 }
 
 // The ledger counts each block at its rename: an I/O error in the third of 3 new blocks leaves the
@@ -1445,6 +1943,141 @@ void LedgerPerBlock() {
   const uint64_t block_file = BuildBlockHeader(header).size() + StateRoundUp(header.payload);
   assert(disk.DayWritten() == 2 * block_file && disk.Stats().written_bytes == 2 * block_file);
   for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
+}
+
+// Eight block writers on a disk with slow syncs: the lock of the shared ledger has a bounded wait, and a writer that did
+// not get it in time left its bytes out of the ledger.
+void LedgerWithSlowSyncs() {
+  auto options = Options('u', "ledger-slow");
+  options.io_threads = 8;
+  options.today = [] { return std::string("2026-12-30"); };
+  Disk disk(options);
+  const auto s = Make(Tokens(12 * kRows), 0, 56, nullptr, {{3, 0}});
+  sync_delay_ms = 60;
+  const bool written = Spill(disk, s).empty() && disk.Drain(kDrainS);
+  sync_delay_ms = 0;
+  assert(written && disk.Blocks() == 12);
+  std::string day;
+  uint64_t total = 0;
+  std::ifstream(options.root / "write-ledger") >> day >> total;
+  assert(day == "2026-12-30" && total == disk.DayWritten() && total == disk.Stats().written_bytes);
+  // One sync of the ledger fails while a group waits for it. The others of its group charge again, one at a time: at the
+  // same time they would wait for one lock until the limit. The next update also takes the bytes of the caller that failed.
+  options = Options('u', "ledger-slow-fault");
+  options.io_threads = 8;
+  options.today = [] { return std::string("2026-12-30"); };
+  Disk faulty(options);
+  sync_delay_ms = 60;
+  ledger_sync_fault = 2;
+  const bool again = Spill(faulty, s).empty() && faulty.Drain(kDrainS);
+  sync_delay_ms = 0;
+  assert(again && faulty.Blocks() == 12 && ledger_sync_fault == 0);
+  total = 0;
+  std::ifstream(options.root / "write-ledger") >> day >> total;
+  assert(faulty.DayWritten() == disk.DayWritten() && total == faulty.DayWritten());
+}
+
+// Bytes that a failed update left out of the shared ledger reach it with the next update or at the stop, and the day count
+// has them together with the bytes of another engine. A new day drops them.
+void LedgerKeepsFailedBytes() {
+  std::atomic<bool> next_day = false;
+  auto options = Options('u', "ledger-owed");
+  options.today = [&] { return std::string(next_day ? "2026-12-31" : "2026-12-30"); };
+  const auto line = [&] {
+    std::string day;
+    uint64_t total = 0;
+    std::ifstream(options.root / "write-ledger") >> day >> total;
+    return std::pair(day, total);
+  };
+  constexpr uint64_t kOther = 1000;
+  uint64_t written = 0;
+  {
+    Disk disk(options);
+    { std::ofstream(options.root / "write-ledger") << "2026-12-30 " << kOther << "\n"; }
+    ledger_sync_fault = 1;
+    SpillOk(disk, Make(Tokens(10), 0, 57));  // one state file, whose charge fails
+    written = disk.Stats().written_bytes;
+    assert(ledger_sync_fault == 0 && written && line().second == kOther && disk.DayWritten() == kOther + written);
+    SpillOk(disk, Make(Tokens(10, 1), 0, 58));  // its charge takes the bytes of the first one too
+    written = disk.Stats().written_bytes;
+    assert(line().second == kOther + written && disk.DayWritten() == kOther + written);
+    ledger_sync_fault = 1;
+    SpillOk(disk, Make(Tokens(10, 2), 0, 59));
+    written = disk.Stats().written_bytes;
+    assert(ledger_sync_fault == 0 && line().second < kOther + written);
+  }
+  assert(line() == std::pair(std::string("2026-12-30"), kOther + written));  // the stop charged the last one
+  Disk disk(options);
+  assert(disk.DayWritten() == kOther + written);
+  ledger_sync_fault = 1;
+  SpillOk(disk, Make(Tokens(10, 3), 0, 60));
+  next_day = true;
+  const uint64_t before = disk.Stats().written_bytes;
+  SpillOk(disk, Make(Tokens(10, 4), 0, 61));
+  const uint64_t today = disk.Stats().written_bytes - before;
+  assert(line() == std::pair(std::string("2026-12-31"), today) && disk.DayWritten() == today);
+}
+
+// Another engine has the ledger while this one stops. The last try waits for it, as each charge does.
+void StopWaitsForLedger() {
+  auto options = Options('u', "ledger-busy-stop");
+  options.today = [] { return std::string("2026-12-30"); };
+  crucible::StateFd ledger;
+  {
+    Disk disk(options);
+    ledger = crucible::StateFd(::open((options.root / "write-ledger").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+    assert(ledger.Valid() && ::flock(ledger.Get(), LOCK_EX | LOCK_NB) == 0);
+    SpillOk(disk, Make(Tokens(10), 0, 64));  // the update gives up
+    assert(disk.Entries() == 1 && fs::file_size(options.root / "write-ledger") == 0);
+    on_busy_lock = [&] { ledger = crucible::StateFd(); };  // free after the first try of the stop
+  }
+  assert(!on_busy_lock);
+  Disk disk(options);
+  assert(disk.Entries() == 1 && disk.DayWritten() == DiskBytes(disk.Directory()));
+}
+
+// Midnight between the start of an update and its lock: another engine opens the new day in the ledger first, and its bytes
+// stay. The test puts midnight after each reading of the day in turn.
+void LedgerKeepsNewDay() {
+  constexpr uint64_t kOther = 1000;
+  int readings = 1;
+  for (int midnight = 1; midnight <= readings; ++midnight) {
+    auto options = Options('u', "ledger-midnight-" + std::to_string(midnight));
+    std::atomic<int> reading = -1000;  // counts from the charge on
+    std::atomic<bool> next_day = false, other_charged = false;
+    const auto line = [&] {
+      std::string day;
+      uint64_t total = 0;
+      std::ifstream(options.root / "write-ledger") >> day >> total;
+      return std::pair(day, total);
+    };
+    // As another engine: under the lock of the ledger, or later when an update of this engine holds it.
+    const auto other = [&] {
+      crucible::StateFd ledger(::open((options.root / "write-ledger").c_str(), O_RDWR | O_CLOEXEC));
+      if (other_charged || !ledger.Valid() || ::flock(ledger.Get(), LOCK_EX | LOCK_NB) != 0) return;
+      const auto [day, total] = line();
+      const fs::path staging = options.root / "write-ledger.other";
+      std::ofstream(staging) << "2026-12-31 " << kOther + (day == "2026-12-31" ? total : 0) << "\n";
+      fs::rename(staging, options.root / "write-ledger");
+      other_charged = true;
+    };
+    options.today = [&] {
+      const std::string day = next_day ? "2026-12-31" : "2026-12-30";
+      if (++reading == midnight) next_day = true, other();
+      return day;
+    };
+    Disk disk(options);
+    SpillOk(disk, Make(Tokens(10), 0, 62));
+    const uint64_t before = disk.Stats().written_bytes;
+    reading = 0;
+    SpillOk(disk, Make(Tokens(10, 1), 0, 63));
+    readings = std::max(readings, reading.load());
+    const uint64_t written = disk.Stats().written_bytes - before;
+    other();
+    assert(next_day && other_charged && line().first == "2026-12-31");
+    assert(line().second == kOther || line().second == kOther + written);
+  }
+  assert(readings >= 4);
 }
 
 // The queue-time daily check subtracts the full blocks of the longest state on disk that the new state extends
@@ -1568,7 +2201,13 @@ void IndexScale() {
   fs::remove_all(options.root);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "DerivedSupersessionKeepsBaseFirst") {
+    DerivedSupersessionKeepsBaseFirst();
+    fs::remove_all(Root().parent_path());
+    std::puts("DerivedSupersessionKeepsBaseFirst passed");
+    return 0;
+  }
   GeneratedHeaders();
   MissingResumeSection();
   PlanCover();
@@ -1576,7 +2215,10 @@ int main() {
   PlanWholeOnMismatch();
   PlanEachKvLayout();
   Sha256Paths();
+  Sha256NullptrZeroAndConcurrentUseExtensions();
   ComposedDigestEqualsFlat();
+  ChecksumStreams();
+  ChargeGroupCountsOnce();
   BadCoverRefused();
   BlocksRoundTrip();
   BlocksEqualWholeFile();
@@ -1589,10 +2231,12 @@ int main() {
   CrashOrphanBlocks();
   CrashMissingBlock();
   CrashTornFiles();
+  RebuildThreadsSameResult();
   ForeignBlockHeader();
   DamagedBlockAtRead();
   ReadPinsBlocks();
   WriteDigestChecked();
+  LazyRowsChangeAfterHash();
   LazySpillRoundTrip();
   LazySourceLost();
   LazySourceLostInPass1();
@@ -1608,9 +2252,15 @@ int main() {
   LadderRestart();
   DerivedSharesBase();
   DerivedRefusals();
+  DerivedSupersessionKeepsBaseFirst();
   StateFileLimit();
   StopFinishesState();
+  FaultLeavesNoBlock();
   LedgerPerBlock();
+  LedgerWithSlowSyncs();
+  LedgerKeepsFailedBytes();
+  StopWaitsForLedger();
+  LedgerKeepsNewDay();
   QueueEstimate();
   ChargeOrder();
   OnlyTrain22NamesStay();

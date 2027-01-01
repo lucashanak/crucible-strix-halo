@@ -6,7 +6,7 @@
 //! Unicode decimal digit (category Nd, Unicode 16.0 in Python 3.14) and `\s` every `str.isspace` character:
 //! [py_decimal] and [crucible_chat::pystr::is_space] give the same sets.
 use crate::error::ApiError;
-use crucible_chat::{pystr, Value};
+use crucible_chat::{pystr, Dict, Value};
 
 /// One `pattern` (a regular expression).
 pub const MAX_PATTERN_BYTES: usize = 1024;
@@ -97,6 +97,14 @@ pub fn over(name: &str, limit: impl std::fmt::Display, field: &str, what: &str) 
         .with_code("constraint_limit")
 }
 
+/// Bound the branches of one combinator before the server does work for each of them.
+pub(super) fn check_branches(d: &Dict, keyword: &str, field: &str) -> Result<(), ApiError> {
+    if matches!(d.get(keyword), Some(Value::List(items)) if items.len() > MAX_ANYOF_BRANCHES) {
+        return Err(over("MAX_ANYOF_BRANCHES", MAX_ANYOF_BRANCHES, field, &format!("branches of one {keyword}")));
+    }
+    Ok(())
+}
+
 /// grammar_limits._Pattern: a structural read of one regular expression (group depth, alternatives, counted
 /// repeats, and the size with the repeats written out). Escapes skip one character; a character class is one unit.
 /// Sizes saturate: every operation only grows them, so a saturated size is over every limit as Python's is.
@@ -139,14 +147,36 @@ impl PatternRead<'_> {
         let c = self.text[self.at];
         if c == '(' {
             self.at += 1;
-            self.depth += 1;
-            self.max_depth = self.max_depth.max(self.depth);
             if self.starts_with('?', self.at) {
-                // (?: (?= (?! (?<= (?<name> : skip the group's prefix up to its body.
-                while self.at < self.text.len() && !":=!>".contains(self.text[self.at]) {
+                // Scan a (?...) group prefix without crossing '(' or non-prefix syntax so inline flag groups
+                // like (?i), (?-i), or (?imsx) close at ')' instead of skipping the rest of the pattern.
+                let mut scan = self.at + 1;
+                while scan < self.text.len()
+                    && (self.text[scan].is_ascii_alphanumeric() || matches!(self.text[scan], '_' | '-' | '<'))
+                {
+                    scan += 1;
+                }
+                if scan < self.text.len() && self.text[scan] == ')' {
+                    let body = &self.text[self.at + 1..scan];
+                    let is_flag_group = body.iter().any(|ch| *ch != '-')
+                        && body.iter().all(|ch| matches!(ch, 'a' | 'i' | 'L' | 'm' | 's' | 'u' | 'x' | '-'));
+                    self.at = scan + 1;
+                    if is_flag_group {
+                        return 0;
+                    }
+                    self.max_depth = self.max_depth.max(self.depth + 1);
+                    return 1;
+                }
+                self.depth += 1;
+                self.max_depth = self.max_depth.max(self.depth);
+                if scan < self.text.len() && ":=!>".contains(self.text[scan]) {
+                    self.at = scan + 1;
+                } else {
                     self.at += 1;
                 }
-                self.at += 1;
+            } else {
+                self.depth += 1;
+                self.max_depth = self.max_depth.max(self.depth);
             }
             let size = self.alternation();
             if self.at < self.text.len() && self.text[self.at] == ')' {
@@ -258,6 +288,33 @@ fn int_over(value: Option<&Value>, limit: i64) -> bool {
     }
 }
 
+/// The required names of an object schema.
+pub(super) struct Required {
+    /// For each property, in its order: a required name is its name.
+    pub(super) properties: Vec<bool>,
+    /// A required name is not a property.
+    pub(super) unknown: bool,
+}
+
+impl Required {
+    pub(super) fn of<'a>(properties: &Dict, names: impl Iterator<Item = &'a str>) -> Self {
+        let mut required = Required { properties: vec![false; properties.len()], unknown: false };
+        // Most schemas list the names in the order of the properties, so the next property comes before a lookup.
+        let mut next = 0;
+        for name in names {
+            let is_next = properties.get_index(next).is_some_and(|(key, _)| key == name);
+            match if is_next { Some(next) } else { properties.get_index_of(name) } {
+                Some(at) => {
+                    required.properties[at] = true;
+                    next = at + 1;
+                }
+                None => required.unknown = true,
+            }
+        }
+        required
+    }
+}
+
 /// grammar_limits.GrammarBudget: the limits of all schemas that go into one request's grammar.
 #[derive(Clone, Debug, Default)]
 pub struct GrammarBudget {
@@ -270,6 +327,15 @@ pub struct GrammarBudget {
 impl GrammarBudget {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Charge `count` emitted regex patterns (such as raw-text length bounds) against `MAX_PATTERNS`.
+    pub(crate) fn charge_patterns(&mut self, count: usize, field: &str) -> Result<(), ApiError> {
+        self.patterns = self.patterns.saturating_add(count);
+        if self.patterns > MAX_PATTERNS {
+            return Err(over("MAX_PATTERNS", MAX_PATTERNS, field, "patterns in one request"));
+        }
+        Ok(())
     }
 
     /// GrammarBudget.check: walk every object in `schema` (also definitions, enum values and unknown keywords: a
@@ -318,11 +384,9 @@ impl GrammarBudget {
                 }
             }
             if let Some(Value::Dict(properties)) = d.get("properties") {
-                let required: Vec<&str> = match d.get("required") {
-                    Some(Value::List(items)) => items.iter().filter_map(Value::as_str).collect(),
-                    _ => vec![],
-                };
-                let optional = properties.keys().filter(|key| !required.contains(&key.as_str())).count();
+                let names = d.get("required").and_then(Value::as_list).unwrap_or_default();
+                let required = Required::of(properties, names.iter().filter_map(Value::as_str));
+                let optional = required.properties.iter().filter(|required| !**required).count();
                 if optional > MAX_OPTIONAL_PROPERTIES {
                     return Err(over(
                         "MAX_OPTIONAL_PROPERTIES",
@@ -341,8 +405,8 @@ impl GrammarBudget {
                     ));
                 }
             }
-            if matches!(d.get("anyOf"), Some(Value::List(items)) if items.len() > MAX_ANYOF_BRANCHES) {
-                return Err(over("MAX_ANYOF_BRANCHES", MAX_ANYOF_BRANCHES, field, "branches of one anyOf"));
+            for keyword in ["anyOf", "allOf", "oneOf"] {
+                check_branches(d, keyword, field)?;
             }
             if matches!(d.get("enum"), Some(Value::List(items)) if items.len() > MAX_ENUM_VALUES) {
                 return Err(over("MAX_ENUM_VALUES", MAX_ENUM_VALUES, field, "values of one enum"));
@@ -392,6 +456,19 @@ mod tests {
         let error = result.expect_err("a limit");
         assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")), "{}", error.message);
         error
+    }
+
+    #[test]
+    fn required_names_mark_their_properties() {
+        let properties: Dict = ["a", "b", "c"].map(|name| (name.to_string(), Value::Null)).into();
+        for (names, marks, unknown) in [
+            (&[][..], [false, false, false], false),
+            (&["c", "a", "c"], [true, false, true], false),
+            (&["b", "d", "b"], [false, true, false], true),
+        ] {
+            let required = Required::of(&properties, names.iter().copied());
+            assert_eq!((&required.properties[..], required.unknown), (&marks[..], unknown), "{names:?}");
+        }
     }
 
     #[test]
@@ -615,5 +692,37 @@ mod tests {
         assert_eq!(py_decimal('\u{2155}'), None);
         assert_eq!(py_decimal('a'), None);
         assert_eq!(py_int(&['1', '2', '\u{663}']), 123);
+    }
+
+    #[test]
+    fn leading_flag_group_does_not_bypass_pattern_limits() {
+        // Exploit repro (H-3): (?i) followed by 127 nested {128} groups (894 bytes, <= 128 groups).
+        let nested_127 = format!("(?i){}a{}", "(".repeat(127), "){128}".repeat(127));
+        assert!(nested_127.len() <= MAX_PATTERN_BYTES);
+        assert_eq!(nested_127.matches('(').count(), MAX_PATTERN_GROUPS);
+        let err = pattern_expansion(&nested_127, "response_format").expect_err("(?i) nested {128} must be refused");
+        assert_eq!((err.status, err.code.as_deref()), (400, Some("constraint_limit")));
+        assert!(err.message.contains("MAX_PATTERN_GROUP_DEPTH"), "{}", err.message);
+        limit_error(answer_request(&pattern(&nested_127)));
+
+        // Depth > 16 after (?i), (?-i), (?imsx).
+        for prefix in ["(?i)", "(?-i)", "(?imsx)"] {
+            let deep = format!("{prefix}{}", nested(17));
+            let err = pattern_expansion(&deep, "f").expect_err("deep pattern after flag group must be refused");
+            assert!(err.message.contains("MAX_PATTERN_GROUP_DEPTH"), "{prefix}: {}", err.message);
+        }
+
+        // Expansion > 2048 at low depth after (?i) and malformed (?(.
+        for hostile in ["(?i)((a){128}){17}", "(?-i)((a){128}){17}", "(?((a){128}){17})"] {
+            let err = pattern_expansion(hostile, "f").expect_err("over-expansion after (? must be refused");
+            assert!(err.message.contains("MAX_PATTERN_EXPANSION"), "{hostile}: {}", err.message);
+        }
+        limit_error(answer_request(&pattern("(?i)((a){128}){17}")));
+
+        // Valid (?i)... and (?:...) patterns continue to pass.
+        for valid in ["(?i)abc", "(?:abc)", "(?i)^[a-z]{1,16}$", &format!("(?i){}", nested(16))] {
+            assert!(pattern_expansion(valid, "f").is_ok(), "valid pattern refused: {valid}");
+            assert!(answer_request(&pattern(valid)).unwrap().is_some(), "valid pattern answer refused: {valid}");
+        }
     }
 }

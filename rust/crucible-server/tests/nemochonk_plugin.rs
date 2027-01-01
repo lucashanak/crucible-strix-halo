@@ -461,7 +461,7 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     let t = NativeTokenizer::load(&root, "text").unwrap();
     assert!(t.flag("nemochonk"));
     assert_eq!(t.stop_ids().unwrap(), [2]);
-    assert!(!t.has("closed_think_ids"));
+    assert!(t.has("closed_think_ids"));
     assert_eq!(
         t.encode(&chat("").unwrap()).unwrap(),
         [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4]
@@ -510,7 +510,7 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     let reply = message("assistant", &content);
     // The response calls remember_output only for a tokenizer that has it.
     assert!(t.has("remember_output"));
-    t.remember_output(&ids, &reply).unwrap();
+    t.remember_output(&ids, &reply, false).unwrap();
     state.extend(&ids[..5]);
     request.messages.extend([reply, message("user", "Continue.")]);
     request.cache_breakpoints = vec![crucible_server::request::CacheBreakpoint::Message(1)];
@@ -539,10 +539,10 @@ fn stopped_plain_reply_cancels_ambiguous_tool_controls() {
     request.messages.push(reply.clone());
     request.messages.push(crucible_chat::Value::Dict(crucible_server::dict! {"role" => "user", "content" => "Next"}));
     let plain = tok.encode(&request).unwrap();
-    tok.remember_output(&first, &reply).unwrap();
+    tok.remember_output(&first, &reply, false).unwrap();
     assert_ne!(tok.encode(&request).unwrap(), plain);
     // The client stop string removes the last character of an ordinary reply with the same visible bytes.
-    tok.remember_output(&text("f{}!"), &reply).unwrap();
+    tok.remember_output(&text("f{}!"), &reply, false).unwrap();
     assert_eq!(tok.encode(&request).unwrap(), plain);
 }
 
@@ -711,6 +711,24 @@ fn batch_v1_checks_all_nano_slots_and_uses_the_native_pass_size() {
 }
 
 #[test]
+fn paged_stream_hints_reach_nano_preflight_without_reserving_more_memory() {
+    let root = Scratch::new("nano-wide-cli");
+    let params = r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},
+        "moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#;
+    fs::write(root.0.join("params.json"), params).unwrap();
+    fs::write(root.0.join("tekken.json"), "{}").unwrap();
+    let refusal = |extra: &[&str]| {
+        let mut args = vec!["crucible".into(), root.0.to_string_lossy().into_owned(), "--offline".into()];
+        args.extend(extra.iter().map(ToString::to_string));
+        zero_config::prepare_serve_with(&args, None, &host(128, 32), &Default::default(), &Default::default()).unwrap_err()
+    };
+    let expected = refusal(&[]);
+    assert!(expected.contains("shared KV pool") && !expected.contains("--streams"), "{expected}");
+    assert_eq!(refusal(&["--streams=17"]), expected);
+    assert_eq!(refusal(&["--streams", "65536", "--no-auto-fit"]), expected);
+}
+
+#[test]
 #[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with all four shard headers and full logical sizes"]
 fn pinned_headers_and_zero_config() {
     let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
@@ -735,7 +753,7 @@ fn pinned_headers_and_zero_config() {
         }
     }
     // The unified KV pool shares pages instead of dividing the context across slots.
-    for streams in ["2", "4", "8", "16"] {
+    for streams in ["2", "4", "8", "16", "17", "65536"] {
         let opts = prepare(host(96, 86), &["--streams", streams]).unwrap();
         assert!(opts.argv.windows(2).any(|w| w == ["--ctx", "1048576"]));
         assert_eq!(opts.argv.iter().filter(|s| s.as_str() == "--streams").count(), 1);
@@ -749,7 +767,7 @@ fn pinned_headers_and_zero_config() {
     prepare(host(128, 120), &["--output-sampling-preset", "vendor-non-thinking"]).unwrap();
     let parser = crucible_server::cli::options::parser("crucible", "", 80);
     // For invalid parser choices, zero-config leaves the error to native serve.
-    for (flag, value) in [("--lookup", "8"), ("--streams", "17")] {
+    for (flag, value) in [("--lookup", "8"), ("--streams", "0")] {
         let invalid = [root.to_string_lossy().into_owned(), flag.into(), value.into()];
         assert!(parser.parse_args(&invalid).is_err());
     }

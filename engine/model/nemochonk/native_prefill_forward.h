@@ -51,6 +51,19 @@ static_assert(kernels::dsa_detail::dsa_stream_select_bytes(
 static_assert(kernels::native_select_stream::FilteredStreamScratchBytes(
                   kernels::native_select_stream::kFilteredMaxQueries, kernels::kDsaTopK,
                   kernels::native_select_stream::kFilteredWindowF16) <= kDsaFrontBytes);
+static_assert(kernels::native_select_stream::FilteredFp8ScratchBytes(
+                  kernels::native_select_stream::kFilteredFp8MaxQueries,
+                  kernels::native_select_stream::kFilteredWindowF16) <= kDsaFrontBytes);
+static_assert(kernels::native_select_stream::FilteredFp8ScratchBytes(
+                  kernels::native_select_stream::kFilteredMaxQueries,
+                  kernels::native_select_stream::kFilteredWindowF16) <= kDsaFrontBytes);
+static_assert(kernels::native_select_stream::FilteredFp8ScratchBytes(
+                  kernels::native_select_stream::kFilteredFp8SinglePassMaxQ,
+                  kernels::native_select_stream::kFilteredWindowF16) <= kDsaFrontBytes);
+static_assert(kernels::native_select_stream::FilteredFp8RetainedBytes(
+                  kernels::native_select_stream::kFilteredFp8MaxQueries, kernels::kDsaTopK) <=
+              sizeof(gpu::AttentionScratch::retained));
+static_assert(kernels::brief::kDenseRows <= kExactChunk);
 static_assert(kernels::dsa_detail::dsa_mwg_select_bytes(
                   kernels::dsa_detail::kMwgMaxQueries, kNemoContext, kernels::kDsaTopK) <= kDsaFrontBytes);
 static_assert(kernels::dsa_panel_scratch_panels(kernels::dsa_detail::kPanelLimit, kChunk) *
@@ -508,7 +521,10 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
                       w.native_out.values && w.logits.values;
   Require(has_huff || has_q5, "native GDP weights not loaded");
 
-  if (has_huff ? (m <= 4) : (m <= 8)) {
+  const bool use_short_q5 =
+      !has_huff && final_rows::UseNativeQ5Brief(m, input_panel, skipped, native_prefill_.mx8_tile_min,
+                                                kernels::brief::kDenseRows);
+  if ((has_huff && m <= 4) || use_short_q5) {
     if (has_huff) {
       gpu::ProjectLossless(&a_->gpu, w.q, X(), a_->q, m, kWidth);
       gpu::ProjectLossless(&a_->gpu, w.k, X(), a_->k, m, 9216);
@@ -919,7 +935,7 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
                                         a_->v + size_t(base) * 256, a_->iq + size_t(base) * 512,
                                         a_->ik + size_t(base) * 128, a_->iw + size_t(base) * 4,
                                         a_->heads, dsa_panel ? reinterpret_cast<uint16_t*>(a_->heads) : nullptr,
-                                        pos + base, step, Tiles(), 512, lane_->launch_pos);
+                                        pos + base, step, Tiles(), 512, lane_->launch_end);
         } else {
           slot_->kv[layer].Attend(&a_->gpu.attention, a_->q + size_t(base) * 4096, a_->k + size_t(base) * 256,
                                   a_->v + size_t(base) * 256, a_->iq + size_t(base) * 512,

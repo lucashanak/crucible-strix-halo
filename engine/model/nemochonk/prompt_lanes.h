@@ -85,12 +85,6 @@ constexpr int LaneCheckpoint(int row, int cut, int lane) {
 // the scan must then save a checkpoint at its last row, as it does for a chunk in the middle of a launch.
 constexpr bool LaneEndsPrompt(int lane, bool pack) { return pack || lane != 0; }
 
-// The attention reads the keys as a stream from 16,384 tokens on. All rows of a launch take one path, so a lane decides
-// with the position of its launch, but with the context of its own rows.
-constexpr bool StreamedAttention(int launch_pos, int context, int window) {
-  return launch_pos >= window && context > window;
-}
-
 // First elements of the rows from `base` on. x, shortcut and update hold FP32 rows, or BF16 rows in the first half of the
 // same range. The streams are three BF16 rows for each row.
 struct LaneOffset {

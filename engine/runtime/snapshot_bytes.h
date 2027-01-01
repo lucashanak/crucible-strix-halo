@@ -20,8 +20,21 @@
 #include <utility>
 #include <vector>
 
+#include "fatal.h"
+
 namespace crucible {
 struct SnapshotChunk { uint8_t* host = nullptr; uint8_t* device = nullptr; };
+// Gives the list `idle` room for `chunks` chunks. False: no memory. The owners of an idle list call it before they count a
+// new chunk, so a chunk can always go back to its list: that happens in destructors, where no allocation may fail.
+inline bool SnapshotChunkRoom(std::vector<SnapshotChunk>& idle, size_t chunks) noexcept {
+  if (idle.capacity() >= chunks) return true;
+  try {
+    idle.reserve(std::max(chunks, 2 * idle.capacity()));
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 
 class SnapshotChunkPool {
  public:
@@ -35,15 +48,18 @@ class SnapshotChunkPool {
   // budget, which admission already reserves). Chunks in use may pass it for a while (a disk write holds an evicted
   // snapshot, an earlier change); when they come back, the excess goes back to the system. Zero returns each released chunk at once.
   void SetPinnedLimit(size_t bytes) {
-    std::vector<SnapshotChunk> excess;
     {
       std::lock_guard lock(mutex_);
+      if (CurrentFatalMode() == FatalMode::kThrow) {
+        owner_failures_ = BackgroundDeviceFailures();
+        stop_ = false;  // A new engine can use the pool without ever starting a reserve helper.
+      }
+      if (CurrentFatalMode() == FatalMode::kExit) owner_failures_.reset();
       pinned_limit_ = bytes;
       blocked_ = false;
-      excess = Trim();
     }
     wake_.notify_all();
-    Free(excess);
+    FreeExcess();
   }
   size_t IdleBytes() const {
     std::lock_guard lock(mutex_);
@@ -60,8 +76,10 @@ class SnapshotChunkPool {
   // `bytes` idle, inside the pinned limit, and pins a chunk only when `may_pin` allows it (the host reserve). A pin
   // failure or a refusal stops it until the next call. Zero stops the growth; idle chunks stay, as evicted ones do.
   void Reserve(size_t bytes, std::function<bool()> may_pin = {}, bool touch_pages = false) {
+    unsigned long failures;
     {
       std::lock_guard lock(mutex_);
+      failures = std::exchange(helper_failures_, 0);
       reserve_ = bytes;
       touch_pages_ = touch_pages;
       may_pin_ = std::move(may_pin);
@@ -72,6 +90,7 @@ class SnapshotChunkPool {
         try { helper_ = std::thread([this] { Fill(); }); } catch (const std::exception&) {}
       }
     }
+    CollectFailures(failures);
     wake_.notify_all();
   }
   // Ends the helper and waits for its pin in progress: call it before the HIP runtime can go away.
@@ -85,6 +104,12 @@ class SnapshotChunkPool {
     }
     wake_.notify_all();
     if (helper.joinable()) helper.join();
+    unsigned long failures;
+    {
+      std::lock_guard lock(mutex_);
+      failures = std::exchange(helper_failures_, 0);
+    }
+    CollectFailures(failures);
   }
   // The helper pins now or has chunks left to pin (tests wait for it).
   bool Filling() const {
@@ -105,33 +130,64 @@ class SnapshotChunkPool {
         return chunk;
       }
     }
-    const SnapshotChunk chunk = Pin();
+    const SnapshotChunk chunk = PinChunk();
 #if CRUCIBLE_DEBUG_NONFINITE & 2
     std::memset(chunk.host, 0xFF, kChunkBytes);
 #endif
-    std::lock_guard lock(mutex_);
-    ++pinned_;
-    return chunk;
+    {
+      std::lock_guard lock(mutex_);
+      if (SnapshotChunkRoom(idle_, pinned_ + 1)) {
+        ++pinned_;
+        return chunk;
+      }
+    }
+    FreeChunk(chunk);
+    throw std::bad_alloc();
   }
-  void Give(SnapshotChunk chunk) {
-    std::vector<SnapshotChunk> excess;
+  // ~PinnedChunk calls it. The idle list has room for every pinned chunk (SnapshotChunkRoom), so it takes no heap memory.
+  void Give(SnapshotChunk chunk) noexcept {
     {
       std::lock_guard lock(mutex_);
       idle_.push_back(chunk);
-      excess = Trim();
     }
-    Free(excess);
+    FreeExcess();
   }
 
- public:
-  // One pinned chunk outside the pool's count (LazyStaging).
-  static SnapshotChunk Pin() {
+  // Lazy staging pins and releases chunks outside the pool's count.
+  static SnapshotChunk Pin() { return Instance().PinChunk(); }
+  void FreeChunk(SnapshotChunk chunk) noexcept {
+    // Disk readers and writers have no C ABI scope. Use the owner's policy for their rollback and release.
+    std::shared_ptr<std::atomic_ulong> owner;
+    if (CurrentFatalMode() == FatalMode::kExit) {
+      std::lock_guard lock(mutex_);
+      owner = owner_failures_;
+    }
+    const FatalScope scope(owner ? FatalMode::kRecord : CurrentFatalMode());
+    const auto before = RecordedDeviceFailures();
+    HIP_OK_CLEANUP(hipHostFree(chunk.host));
+    if (owner && RecordedDeviceFailures() != before) {
+      std::lock_guard lock(mutex_);
+      // The disk worker can stop after StopReserve. A late failure belongs to this free, not the next engine.
+      if (stop_) owner->fetch_add(1, std::memory_order_relaxed);
+      else ++helper_failures_;
+    }
+  }
+
+ private:
+  // The helper cannot exit the process. Apply the CLI policy on the owner, outside the pool lock.
+  static void CollectFailures(unsigned long failures) noexcept {
+    if (!failures) return;
+    if (CurrentFatalMode() == FatalMode::kExit)
+      HipCleanupFailed("on snapshot worker", __FILE__, __LINE__, "hipHostFree");
+    RecordDeviceFailures(failures);
+  }
+  SnapshotChunk PinChunk() {
     SnapshotChunk chunk;
     if (hipHostMalloc(&chunk.host, kChunkBytes) != 0) throw std::bad_alloc();
 #ifdef __HIPCC__
     void* device = nullptr;
     if (hipHostGetDevicePointer(&device, chunk.host, 0) != hipSuccess) {
-      HIP_OK(hipHostFree(chunk.host));
+      FreeChunk(chunk);
       throw std::bad_alloc();
     }
     chunk.device = static_cast<uint8_t*>(device);
@@ -141,14 +197,15 @@ class SnapshotChunkPool {
     return chunk;
   }
 
- private:
   // Under the lock: the idle bytes are below the reserve and one more chunk fits the limit.
   bool Short() const {
     return idle_.size() * kChunkBytes < reserve_ && (pinned_ + 1) * kChunkBytes <= pinned_limit_;
   }
   // The helper thread: pins outside the lock, so Take, Give and IdleBytes on the device worker never wait for a pin.
   void Fill() {
+    const FatalScope record(FatalMode::kRecord);
     for (;;) {
+      const auto before = RecordedDeviceFailures();
       std::function<bool()> may_pin;
       bool touch_pages;
       {
@@ -169,7 +226,7 @@ class SnapshotChunkPool {
       std::optional<SnapshotChunk> chunk;
       try {
         if (!may_pin || may_pin()) {
-          chunk = Pin();
+          chunk = PinChunk();
           // HIP can defer host mappings until the first CPU write. For receive buffers,
           // fault them in on the reserve helper before publication, outside the lock.
           if (touch_pages) {
@@ -178,44 +235,40 @@ class SnapshotChunkPool {
           }
         }
       } catch (const std::exception&) {}
-      std::vector<SnapshotChunk> excess;
       {
         std::lock_guard lock(mutex_);
-        pinning_ = false;
-        bool stop = !chunk;
-        try {
-          if (chunk) {
-            idle_.push_back(*chunk);
-            ++pinned_;
-            chunk.reset();  // the pool holds it now
-            excess = Trim();  // a Take on the worker pinned at the same time and passed the limit
-          }
-        } catch (const std::exception&) {
-          stop = true;
+        if (!chunk || !SnapshotChunkRoom(idle_, pinned_ + 1)) {
+          blocked_ = true;
+        } else if ((pinned_ + 1) * kChunkBytes <= pinned_limit_) {  // else a Take on the worker pinned at the same time
+          idle_.push_back(*chunk);
+          ++pinned_;
+          chunk.reset();  // the pool holds it now
         }
-        if (stop) blocked_ = true;
       }
-      // HIP_OK_CLEANUP: ~PinnedChunk calls Give, and a destructor must not throw (a failure is counted).
-      if (chunk) HIP_OK_CLEANUP(hipHostFree(chunk->host));  // the pool could not keep it
-      Free(excess);
+      if (chunk) FreeChunk(*chunk);  // the pool could not keep it
+      FreeExcess();
+      // Publish cleanup before reporting idle. Only Reserve and StopReserve run on the owner.
+      std::lock_guard lock(mutex_);
+      helper_failures_ += RecordedDeviceFailures() - before;
+      pinning_ = false;
     }
   }
-  // Under the lock: the idle chunks above the limit leave the pool.
-  std::vector<SnapshotChunk> Trim() {
-    std::vector<SnapshotChunk> excess;
-    while (!idle_.empty() && pinned_ * kChunkBytes > pinned_limit_) {
-      excess.push_back(idle_.back());
-      idle_.pop_back();
-      --pinned_;
+  // The idle chunks above the limit leave the pool, one at a time: a list of them would take heap memory. Each free is
+  // outside the lock: hipHostFree synchronizes the device, so a disk writer that frees hundreds of chunks must not stop the
+  // device worker's Take, Give and IdleBytes.
+  // The owner collects background failures at the next Reserve or StopReserve.
+  void FreeExcess() noexcept {
+    for (;;) {
+      SnapshotChunk chunk;
+      {
+        std::lock_guard lock(mutex_);
+        if (idle_.empty() || pinned_ * kChunkBytes <= pinned_limit_) return;
+        chunk = idle_.back();
+        idle_.pop_back();
+        --pinned_;
+      }
+      FreeChunk(chunk);
     }
-    return excess;
-  }
-  // Outside the lock: hipHostFree synchronizes the device, so a disk writer that frees hundreds of chunks must not
-  // stop the device worker's Take, Give and IdleBytes.
-  // HIP_OK_CLEANUP: Give (from ~PinnedChunk) calls it; a failed free is counted, and a C ABI call returns
-  // CRUCIBLE_E_DEVICE for it.
-  static void Free(const std::vector<SnapshotChunk>& chunks) {
-    for (const auto& chunk : chunks) HIP_OK_CLEANUP(hipHostFree(chunk.host));
   }
   mutable std::mutex mutex_;
   std::vector<SnapshotChunk> idle_;
@@ -225,6 +278,8 @@ class SnapshotChunkPool {
   std::thread helper_;
   std::function<bool()> may_pin_;
   size_t reserve_ = 0;
+  unsigned long helper_failures_ = 0;
+  std::shared_ptr<std::atomic_ulong> owner_failures_;
   bool stop_ = false, blocked_ = false, pinning_ = false, touch_pages_ = false;
 };
 
@@ -299,7 +354,7 @@ class LazyStaging {
     Lease() : chunk_(Instance().Acquire()) {}
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
-    ~Lease() { Instance().Release(chunk_); }
+    ~Lease() { Instance().Release(chunk_); }  // it takes no heap memory (SnapshotChunkRoom in Acquire)
     const SnapshotChunk& chunk() const { return chunk_; }
    private:
     SnapshotChunk chunk_;
@@ -319,12 +374,18 @@ class LazyStaging {
       }
     }
     const SnapshotChunk chunk = SnapshotChunkPool::Pin();
-    std::lock_guard lock(mutex_);
-    ++buffers_;
-    peak_ = std::max(peak_, ++leased_);
-    return chunk;
+    {
+      std::lock_guard lock(mutex_);
+      if (SnapshotChunkRoom(idle_, buffers_ + 1)) {
+        ++buffers_;
+        peak_ = std::max(peak_, ++leased_);
+        return chunk;
+      }
+    }
+    SnapshotChunkPool::Instance().FreeChunk(chunk);
+    throw std::bad_alloc();
   }
-  void Release(SnapshotChunk chunk) {
+  void Release(SnapshotChunk chunk) noexcept {
     std::lock_guard lock(mutex_);
     idle_.push_back(chunk);
     --leased_;
@@ -574,16 +635,16 @@ class SnapshotBytes {
   // The chunks of [offset, offset + bytes) that a Compose part with this snapshot as `from` shares.
   std::vector<const void*> ShareableOwners(size_t offset, size_t bytes) const {
     std::vector<const void*> owners;
-    ForEachExtent(offset, bytes, [&](const Extent& extent, size_t inside, size_t count, size_t) {
-      if (WholeChunk(extent) && inside == 0 && count == extent.bytes) owners.push_back(extent.owner.get());
-    });
+    ShareableBytes(offset, bytes, &owners);
     return owners;
   }
   // The bytes of [offset, offset + bytes) that a Compose part with this snapshot as `from` shares.
-  size_t ShareableBytes(size_t offset, size_t bytes) const {
+  size_t ShareableBytes(size_t offset, size_t bytes, std::vector<const void*>* owners = nullptr) const {
     size_t shared = 0;
     ForEachExtent(offset, bytes, [&](const Extent& extent, size_t inside, size_t count, size_t) {
-      if (WholeChunk(extent) && inside == 0 && count == extent.bytes) shared += count;
+      if (!WholeChunk(extent) || inside || count != extent.bytes) return;
+      shared += count;
+      if (owners) owners->push_back(extent.owner.get());
     });
     return shared;
   }
@@ -661,41 +722,78 @@ __global__ void SnapshotCopyKernel(const SnapshotPiece* pieces, int first) {
   }
 }
 #endif
-// Copies each range to (save) or from (restore) its logical bytes in the snapshot chunks and waits for the copy. One
-// kernel on the null stream moves every piece: on gfx1151 it reached 86 GB/s where one hipMemcpy per span reached
-// 58 GB/s (bench/snapshot_copy_bench.hip). Null-stream order matches the hipMemcpy calls it replaces.
-inline void CopySnapshotRanges(const std::vector<SnapshotRange>& ranges, const SnapshotBytes& bytes, bool to_host) {
+// Builds the host/device piece list for `ranges` without modifying device state.
+inline std::vector<SnapshotPiece> PlanSnapshotRanges(std::span<const SnapshotRange> ranges, const SnapshotBytes& bytes,
+                                                     bool to_host) {
   std::vector<SnapshotPiece> pieces;
   for (const auto& range : ranges)
-    bytes.ForEachPiece(range.offset, range.bytes, [&](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
-      auto* device = static_cast<uint8_t*>(const_cast<void*>(range.device)) + at;
-      if (to_host) pieces.push_back({device, chunk.device + inside, count});
-      else pieces.push_back({chunk.device + inside, device, count});
-    });
+    bytes.ForEachPiece(range.offset, range.bytes,
+                       [&](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+                         auto* device = static_cast<uint8_t*>(const_cast<void*>(range.device)) + at;
+                         if (to_host) pieces.push_back({device, chunk.device + inside, count});
+                         else pieces.push_back({chunk.device + inside, device, count});
+                       });
+  return pieces;
+}
+
 #ifdef __HIPCC__
-  // The piece table lives in pinned memory that the kernel reads; the wait below frees it for the next copy.
-  static std::mutex mutex;
-  static SnapshotPiece* table = nullptr;
-  static SnapshotPiece* device_table = nullptr;
-  static size_t capacity = 0;
-  std::lock_guard lock(mutex);
-  if (pieces.size() > capacity) {
-    if (table) HIP_OK(hipHostFree(table));
-    table = device_table = nullptr;
-    capacity = 0;
-    const size_t wanted = std::max<size_t>(pieces.size(), 4096);
-    if (hipHostMalloc(&table, wanted * sizeof(SnapshotPiece)) != hipSuccess) throw std::bad_alloc();
+namespace detail {
+struct SnapshotPieceTable {
+  std::mutex mutex;
+  SnapshotPiece* table = nullptr;
+  SnapshotPiece* device_table = nullptr;
+  size_t capacity = 0;
+
+  void EnsureLocked(size_t count) {
+    if (count <= capacity) return;
+    const size_t wanted = std::max<size_t>(count, 4096);
+    SnapshotPiece* next_table = nullptr;
+    if (hipHostMalloc(&next_table, wanted * sizeof(SnapshotPiece)) != hipSuccess) throw std::bad_alloc();
     void* mapped = nullptr;
-    HIP_OK(hipHostGetDevicePointer(&mapped, table, 0));
+    if (hipHostGetDevicePointer(&mapped, next_table, 0) != hipSuccess) {
+      HIP_OK_CLEANUP(hipHostFree(next_table));
+      throw std::bad_alloc();
+    }
+    SnapshotPiece* const old_table = table;
+    table = next_table;
     device_table = static_cast<SnapshotPiece*>(mapped);
     capacity = wanted;
+    if (old_table) HIP_OK_CLEANUP(hipHostFree(old_table));
   }
-  std::copy(pieces.begin(), pieces.end(), table);
-  constexpr int kMaxGridY = 65535;
-  for (size_t first = 0; first < pieces.size(); first += kMaxGridY) {
-    const unsigned count = unsigned(std::min<size_t>(kMaxGridY, pieces.size() - first));
-    hipLaunchKernelGGL(SnapshotCopyKernel, dim3(16, count), dim3(256), 0, 0, device_table, int(first));
-    HIP_OK(hipGetLastError());
+};
+inline SnapshotPieceTable& SharedSnapshotPieceTable() {
+  static SnapshotPieceTable state;
+  return state;
+}
+}  // namespace detail
+#endif
+
+// Pre-grows the monotonic pinned piece table before any device mutation so CopySnapshotPieces cannot throw bad_alloc.
+inline void ReserveSnapshotPieceTable(size_t piece_count) {
+#ifdef __HIPCC__
+  auto& state = detail::SharedSnapshotPieceTable();
+  std::lock_guard lock(state.mutex);
+  state.EnsureLocked(piece_count);
+#else
+  (void)piece_count;
+#endif
+}
+
+// Copies pre-planned pieces to (save) or from (restore) snapshot chunks and waits for the null stream.
+inline void CopySnapshotPieces(std::span<const SnapshotPiece> pieces, bool to_host) {
+#ifdef __HIPCC__
+  // The piece table lives in pinned memory that the kernel reads; the wait below frees it for the next copy.
+  auto& state = detail::SharedSnapshotPieceTable();
+  std::lock_guard lock(state.mutex);
+  if (!pieces.empty()) {
+    state.EnsureLocked(pieces.size());
+    std::copy(pieces.begin(), pieces.end(), state.table);
+    constexpr int kMaxGridY = 65535;
+    for (size_t first = 0; first < pieces.size(); first += kMaxGridY) {
+      const unsigned count = unsigned(std::min<size_t>(kMaxGridY, pieces.size() - first));
+      hipLaunchKernelGGL(SnapshotCopyKernel, dim3(16, count), dim3(256), 0, 0, state.device_table, int(first));
+      HIP_OK(hipGetLastError());
+    }
   }
 #else
   for (const auto& piece : pieces)
@@ -703,10 +801,20 @@ inline void CopySnapshotRanges(const std::vector<SnapshotRange>& ranges, const S
 #endif
   HIP_OK(hipStreamSynchronize(0));
 }
+
+// Copies each range to (save) or from (restore) its logical bytes in the snapshot chunks and waits for the copy. One
+// kernel on the null stream moves every piece: on gfx1151 it reached 86 GB/s where one hipMemcpy per span reached
+// 58 GB/s (bench/snapshot_copy_bench.hip). Null-stream order matches the hipMemcpy calls it replaces.
+inline void CopySnapshotRanges(const std::vector<SnapshotRange>& ranges, const SnapshotBytes& bytes, bool to_host) {
+  const auto pieces = PlanSnapshotRanges(ranges, bytes, to_host);
+  CopySnapshotPieces(pieces, to_host);
+}
+
 // Copies the spans, in order, to (save) or from (restore) the whole snapshot.
 template<class Span>
 void CopySnapshotSpans(const std::vector<Span>& spans, const SnapshotBytes& bytes, bool to_host) {
   std::vector<SnapshotRange> ranges;
+  ranges.reserve(spans.size());
   size_t offset = 0;
   for (const auto& span : spans) {
     ranges.push_back({span.pointer, span.bytes, offset});

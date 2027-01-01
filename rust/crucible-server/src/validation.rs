@@ -1,14 +1,22 @@
 //! Request value checks: server/tool_requests.py validate_tools (with tool_schema.check_schema and the schema limits
 //! of server/schema_limits.py) and server/json_values.py (json_value, history_arguments, json_arguments).
 use crate::error::ApiError;
-use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::exact_cache::{list_bytes, ExactCache};
+use crucible_chat::pyjson::{self, Duplicates, LoadBudget, LoadOptions};
 use crucible_chat::tools::schema::{self, check_schema, is_schema_limit, WorkBudget};
 use crucible_chat::tools::{ToolError, ToolResult};
 use crucible_chat::{Dict, Value};
+use std::sync::Arc;
 
 /// json_values.json_value(value, field): the value when it is plain JSON within the limits.
 pub fn json_value(value: &Value, field: &str) -> Result<Value, ApiError> {
     schema::json_value(value, false, 0).map(|_| value.clone()).map_err(|e| tool_api_error(e, field))
+}
+
+/// json_value of a value that the caller gives away: no copy.
+pub(crate) fn checked_json(value: Value, field: &str) -> Result<Value, ApiError> {
+    schema::json_value(&value, false, 0).map_err(|e| tool_api_error(e, field))?;
+    Ok(value)
 }
 
 /// The ApiError of a failed json_value (it raises ApiError only).
@@ -21,11 +29,23 @@ fn tool_api_error(error: ToolError, field: &str) -> ApiError {
 
 /// json_values.json_arguments: the arguments (JSON text or a value) as a JSON object.
 pub fn json_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
+    let mut budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    json_arguments_with_budget(value, field, &mut budget)
+}
+
+/// Same as [json_arguments], enforcing a shared request-wide [LoadBudget].
+pub fn json_arguments_with_budget(value: &Value, field: &str, budget: &mut LoadBudget) -> Result<Value, ApiError> {
     let (parsed, tainted) = match value {
         Value::Str(text) => {
             let options = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: true };
-            match pyjson::loads_report(text, options) {
+            match pyjson::loads_report_with_budget(text, options, budget) {
                 Ok(result) => result,
+                Err(error) if error.is_too_many_nodes() => {
+                    return Err(
+                        ApiError::param("The tool arguments exceed the maximum JSON node limit.", field)
+                            .with_code("json_node_limit"),
+                    );
+                }
                 // Python reads the deeper text (its C scanner goes much deeper), and json_value refuses the value.
                 Err(error) if error.is_too_deep() => {
                     (schema::nested_past_limit(text.trim_start().starts_with('{')), false)
@@ -51,22 +71,40 @@ pub fn json_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
 /// a call that a token limit cut, and sends null or "" for a call without arguments. This closes a cut JSON object at
 /// any depth and drops its last member if that has no value yet. All other text needs valid JSON.
 pub fn history_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
+    let mut budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    history_arguments_with_budget(value, field, &mut budget)
+}
+
+/// Same as [history_arguments], debiting every parse attempt against one shared request-wide [LoadBudget].
+pub fn history_arguments_with_budget(value: &Value, field: &str, budget: &mut LoadBudget) -> Result<Value, ApiError> {
     let text = match value {
         Value::Null => return Ok(Value::Dict(Dict::new())),
         Value::Str(text) if crate::api::py_strip(text).is_empty() => return Ok(Value::Dict(Dict::new())),
         Value::Str(text) => text,
-        _ => return json_arguments(value, field),
+        _ => return json_arguments_with_budget(value, field, budget),
     };
-    let error = match json_arguments(value, field) {
+    let error = match json_arguments_with_budget(value, field, budget) {
         Ok(parsed) => return Ok(parsed),
+        Err(error) if error.code.as_deref() == Some("json_node_limit") => return Err(error),
         Err(error) => error,
     };
     let Some(closed) = close_json_prefix(text) else { return Err(error) };
     // A name that the object already has is a duplicate field, also when its value is cut.
-    if closed.probe.is_some_and(|probe| json_arguments(&Value::Str(probe), field).is_err()) {
-        return Err(error);
+    if let Some(probe) = closed.probe {
+        if let Err(probe_err) = json_arguments_with_budget(&Value::Str(probe), field, budget) {
+            if probe_err.code.as_deref() == Some("json_node_limit") {
+                return Err(probe_err);
+            }
+            return Err(error);
+        }
     }
-    json_arguments(&Value::Str(closed.text), field).map_err(|_| error)
+    json_arguments_with_budget(&Value::Str(closed.text), field, budget).map_err(|close_err| {
+        if close_err.code.as_deref() == Some("json_node_limit") {
+            close_err
+        } else {
+            error
+        }
+    })
 }
 
 struct ClosedPrefix {
@@ -244,15 +282,25 @@ fn cut_escape(string: &str) -> usize {
     high.map_or(0, |at| bytes.len() - at)
 }
 
+/// The most function tools of one request.
+pub const MAX_TOOLS: usize = 256;
+
 const TOOL_SCHEMA_INVALID: &str = "The tool schema is invalid or exceeds its size, depth, reference, or work limit.";
 
 /// tool_requests.validate_tools: the request's function tools, normalized, with their parameter schemas checked
 /// against one shared WorkBudget.
 pub fn validate_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
-    let items = match value {
-        Value::List(items) if items.len() <= 128 => items,
-        _ => return Err(ApiError::param("tools must be a list of at most 128 functions.", "tools")),
-    };
+    static VALIDATED: ExactCache<Vec<Value>> = ExactCache::new();
+    match value {
+        Value::List(items) if items.is_empty() => Ok(vec![]),
+        Value::List(items) if items.len() <= MAX_TOOLS => VALIDATED
+            .get_or_compute("", &[items], |tools| list_bytes(tools), || checked_tools(items))
+            .map(Arc::unwrap_or_clone),
+        _ => Err(ApiError::param(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools")),
+    }
+}
+
+fn checked_tools(items: &[Value]) -> Result<Vec<Value>, ApiError> {
     let mut normalized: Vec<Value> = vec![];
     let mut names: Vec<String> = vec![];
     let mut budget = WorkBudget::new();
@@ -499,8 +547,28 @@ mod tests {
         }
 
         #[test]
-        fn tools_require_unique_names_and_at_most_128_entries(
-            count in prop_oneof![8 => 0usize..8, 1 => 127usize..=129],
+        fn a_repeated_tool_list_gives_the_result_of_the_checks(
+            lists in prop::collection::vec(prop::collection::vec((0usize..3, 0usize..3, prop::option::of(any::<bool>())), 0..4), 1..12),
+        ) {
+            const PARAMETERS: [&str; 3] = ["null", r#"{"properties": {"a": {"type": "string"}}}"#, r#"{"type": "array"}"#];
+            for list in lists {
+                let tool = |(name, parameters, strict): &(usize, usize, Option<bool>)| Value::Dict(dict! {
+                    "type" => "function",
+                    "function" => dict! {
+                        "name" => format!("f{name}"), "parameters" => v(PARAMETERS[*parameters]), "strict" => *strict,
+                    },
+                });
+                let items: Vec<Value> = list.iter().map(tool).collect();
+                let expected = format!("{:?}", checked_tools(&items));
+                for _ in 0..3 {
+                    prop_assert_eq!(format!("{:?}", validate_tools(&Value::List(items.clone()))), expected.as_str());
+                }
+            }
+        }
+
+        #[test]
+        fn tools_require_unique_names_and_at_most_256_entries(
+            count in prop_oneof![8 => 0usize..8, 1 => 255usize..=257],
             duplicate in any::<bool>(),
         ) {
             let tools = (0..count).map(|i| {
@@ -508,7 +576,7 @@ mod tests {
                 Value::Dict(dict! { "type" => "function", "function" => dict! { "name" => format!("f{n}") } })
             }).collect();
             let input = Value::List(tools);
-            if count > 128 || duplicate && count > 1 {
+            if count > 256 || duplicate && count > 1 {
                 prop_assert!(!tools_error(&input).is_empty());
             } else {
                 let out = validate_tools(&input).unwrap();
@@ -522,7 +590,7 @@ mod tests {
 
         #[test]
         fn tool_names_count_ascii_and_parameter_names_count_characters(
-            size in select(&[0usize, 1, 63, 64, 65]),
+            size in select(&[0usize, 1, 64, 65, 127, 128, 129]),
             first in select(&['a', '_', '-', '9', '.', 'é']),
             width in select(&[0usize, 1, 255, 256, 257]),
             ch in select(&['x', 'é', '雪', '🚀', '<', '>', '\n', '\r']),
@@ -533,7 +601,7 @@ mod tests {
             let params = dict! { "properties" => dict! { key => true } };
             let function = dict! { "name" => name, "strict" => strict, "parameters" => params };
             let input = Value::List(vec![Value::Dict(dict! { "type" => "function", "function" => function })]);
-            let valid = (1..=64).contains(&size) && !matches!(first, '.' | 'é')
+            let valid = (1..=128).contains(&size) && first != 'é'
                 && (1..=256).contains(&width) && !"<>\n\r".contains(ch);
             if valid {
                 let tools = validate_tools(&input).unwrap();
@@ -631,9 +699,9 @@ mod tests {
             (Value::List(vec![read.clone(), read]), "Tool function names must be unique."),
             (
                 v(r#"[{"type": "function", "function": {"name": "bad>name"}}]"#),
-                "Function names must use 1 to 64 letters, digits, underscores, or hyphens.",
+                "Function names must use 1 to 128 letters, digits, underscores, periods, or hyphens.",
             ),
-            (v(r#"{"type": "function"}"#), "tools must be a list of at most 128 functions."),
+            (v(r#"{"type": "function"}"#), "tools must be a list of at most 256 functions."),
             (
                 v(r#"[{"type": "other", "function": {"name": "f"}}]"#),
                 "Each tool must have type function and a function object.",
@@ -665,19 +733,25 @@ mod tests {
             assert_eq!(tools_error(&value), message, "{}", dumps(&value));
         }
         let many = Value::List(
-            (0..129).map(|i| v(&format!(r#"{{"type": "function", "function": {{"name": "f{i}"}}}}"#))).collect(),
+            (0..257).map(|i| v(&format!(r#"{{"type": "function", "function": {{"name": "f{i}"}}}}"#))).collect(),
         );
-        assert_eq!(tools_error(&many), "tools must be a list of at most 128 functions.");
+        assert_eq!(tools_error(&many), "tools must be a list of at most 256 functions.");
     }
 
     /// test_tool_schema_budget.py test_limits_rejected_before_submit and test_input_budget_is_shared_across_functions.
     #[test]
     fn schema_limits_are_named_and_shared_across_functions() {
-        let bytes = v(&format!(r#"{{"type": "object", "description": "{}"}}"#, "x".repeat(131073)));
-        assert!(tools_error(&one(&bytes)).contains("MAX_SCHEMA_BYTES = 131072"));
+        let bytes = v(&format!(r#"{{"type": "object", "description": "{}"}}"#, "x".repeat(524289)));
+        assert!(tools_error(&one(&bytes)).contains("MAX_SCHEMA_BYTES = 524288"));
         let names: Vec<String> = (0..=schema::MAX_SCHEMA_NODES / 2).map(|i| format!(r#""p{i}": true"#)).collect();
         let wide = v(&format!(r#"{{"type": "object", "properties": {{{}}}}}"#, names.join(",")));
-        assert!(tools_error(&one(&wide)).contains("MAX_SCHEMA_NODES = 16384"));
+        assert!(tools_error(&one(&wide)).contains("MAX_SCHEMA_NODES = 65536"));
+        // Beside the limit a loose tool is served, and a strict tool still has the grammar limit.
+        let names: Vec<String> = (0..30_000).map(|i| format!(r#""p{i}": true"#)).collect();
+        let large = v(&format!(r#"{{"type": "object", "properties": {{{}}}}}"#, names.join(",")));
+        assert_eq!(validate_tools(&one(&large)).expect("a loose tool").len(), 1);
+        let error = crate::structured::testing::tool_request(&large).unwrap_err();
+        assert!(error.message.contains("MAX_GRAMMAR_SCHEMA_NODES = 4096"), "{}", error.message);
         let refs = vec![r##"{"$ref": "#/$defs/d"}"##; 513].join(",");
         let many_refs = v(&format!(r#"{{"type": "object", "$defs": {{"d": true}}, "allOf": [{refs}]}}"#));
         assert!(tools_error(&one(&many_refs)).contains("MAX_SCHEMA_REFERENCES = 512"));
@@ -699,8 +773,8 @@ mod tests {
                 .collect();
             v(&format!("[{}]", tools.join(",")))
         };
-        assert!(validate_tools(&shared(1)).is_ok());
-        assert!(tools_error(&shared(5)).contains("MAX_SCHEMA_NODES"));
+        assert!(validate_tools(&shared(16)).is_ok());
+        assert!(tools_error(&shared(17)).contains("MAX_SCHEMA_NODES"));
     }
 
     /// A json_value fault inside the try block is a ValueError there: the generic message.

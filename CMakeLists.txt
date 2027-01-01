@@ -173,6 +173,11 @@ target_compile_options(draft_quant_host_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME draft_quant_host_test COMMAND draft_quant_host_test)
 
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
+add_executable(full_attention_paged_test tests/full_attention_paged_test.cpp)
+target_link_libraries(full_attention_paged_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(full_attention_paged_test PRIVATE -UNDEBUG)
+add_test(NAME full_attention_paged_test COMMAND full_attention_paged_test)
+
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_pack_reader_test PRIVATE -O2 -UNDEBUG)
@@ -205,6 +210,11 @@ add_executable(inkling2_prefix_cache_test tests/inkling2/test_inkling2_prefix_ca
 target_link_libraries(inkling2_prefix_cache_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_prefix_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_prefix_cache_test COMMAND inkling2_prefix_cache_test)
+
+add_executable(inkling2_prefix_cache_idle_test tests/inkling2/test_inkling2_prefix_cache_idle.cc)
+target_link_libraries(inkling2_prefix_cache_idle_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_prefix_cache_idle_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_prefix_cache_idle_test COMMAND inkling2_prefix_cache_idle_test)
 
 add_executable(inkling2_graph_cache_test tests/inkling2/test_inkling2_graph_cache.cc)
 target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -310,6 +320,12 @@ target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host crucible_con
 target_compile_options(deepseekv41_dspark_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_dspark_test COMMAND deepseekv41_dspark_test)
 
+add_executable(deepseekv41_draft_overlay_test tests/deepseekv41/test_deepseekv41_draft_overlay.cc)
+target_include_directories(deepseekv41_draft_overlay_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_draft_overlay_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+target_compile_options(deepseekv41_draft_overlay_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_draft_overlay_test COMMAND deepseekv41_draft_overlay_test)
+
 add_executable(deepseekv41_batched_test tests/deepseekv41/test_deepseekv41_batched.cc)
 target_include_directories(deepseekv41_batched_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_batched_test PRIVATE crucible_host crucible_constraint Threads::Threads)
@@ -375,27 +391,45 @@ target_compile_options(deepseekv41_parity_driver PRIVATE -O2 -UNDEBUG)
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
 set(XGR_DIR "${CMAKE_SOURCE_DIR}/third_party/xgrammar")
-set(XGR_PATCH_SRC "${XGR_DIR}/cpp/json_schema_converter.cc")
-set(XGR_PATCH_FILE "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/0001-bounded-string-control-characters.patch")
-set(XGR_PATCHED_OUT "${CMAKE_BINARY_DIR}/patched/third_party/xgrammar/cpp/json_schema_converter.cc")
-
-add_custom_command(
-  OUTPUT "${XGR_PATCHED_OUT}"
-  COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
-          "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${XGR_PATCHED_OUT}"
-          --path "third_party/xgrammar/cpp/json_schema_converter.cc"
-  DEPENDS "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
-  COMMENT "Patching vendored xgrammar json_schema_converter.cc"
-)
-
 file(GLOB XGR_ALL_SRCS CONFIGURE_DEPENDS
   "${XGR_DIR}/cpp/*.cc"
   "${XGR_DIR}/cpp/support/*.cc"
   "${XGR_DIR}/cpp/converter_ext/*.cc"
 )
-list(REMOVE_ITEM XGR_ALL_SRCS "${XGR_PATCH_SRC}")
+# The patches of one source apply in the order of the arguments.
+function(patch_xgrammar source)
+  set(rel "third_party/xgrammar/cpp/${source}")
+  set(input "${CMAKE_SOURCE_DIR}/${rel}")
+  list(TRANSFORM ARGN PREPEND "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/" OUTPUT_VARIABLE diffs)
+  set(output "${CMAKE_BINARY_DIR}/patched/${rel}")
+  add_custom_command(
+    OUTPUT "${output}"
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+            "${input}" ${diffs} "${output}" --path "${rel}"
+    DEPENDS "${input}" ${diffs} "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+    COMMENT "Patching vendored xgrammar ${source}"
+    VERBATIM
+  )
+  set_source_files_properties("${output}" PROPERTIES
+    COMPILE_OPTIONS "-fmacro-prefix-map=${CMAKE_BINARY_DIR}/patched/="
+  )
+  list(REMOVE_ITEM XGR_ALL_SRCS "${input}")
+  list(APPEND XGR_ALL_SRCS "${output}")
+  set(XGR_ALL_SRCS "${XGR_ALL_SRCS}" PARENT_SCOPE)
+endfunction()
+patch_xgrammar(json_schema_converter.cc 0001-bounded-string-control-characters.patch
+  0010-optional-property-separator.patch)
+patch_xgrammar(grammar_matcher.cc 0002-single-leaf-replay.patch 0007-accepted-mask-in-output.patch
+  0008-configuration-mask-cache.patch)
+patch_xgrammar(grammar_functor.cc 0003-xml-bounded-repeat-functor.patch)
+patch_xgrammar(compiled_grammar.cc 0004-xml-bounded-repeat-bitsets.patch)
+patch_xgrammar(grammar_parser.cc 0005-repeat-bound-overflow.patch)
+patch_xgrammar(grammar_compiler.cc 0006-compile-dfa-and-parser-reuse.patch)
+patch_xgrammar(tokenizer_info.cc 0009-trie-subtree-prefix.patch)
+patch_xgrammar(structural_tag.cc 0011-shared-tag-prefix.patch)
+patch_xgrammar(grammar_printer.cc 0012-ebnf-hex-escapes.patch)
 
-add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS} "${XGR_PATCHED_OUT}")
+add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS})
 set_target_properties(crucible_xgr_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(crucible_xgr_core PRIVATE
   XGRAMMAR_ENABLE_CPPTRACE=0
@@ -409,9 +443,6 @@ target_include_directories(crucible_xgr_core PRIVATE
 target_include_directories(crucible_xgr_core SYSTEM PRIVATE
   "${XGR_DIR}/3rdparty/picojson"
   "${XGR_DIR}/3rdparty/dlpack/include"
-)
-set_source_files_properties("${XGR_PATCHED_OUT}" PROPERTIES
-  COMPILE_OPTIONS "-fmacro-prefix-map=${CMAKE_BINARY_DIR}/patched/="
 )
 
 add_library(crucible_constraint_xgr OBJECT engine/runtime/constraint_xgr.cc)
@@ -735,7 +766,7 @@ add_custom_command(
 add_custom_target(crucible_plugin DEPENDS "${CRUCIBLE_PLUGIN_SO}")
 
 # Opt-in Qwen4 plugin target in the default (QWEN4_MODEL_TARGET=OFF) build graph so tools/build_release_plugins.sh
-# builds all seven release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
+# builds all eight release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
 if(NOT QWEN4_MODEL_TARGET)
   set(CRUCIBLE_QWEN4_MODEL_DEFS ${CRUCIBLE_MODEL_DEFS} -DQWEN4_MODEL_TARGET=1)
   set(CRUCIBLE_QWEN4_KERNEL_TU_OBJS "")
@@ -783,6 +814,26 @@ if(NOT QWEN4_MODEL_TARGET)
     COMMAND_EXPAND_LISTS
   )
   add_custom_target(crucible_plugin_qwen4 DEPENDS "${CRUCIBLE_PLUGIN_QWEN4_SO}")
+
+  # Offline reference drivers use custom targets without ALL. They are separate from the plugins.
+  add_hip_tu_in(crucible_kld_qwen4_obj tests/qualification/kld_qwen4.hip KLD_QWEN4_OBJ "hip_objs_qwen4" "${CRUCIBLE_QWEN4_MODEL_DEFS}")
+  set(KLD_QWEN4 "${CMAKE_BINARY_DIR}/bin/crucible-kld-qwen4")
+  add_custom_command(OUTPUT "${KLD_QWEN4}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${KLD_QWEN4_OBJ}" ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS}
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            "$<TARGET_FILE:crucible_constraint>"
+            "$<TARGET_FILE:crucible_xgr_core>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -o "${KLD_QWEN4}"
+    DEPENDS "${KLD_QWEN4_OBJ}" ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS}
+            crucible_host crucible_constraint crucible_xgr_core
+    COMMENT "LINK bin/crucible-kld-qwen4"
+    COMMAND_EXPAND_LISTS)
+  add_custom_target(crucible_kld_qwen4 DEPENDS "${KLD_QWEN4}")
+  set_property(TARGET crucible_kld_qwen4 PROPERTY EXCLUDE_FROM_ALL TRUE)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1091,6 +1142,28 @@ add_custom_command(
 )
 add_custom_target(test_glm5next_f16_tiles_gpu DEPENDS "${TEST_GLM5NEXT_F16_TILES_GPU_BIN}")
 
+# Kernel parity against the CPU reference, and the synthetic model run of the release qualification, which loads the
+# plugin from its first argument (built offline, run on the GPU host).
+foreach(test test_glm5next_gpu_parity test_glm5next_e2e_synthetic)
+  set(bin "${CMAKE_BINARY_DIR}/bin/${test}")
+  add_hip_tu(${test}_obj tests/glm5next/${test}.hip obj)
+  add_custom_command(
+    OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${obj}"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -ldl
+            -o "${bin}"
+    DEPENDS ${test}_obj crucible_host "${obj}"
+    COMMENT "LINK ${bin}"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(${test} DEPENDS "${bin}")
+endforeach()
+
 # ---------------------------------------------------------------------------
 # 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin:
 #    - crucible_plugin_deepseekv41: lib/libcrucible_deepseekv41.so (HIP gfx1151, independent of engine.hip)
@@ -1286,9 +1359,12 @@ add_hip_tu(crucible_nemochonk_split_hot engine/model/nemochonk/split_hot.hip NEM
 set(NEMO_SPLIT_OBJS ${SPLIT_OBJ} "${NEMO_SPLIT_HOT_OBJ}")
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
-foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather native_tile)
+foreach(op IN ITEMS linear gdp dsa flash_linear flash_mixers ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather native_tile)
   set(obj "")
-  if(op STREQUAL "parity")
+  if(op STREQUAL "flash_mixers")
+    set(obj ${NEMO_OBJECTS})
+    add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
+  elseif(op STREQUAL "parity")
     set(obj ${NEMO_OBJECTS} "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS})
     add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
   elseif(op STREQUAL "g64" OR op STREQUAL "batch_decode" OR op STREQUAL "routed_grouped_moe" OR op STREQUAL "sparse_w2")
@@ -1324,6 +1400,16 @@ add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
           "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
   DEPENDS "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} VERBATIM)
 add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
+# Offline reference driver. Only build it on request.
+add_hip_tu(crucible_kld_nemochonk_obj tests/qualification/kld_nemochonk.hip KLD_NEMOCHONK_OBJ)
+set(KLD_NEMOCHONK "${CMAKE_BINARY_DIR}/bin/crucible-kld-nemochonk")
+add_custom_command(OUTPUT "${KLD_NEMOCHONK}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${KLD_NEMOCHONK_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} ${CRUCIBLE_LINK_RPATH} -pthread -o "${KLD_NEMOCHONK}"
+  DEPENDS "${KLD_NEMOCHONK_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} VERBATIM)
+add_custom_target(crucible_kld_nemochonk DEPENDS "${KLD_NEMOCHONK}")
+set_property(TARGET crucible_kld_nemochonk PROPERTY EXCLUDE_FROM_ALL TRUE)
 add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
 target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
 add_test(NAME nemochonk_kld_long_test COMMAND nemochonk_kld_long_test)
@@ -1354,8 +1440,9 @@ foreach(tool IN ITEMS capture encode)
     DEPENDS "${trunk_obj}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} VERBATIM)
   add_custom_target(${name} DEPENDS "${bin}")
 endforeach()
-# The scalar HIP operators above are parity controls. Only the fused TU and DFlash2 TU run in the plugin.
-set(NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS})
+# Flash uses the linear, GDP and DSA objects above. Nano also needs the fused, DFlash2 and split objects.
+set(NEMO_SCALAR_OBJS ${NEMO_OBJECTS})
+list(APPEND NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS})
 add_hip_tu(nemochonk_dflash2_check tests/nemochonk/test_dflash2_gpu.hip NEMO_DFLASH2_TEST_OBJ)
 set(NEMO_DFLASH2_GPU "${CMAKE_BINARY_DIR}/bin/nemochonk_dflash2_gpu")
 add_custom_command(OUTPUT "${NEMO_DFLASH2_GPU}"
@@ -1397,7 +1484,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2 prompt_pass workspace_layout)
+foreach(unit IN ITEMS flash_loader flash_ops flash_forward flash_state loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2 prompt_pass workspace_layout)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)
@@ -1433,6 +1520,11 @@ target_compile_options(kv_page_pool_test PRIVATE -UNDEBUG)
 target_include_directories(kv_page_pool_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME kv_page_pool_test COMMAND kv_page_pool_test)
 
+add_executable(kv_eviction_property_test tests/kv_eviction_property_test.cpp)
+target_compile_options(kv_eviction_property_test PRIVATE -UNDEBUG)
+target_include_directories(kv_eviction_property_test PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME kv_eviction_property_test COMMAND kv_eviction_property_test)
+
 add_executable(kv_transition_test tests/kv_transition_test.cpp)
 target_compile_options(kv_transition_test PRIVATE -UNDEBUG)
 target_include_directories(kv_transition_test PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -1461,15 +1553,33 @@ target_compile_options(kv_spill_thermal_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_thermal_test PRIVATE crucible_host Threads::Threads)
 add_test(NAME kv_spill_thermal_test COMMAND kv_spill_thermal_test)
 
+foreach(test_name fixed_read_test runtime_memory_policy_test)
+  add_executable(${test_name} tests/${test_name}.cpp)
+  target_compile_options(${test_name} PRIVATE -UNDEBUG)
+  target_link_libraries(${test_name} PRIVATE Threads::Threads)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
+
 add_executable(kv_spill_store_test tests/kv_spill_store_test.cpp)
 target_compile_options(kv_spill_store_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_store_test PRIVATE Threads::Threads)
 add_test(NAME kv_spill_store_test COMMAND kv_spill_store_test)
+add_executable(kv_read_ahead_test tests/kv_read_ahead_test.cpp)
+target_compile_options(kv_read_ahead_test PRIVATE -UNDEBUG)
+target_link_libraries(kv_read_ahead_test PRIVATE Threads::Threads)
+add_test(NAME kv_read_ahead_test COMMAND kv_read_ahead_test)
 
 add_executable(state_siblings_test tests/state_siblings_test.cpp)
 target_compile_options(state_siblings_test PRIVATE -UNDEBUG)
 target_link_libraries(state_siblings_test PRIVATE Threads::Threads)
 add_test(NAME state_siblings_test COMMAND state_siblings_test)
+
+# CPU peer for the opt-in Rust scheduler test real_pool_rotation_and_spill.
+add_executable(paged_rotation_engine EXCLUDE_FROM_ALL tests/paged_rotation_engine.cpp)
+target_compile_options(paged_rotation_engine PRIVATE -UNDEBUG)
+target_include_directories(paged_rotation_engine PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(paged_rotation_engine PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(paged_rotation_engine PRIVATE QWEN4_MODEL_TARGET=1)
 
 add_executable(qwen4_unified_kv_test tests/qwen4_unified_kv_test.cpp)
 target_compile_options(qwen4_unified_kv_test PRIVATE -O2 -UNDEBUG)
@@ -1496,6 +1606,100 @@ add_test(NAME huffman_bf16_codec_test COMMAND huffman_bf16_codec_test)
 add_executable(stride_mall_v0452_test tests/stride_mall_v0452_test.cpp)
 target_include_directories(stride_mall_v0452_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME stride_mall_v0452_test COMMAND stride_mall_v0452_test)
+
+add_executable(peft_lora_test tests/peft_lora_test.cpp)
+target_compile_options(peft_lora_test PRIVATE -O2 -UNDEBUG)
+target_include_directories(peft_lora_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(peft_lora_test PRIVATE Threads::Threads)
+add_test(NAME peft_lora_test COMMAND peft_lora_test)
+
+add_executable(peft_lora_engine_integration_test tests/peft_lora_engine_integration_test.cpp)
+target_compile_options(peft_lora_engine_integration_test PRIVATE -O2 -UNDEBUG)
+target_include_directories(peft_lora_engine_integration_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(peft_lora_engine_integration_test PRIVATE Threads::Threads)
+add_test(NAME peft_lora_engine_integration_test COMMAND peft_lora_engine_integration_test)
+
+add_hip_tu(peft_lora_gpu_test_obj tests/peft_lora_gpu_test.hip PEFT_LORA_GPU_TEST_OBJ)
+set(PEFT_LORA_GPU_TEST_BIN "${CMAKE_BINARY_DIR}/bin/peft_lora_gpu_test")
+add_custom_command(
+  OUTPUT "${PEFT_LORA_GPU_TEST_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${PEFT_LORA_GPU_TEST_OBJ}"
+          "${LAYERS_TU_OBJ}"
+          "${PREFILL_MOE_GEMM_F32_OBJ}"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${PEFT_LORA_GPU_TEST_BIN}"
+  DEPENDS peft_lora_gpu_test_obj crucible_layers_kernels crucible_prefill_moe_gemm_f32
+          "${PEFT_LORA_GPU_TEST_OBJ}" "${LAYERS_TU_OBJ}" "${PREFILL_MOE_GEMM_F32_OBJ}"
+  COMMENT "LINK ${PEFT_LORA_GPU_TEST_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(peft_lora_gpu_test DEPENDS "${PEFT_LORA_GPU_TEST_BIN}")
+
+# TorchSpec v2 PR 3: C++20 TSV2/TSI2 tap segment writer host test and optional ROCm tap dumpers.
+add_executable(tap_segment_writer_test tests/tap_segment_writer_test.cpp)
+target_compile_options(tap_segment_writer_test PRIVATE -O2 -UNDEBUG)
+target_include_directories(tap_segment_writer_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(tap_segment_writer_test PRIVATE Threads::Threads)
+add_test(NAME tap_segment_writer_test COMMAND tap_segment_writer_test)
+
+set(QWEN4_TAP_DUMP_OBJ "${CMAKE_BINARY_DIR}/hip_objs/qwen4_tap_dump.hip.o")
+set(QWEN4_TAP_DUMP_DEP "${CMAKE_BINARY_DIR}/hip_objs/qwen4_tap_dump.hip.o.d")
+add_custom_command(
+  OUTPUT "${QWEN4_TAP_DUMP_OBJ}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/hip_objs"
+  COMMAND "${HIPCC}" -DQWEN4_MODEL_TARGET=1 ${HIP_EXTRA_FLAGS} -fPIC ${CRUCIBLE_PREFIX_MAP_FLAGS} -std=c++20
+          --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH} -I${ROCM_PATH}/include
+          -MMD -MP -MF "${QWEN4_TAP_DUMP_DEP}"
+          -c "${CMAKE_SOURCE_DIR}/bench/qwen4_tap_dump.hip" -o "${QWEN4_TAP_DUMP_OBJ}"
+  DEPFILE "${QWEN4_TAP_DUMP_DEP}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/bench/qwen4_tap_dump.hip" "${CMAKE_SOURCE_DIR}/bench/tap_dump_common.h"
+          "${CMAKE_SOURCE_DIR}/engine/runtime/tap_segment_writer.h"
+          "${CMAKE_SOURCE_DIR}/engine/engine.hip" "${CMAKE_SOURCE_DIR}/engine/runtime/prefill_engine.inc"
+  COMMENT "HIP (${GPU_ARCH}) bench/qwen4_tap_dump.hip"
+)
+add_custom_target(qwen4_tap_dump_obj DEPENDS "${QWEN4_TAP_DUMP_OBJ}")
+set_property(TARGET qwen4_tap_dump_obj PROPERTY EXCLUDE_FROM_ALL TRUE)
+
+set(QWEN4_TAP_DUMP_BIN "${CMAKE_BINARY_DIR}/bin/qwen4_tap_dump")
+add_custom_command(
+  OUTPUT "${QWEN4_TAP_DUMP_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${QWEN4_TAP_DUMP_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${QWEN4_TAP_DUMP_BIN}"
+  DEPENDS qwen4_tap_dump_obj "${QWEN4_TAP_DUMP_OBJ}" crucible_host crucible_constraint crucible_xgr_core
+  COMMENT "LINK ${QWEN4_TAP_DUMP_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(qwen4_tap_dump DEPENDS "${QWEN4_TAP_DUMP_BIN}")
+set_property(TARGET qwen4_tap_dump PROPERTY EXCLUDE_FROM_ALL TRUE)
+
+add_hip_tu(dsv41_tap_dump_obj bench/dsv41_tap_dump.hip DSV41_TAP_DUMP_OBJ)
+set(DSV41_TAP_DUMP_BIN "${CMAKE_BINARY_DIR}/bin/dsv41_tap_dump")
+add_custom_command(
+  OUTPUT "${DSV41_TAP_DUMP_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${DSV41_TAP_DUMP_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          ${CRUCIBLE_LINK_RPATH} -ldl -pthread
+          -o "${DSV41_TAP_DUMP_BIN}"
+  DEPENDS dsv41_tap_dump_obj crucible_host "${DSV41_TAP_DUMP_OBJ}"
+  COMMENT "LINK ${DSV41_TAP_DUMP_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(dsv41_tap_dump DEPENDS "${DSV41_TAP_DUMP_BIN}")
+set_property(TARGET dsv41_tap_dump PROPERTY EXCLUDE_FROM_ALL TRUE)
 
 add_hip_tu(test_huffman_silicon_v0452_gpu_obj tests/test_huffman_silicon_v0452_gpu.hip TEST_HUFFMAN_SILICON_V0452_OBJ)
 set(TEST_HUFFMAN_SILICON_V0452_BIN "${CMAKE_BINARY_DIR}/bin/test_huffman_silicon_v0452_gpu")

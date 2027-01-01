@@ -10,12 +10,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace crucible;
@@ -46,6 +48,57 @@ StateTenant MakeTenant(uint8_t tag) {
   StateTenant t{};
   for (size_t i = 0; i < t.size(); ++i) t[i] = static_cast<uint8_t>(tag + static_cast<uint8_t>(i * 5));
   return t;
+}
+
+// The block hashes name pages on disk, so their bytes are a format. The values come from Python hashlib.
+void TestPersistedBlockHashes() {
+  const auto hex = [](const BlockDigest& digest) {
+    std::string out;
+    char pair[3];
+    for (const uint8_t byte : digest) std::snprintf(pair, sizeof pair, "%02x", byte), out += pair;
+    return out;
+  };
+  StateTenant tenant{};
+  BlockDigest parent{}, image{};
+  for (size_t i = 0; i < 32; ++i) tenant[i] = uint8_t(i), parent[i] = uint8_t(200 - i), image[i] = uint8_t(i * 3);
+  std::vector<int32_t> tokens(64);
+  for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = int32_t((i * 2654435761ULL + 7) & 0x7fffffff);
+  CHECK(hex(ComputePrefixBlockHash(tenant, parent, tokens, image)) ==
+        "79a325821bdddda88b31b1234f918d9b29d5f53c6ab5a4433d07e6615291b2b0");
+  CHECK(hex(ComputePrefixBlockHash(tenant, parent, std::span(tokens).first(5), image)) ==
+        "bfa15c37c839a0f88c7d85b7c956d6350df84b3ca418476e71570874762e7ec6");
+}
+
+// A queued page is offered when it is cold, and again after a refusal. Calls while the pages are active change nothing.
+void TestProvenWritesWaitForColdPages() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  const PoolClock clk{10.0, 1, 45.0};
+  const auto tokens = MakeTokens(100, 3 * kKvPageTokens);
+  std::vector<int32_t> offered;
+  bool take = true;
+  const auto drain = [&] {
+    offered.clear();
+    pool.DrainProvenWriteThroughs([&](const EnqueuedSpillDesc& item) {
+      offered.push_back(item.page_id);
+      return take;
+    });
+    pool.CheckInvariants();
+    return offered.size();
+  };
+  const auto open = [&](uint64_t id) { CHECK(pool.OpenSequence(id, kLocalTenant, tokens, {}, clk, id)); };
+  open(1);
+  CHECK(pool.ReleaseSequence(1));
+  CHECK(drain() == 0);  // one use proves nothing
+  open(2);              // the second use of the pages puts them in the queue
+  for (int step = 0; step < 3; ++step) CHECK(drain() == 0);
+  CHECK(pool.ReleaseSequence(2));
+  take = false;
+  CHECK(drain() == 1 && drain() == 1);  // the scan stops at a refusal, and the next call tries again
+  take = true;
+  CHECK(drain() == 3 && std::set<int32_t>(offered.begin(), offered.end()).size() == 3);
+  CHECK(drain() == 0);
 }
 
 // 1. Exact Mistral 5 Nano byte math, PageTableView mapping, and GDP checkpoint attachment.
@@ -388,6 +441,59 @@ void TestProbationBeforeProtectedLruEviction() {
   CHECK(pool.Counts().cold_cached_pages == 0);
   CHECK(pool.Counts().free_pages == 8);
   pool.CheckInvariants();
+}
+
+// Stranded conversations all get the age 0. The pool still gives up all of one before it takes a page of the next one.
+static void TestEqualAgeEvictsWholeConversations() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  std::map<int32_t, uint64_t> owner;
+  for (uint64_t id : {1, 2, 3}) {
+    CHECK(pool.OpenSequence(id, kLocalTenant, MakeTokens(int32_t(id) * 1000, 3 * kKvPageTokens), {}, {}, id));
+    for (int block = 0; block < 3; ++block) owner[pool.GetPageTableView(id).page_ids[block]] = id;
+    if (id == 3) CHECK(pool.AttachGdpCheckpoint(id, 2, id, 4096));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  CHECK(pool.ExpireStrandedPages(2.0, {}, [](uint64_t) { return true; }) == 6);
+  std::vector<uint64_t> order;
+  while (pool.ColdLeafCount()) {
+    const auto evicted = pool.EvictOneColdLeaf({}, false, KvPagePool::EvictOrder::LeastRecentlyUsed);
+    order.push_back(owner.at(evicted.page_id));
+    pool.CheckInvariants();
+  }
+  CHECK((order == std::vector<uint64_t>{2, 2, 2, 1, 1, 1, 3, 3, 3}));
+}
+
+// The pages of one round of SSD reloads share an age. The first victim is here the second leaf of the list, because the first
+// one has a partial state. Its parent goes before all leaves of that age, not to the place that the victim had.
+static void TestEqualAgeParentGoesFirst() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  std::map<int32_t, uint64_t> owner;
+  for (uint64_t id : {1, 2}) {
+    const auto tokens = MakeTokens(int32_t(id) * 1000, 3 * kKvPageTokens);
+    for (size_t blocks = 1; blocks <= 3; ++blocks) {
+      int32_t page = kInvalidPageId;
+      CHECK(pool.ReloadColdPage(kLocalTenant, std::span(tokens).first(blocks * kKvPageTokens), {}, {}, page));
+      owner[page] = id;
+    }
+  }
+  CHECK(pool.OpenSequence(3, kLocalTenant, MakeTokens(3000, kKvPageTokens), {}, {}, 3));
+  owner[pool.GetPageTableView(3).page_ids[0]] = 3;
+  CHECK(pool.ReleaseSequence(3));
+  bool first = true;
+  pool.SetTailCharge([&](const PageKey&) { return KvPagePool::TailCharge{.count = std::exchange(first, false) ? 1u : 0u}; },
+                     [](KvPagePool::TailStates&) {});
+  std::vector<uint64_t> order;
+  while (pool.ColdLeafCount()) {
+    using Order = KvPagePool::EvictOrder;
+    const auto evicted = pool.EvictOneColdLeaf({}, false, order.empty() ? Order::UnprovenFirst : Order::LeastRecentlyUsed);
+    order.push_back(owner.at(evicted.page_id));
+    pool.CheckInvariants();
+  }
+  CHECK((order == std::vector<uint64_t>{2, 2, 2, 1, 1, 1, 3}));
 }
 
 // 5. SSD spill saturation tests: 0 MB/s, 50 MB/s burst, daily wear cap, queue-full, and thermal >= 73 C.
@@ -1351,15 +1457,32 @@ void TestColdTailShrinkPolicy() {
   CHECK(pool.AppendTokens(2, std::span(prefix).last(kKvPageTokens), clk).status == GrowStatus::Ok);
   CHECK(pool.ReleaseSequence(2, true));
   CHECK(pool.TailSegmentColdPages() == 1);
-  CHECK(!pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle).started);
-  CHECK(pool.Stats().cold_evictions == 0);
+  // The cold page moves to a free page of an earlier segment, so the prefix stays whole.
+  const auto shrink = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle);
+  CHECK(shrink.started && shrink.cold_pages_evicted == 0 && shrink.relocations.size() == 1);
   CHECK(pool.PlanPrefix(kLocalTenant, prefix).matched_nodes.size() == 2);
-  const auto shrink = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Pressure);
-  CHECK(shrink.started && shrink.cold_pages_evicted == 2);
-  CHECK(pool.Stats().pressure_shrink_evicted_pages == 2);
-  CHECK(pool.Stats().idle_shrink_evicted_pages == 0);
   CHECK(pool.FinalizeShrinkTailSegment(shrink.segment_id));
+  pool.CheckInvariants();
   CHECK(!pool.CanShrinkTailSegment());
+
+  // With 4 full pages, pressure evicts only the pages that have no room: the oldest prefix gives up its end.
+  CHECK(pool.ExpandSegment());
+  const auto late = MakeTokens(1600, 3 * kKvPageTokens);
+  CHECK(pool.OpenSequence(4, kLocalTenant, late, {}, clk, 4));
+  CHECK(pool.ReleaseSequence(4, true));
+  CHECK(pool.Counts().cold_cached_pages == 5 && pool.TailSegmentColdPages() == 1);
+  CHECK(!pool.CanIdleShrinkTailSegment());
+  const auto tight = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Pressure);
+  CHECK(tight.started && tight.cold_pages_evicted == 1 && tight.relocations.size() == 1);
+  CHECK(pool.Stats().pressure_shrink_evicted_pages == 1);
+  CHECK(pool.Stats().idle_shrink_evicted_pages == 0);
+  CHECK(pool.PlanPrefix(kLocalTenant, prefix).matched_nodes.size() == 1);
+  CHECK(pool.PlanPrefix(kLocalTenant, late).matched_nodes.size() == 3);
+  CHECK(pool.FinalizeShrinkTailSegment(tight.segment_id));
+  pool.CheckInvariants();
+  CHECK(pool.EvictOneColdLeaf(clk, false).evicted && pool.EvictOneColdLeaf(clk, false).evicted);
+  CHECK(pool.EvictOneColdLeaf(clk, false).evicted && pool.EvictOneColdLeaf(clk, false).evicted);
+  CHECK(pool.Counts().cold_cached_pages == 0);
 
   // An empty tail does not justify retirement if earlier segments exceed the occupancy cap.
   CHECK(pool.OpenSequence(3, kLocalTenant, pin, {}, clk, 3));
@@ -1455,6 +1578,87 @@ void TestColdMaxIdleReload() {
     pool.CheckInvariants();
     CHECK(pool.ExpiredColdPages() == pool.Counts().cold_cached_pages);
   }
+}
+
+// The expiry scans use the counts of the segments to skip pages. A scan must still reach each cold page, wherever the
+// opens, releases, evictions and segment moves put it.
+void TestExpiryScansReachEachColdPage() {
+  std::mt19937_64 rng(20261230);
+  KvPagePoolConfig cfg;
+  cfg.pages_per_segment = 4;
+  cfg.min_segments = 1;
+  cfg.initial_segments = 6;
+  cfg.max_segments = 8;
+  cfg.max_active_sequences = 8;
+  cfg.cold_max_idle_seconds = 0.5;
+  KvPagePool pool(cfg);
+  std::vector<uint64_t> open;
+  uint64_t next_id = 1;
+  double now = 0;
+  uint64_t aged = 0, stranded = 0, partial = 0;
+  for (int step = 0; step < 4000; ++step) {
+    now += 0.01;
+    const PoolClock clk{now, 1, 45.0};
+    const uint64_t op = rng() % 100;
+    if (op < 45 && open.size() < 6) {
+      const auto tokens = MakeTokens(int32_t(rng() % 6) * 1000 + 1, 1 + size_t(rng() % (4 * kKvPageTokens)));
+      if (pool.OpenSequence(next_id, kLocalTenant, tokens, {}, clk, next_id)) open.push_back(next_id);
+      ++next_id;
+    } else if (op < 80 && !open.empty()) {
+      const size_t at = size_t(rng() % open.size());
+      CHECK(pool.ReleaseSequence(open[at], true));
+      open.erase(open.begin() + std::ptrdiff_t(at));
+    } else if (op < 85 && pool.ColdLeafCount() > 0) {
+      pool.EvictOneColdLeaf(clk, false);
+    } else if (op < 90 && pool.CanExpandSegment()) {
+      pool.ExpandSegment();
+    } else if (op < 95) {
+      const auto shrink = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Manual);
+      if (shrink.started) CHECK(pool.FinalizeShrinkTailSegment(shrink.segment_id));
+    }
+    if (step % 3) continue;
+    const uint32_t cold = pool.Counts().cold_cached_pages, before = pool.ExpiredColdPages();
+    partial += before > 0 && before < cold;
+    if (rng() % 2) {
+      now += 1.5;
+      pool.ExpireColdPages(now);  // The age of each cold page starts here or before.
+      now += 1.5;
+      pool.ExpireColdPages(now);
+      aged += cold - before;
+    } else {
+      now += 1.5;
+      CHECK(pool.ExpireStrandedPages(now, {}, [](uint64_t) { return false; }) == cold - before);
+      stranded += cold - before;
+    }
+    CHECK(pool.ExpiredColdPages() == cold);
+    pool.CheckInvariants();
+  }
+  CHECK(aged > 500 && stranded > 500 && partial > 100);
+}
+
+void TestSharedTailRemapsEachBinding() {
+  KvPagePoolConfig cfg;
+  cfg.pages_per_segment = 8;
+  cfg.initial_segments = cfg.max_segments = 2;
+  KvPagePool pool(cfg);
+  const auto ids = MakeTokens(2000, 7 * kKvPageTokens + 9);
+  CHECK(pool.OpenSequence(1, kLocalTenant, MakeTokens(100, 8 * kKvPageTokens), {}, {}, 1));
+  CHECK(pool.OpenSequence(2, kLocalTenant, ids, {}, {}, 2));
+  CHECK(pool.ForkSequence(2, 3, 3));
+  CHECK(pool.ReleaseSequence(1, false));
+  const auto before = pool.GetPageTableView(3).mapping_generation;
+  const auto result = pool.BeginShrinkTailSegment({}, false);
+  CHECK(result.ready_to_finalize && result.relocations.size() == 8);
+  CHECK(result.remapped_seq_ids == std::vector<uint64_t>({2, 3}));
+  const auto a = pool.GetPageTableView(2), b = pool.GetPageTableView(3);
+  CHECK(std::min(a.mapping_generation, b.mapping_generation) == before + 15);
+  CHECK(std::max(a.mapping_generation, b.mapping_generation) == before + 16);
+  for (int i = 0; i < 8; ++i) {
+    CHECK(a.page_ids[i] == b.page_ids[i] && a.page_ids[i] < 8);
+    CHECK(result.relocations[i].src_page_id == 8 + i);
+  }
+  CHECK(pool.FinalizeShrinkTailSegment(1));
+  pool.CheckInvariants();
 }
 
 void TestDynamicSegmentExpandShrinkAndRelocation() {
@@ -1941,7 +2145,139 @@ static void TestOpenSequenceWithPlanValidation() {
   pool.CheckInvariants();
 }
 
+// Reused short prefixes reach the protected list too. Evicting the oldest leaf there
+// must not throw away a long session's checkpoint to retain a one-page helper.
+static void TestHotLargePrefixSurvivesRotation(bool expire) {
+  constexpr int kRequests = 33, kLong = 200000;
+  KvPagePoolConfig cfg;
+  cfg.total_pages = kLong / kKvPageTokens + kRequests;
+  cfg.cold_max_idle_seconds = 5;
+  KvPagePool pool(cfg);
+  PoolClock clock{1.0, 1, 45.0};
+  const auto long_turn = MakeTokens(500, kLong);
+  for (int id : {1, 2}) {
+    CHECK(pool.OpenSequence(id, kLocalTenant, long_turn, {}, clock, id));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  if (expire) {
+    pool.ExpireColdPages(1);
+    pool.ExpireColdPages(7);
+    CHECK(pool.ExpiredColdPages() == kLong / kKvPageTokens);
+    clock.now_s = 8;
+  }
+  std::vector<std::vector<int32_t>> prompts;
+  for (int id = 3; id < 3 + kRequests; ++id) {
+    prompts.push_back(MakeTokens(1000 + id, kKvPageTokens));
+    CHECK(pool.OpenSequence(id, kLocalTenant, prompts.back(), {}, clock, id));
+  }
+  CHECK(pool.ActiveSequenceCount() == kRequests);
+  for (int id = 3; id < 3 + kRequests; ++id) {
+    CHECK(pool.ReleaseSequence(id));
+    CHECK(pool.OpenSequence(id, kLocalTenant, prompts[id - 3], {}, clock, id));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  if (expire) {
+    CHECK(pool.EvictOneColdLeaf(clock, false).evicted);
+    CHECK(pool.ExpiredColdPages() == kLong / kKvPageTokens - 1);
+    pool.CheckInvariants();
+    return;
+  }
+  CHECK(pool.OpenSequence(100, kLocalTenant, MakeTokens(300, kRequests * kKvPageTokens), {}, clock, 100));
+  AdmitResult result;
+  CHECK(pool.OpenSequence(101, kLocalTenant, long_turn, {}, clock, 101, &result));
+  CHECK(result.matched_prefix_pages == kLong / kKvPageTokens);
+  pool.CheckInvariants();
+}
+
+static void TestParkedPromptDoesNotProveReuse(size_t match_limit, bool prefill = false) {
+  constexpr int kLong = 200000;
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 2 * kLong / kKvPageTokens + 10;
+  KvPagePool pool(cfg);
+  PoolClock clock{1.0, 1, 45.0};
+  const auto hot = MakeTokens(500, kLong);
+  auto parked = MakeTokens(1000, kLong);
+  for (int id : {1, 2, 3}) {
+    CHECK(pool.OpenSequence(id, kLocalTenant, id == 3 ? parked : hot, {}, clock, id));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  if (!prefill) parked.resize(kLong + 8, 17);
+  CHECK(pool.OpenSequence(4, kLocalTenant, parked, {}, clock, 4, nullptr, match_limit, true, {},
+                          ClassifyPrefix(kLong, parked.size())));
+  CHECK(pool.ReleaseSequence(4));
+  CHECK(pool.Stats().probation_promotions == kLong / kKvPageTokens);
+  CHECK(pool.OpenSequence(5, kLocalTenant, MakeTokens(9, 11 * kKvPageTokens), {}, clock, 5));
+  CHECK(pool.PlanPrefix(kLocalTenant, hot, {}).matched_nodes.size() == kLong / kKvPageTokens);
+  pool.CheckInvariants();
+}
+
+// A replacement saves only the rows since the last surviving recurrent checkpoint.
+static void TestJointCheckpointPrice() {
+  std::mt19937 rng(0x4155);
+  for (int trial = 0; trial < 200; ++trial) {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 32;
+    cfg.page_bytes = 1 + rng() % 256;
+    KvPagePool pool(cfg);
+    int32_t expected = -1;
+    uint64_t best_rows = 0, best_bytes = 0;
+    for (int id = 1; id <= 4; ++id) {
+      const size_t length = 2 + rng() % 7;
+      const size_t base = rng() % length;
+      const uint64_t state = 1 + rng() % 2048;
+      CHECK(pool.OpenSequence(id, kLocalTenant, MakeTokens(id * 1000, length * kKvPageTokens), {}, {}, id));
+      if (base) CHECK(pool.AttachGdpCheckpoint(id, base - 1, id + 100, 512));
+      CHECK(pool.AttachGdpCheckpoint(id, length - 1, id, state));
+      const uint64_t rows = (length - base) * kKvPageTokens;
+      const uint64_t bytes = state + (length - base) * cfg.page_bytes;
+      if (expected < 0 || rows * best_bytes < best_rows * bytes) {
+        expected = pool.GetPageTableView(id).page_ids[length - 1];
+        best_rows = rows;
+        best_bytes = bytes;
+      }
+      CHECK(pool.ReleaseSequence(id));
+    }
+    auto evicted = pool.EvictOneColdLeaf({}, false);
+    CHECK(evicted.evicted && evicted.page_id == expected);
+    CHECK(evicted.evicted_gdp_checkpoint && pool.DrainEvictedGdpCheckpoints().size() == 1);
+    pool.CheckInvariants();
+  }
+}
+
+// The page can outlive its state. A pending shared boundary keeps the whole chain, not only the last image page.
+static void TestSharedAncestorHint() {
+  using Retention = KvPagePool::CheckpointRetention;
+  for (const auto mode : {Retention::Missing, Retention::Shared, Retention::Resident}) {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 6;
+    KvPagePool pool(cfg);
+    pool.SetCheckpointRetention([mode](uint64_t id) {
+      return id == (mode == Retention::Shared ? 1u : 2u) ? mode : Retention::Resident;
+    });
+    for (int id : {1, 2}) {
+      CHECK(pool.OpenSequence(id, MakeTenant(id), MakeTokens(10, 128), {}, {}, id));
+      CHECK(pool.AttachGdpCheckpoint(id, 1, id, 4096));
+      CHECK(pool.ReleaseSequence(id));
+    }
+    const auto evicted = pool.EvictOneColdLeaf({}, false);
+    const int victim = mode == Retention::Resident ? 1 : 2;
+    CHECK(evicted.evicted_gdp_checkpoint && evicted.evicted_gdp_checkpoint->checkpoint_id == uint64_t(victim));
+    CHECK(pool.PlanPrefix(MakeTenant(3 - victim), MakeTokens(10, 128), {}).matched_nodes.size() == 2);
+    CHECK(pool.OpenSequence(3, kLocalTenant, MakeTokens(20, 384), {}, {}, 3));  // progress even for a shared leaf
+    pool.CheckInvariants();
+  }
+}
+
 int main() {
+  TestPersistedBlockHashes();
+  TestProvenWritesWaitForColdPages();
+  TestSharedAncestorHint();
+  TestJointCheckpointPrice();
+  TestParkedPromptDoesNotProveReuse(200000);
+  TestParkedPromptDoesNotProveReuse(200000 - kKvPageTokens);
+  TestParkedPromptDoesNotProveReuse(200000, /*prefill=*/true);
+  TestHotLargePrefixSurvivesRotation(true);
+  TestHotLargePrefixSurvivesRotation(false);
   TestOpenSequenceWithPlanValidation();
   TestCheckpointHeadroom();
   TestInterleavedCheckpointAccounting();
@@ -1950,6 +2286,8 @@ int main() {
   TestTenantAndMultimodalIsolation();
   TestTenantChainSharesPromptAndIsolatesReply();
   TestProbationBeforeProtectedLruEviction();
+  TestEqualAgeEvictsWholeConversations();
+  TestEqualAgeParentGoesFirst();
   TestSpillBudgetAndPoolSaturation();
   TestStrictFifoAndAntiStarvation();
   TestDeadlockFreedom16ConcurrentGrowingSequences();
@@ -1962,10 +2300,12 @@ int main() {
   TestColdTailShrinkPolicy();
   TestColdMaxIdle();
   TestColdMaxIdleReload();
+  TestExpiryScansReachEachColdPage();
+  TestSharedTailRemapsEachBinding();
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer(0.0);
   TestDynamicSegmentRandomizedFuzzer(2.0);
   TestForkMakeTailPrivate();
-  std::printf("PASS kv_page_pool_test all 22 suites\n");
+  std::printf("PASS kv_page_pool_test all 24 suites\n");
   return 0;
 }

@@ -6,6 +6,7 @@
 pub mod api_key;
 pub mod api_key_file;
 pub mod argparse;
+pub mod banner;
 pub mod catalog;
 pub mod defaults;
 pub mod family;
@@ -30,6 +31,7 @@ pub mod run;
 pub mod sd_notify;
 pub mod self_update;
 mod stage_fit;
+mod stage_swap;
 pub mod startup;
 pub mod temp_env;
 pub mod uma_fit;

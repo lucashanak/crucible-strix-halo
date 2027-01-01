@@ -2,6 +2,7 @@
 // an index section and a resume section) and the block file header. Pure functions on host bytes; CPU only.
 #pragma once
 #include "conversation_resume.h"
+#include "prefix_links.h"
 #include "sha256.h"
 #include "snapshot_bytes.h"
 #include "state_blocks.h"
@@ -31,22 +32,82 @@ inline std::string StateSha256(const uint8_t* p, size_t n) {
 }
 inline uint64_t StateRoundUp(uint64_t n) { return (n + kStateAlign - 1) / kStateAlign * kStateAlign; }
 
-// A fast check against torn or damaged files, not a cryptographic hash: four independent multiply-xor lanes.
-inline uint64_t StateChecksum(const uint8_t* p, size_t n) {
-  constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
-  uint64_t lane[4] = {0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull};
-  size_t i = 0;
-  for (; i + 32 <= n; i += 32)
-    for (int k = 0; k < 4; ++k) {
-      uint64_t word;
-      std::memcpy(&word, p + i + 8 * k, 8);
-      lane[k] = (lane[k] ^ word) * kMul;
-      lane[k] ^= lane[k] >> 29;
+// A fast check against torn or damaged files, not a cryptographic hash: four independent multiply-xor lanes. The bytes
+// can come in pieces of any size.
+class StateChecksumStream {
+ public:
+  void Update(const uint8_t* p, size_t n) {
+    if (!n) return;  // an empty piece can have no address
+    bytes_ += n;
+    if (held_) {
+      const size_t take = std::min(n, sizeof(tail_) - held_);
+      std::memcpy(tail_ + held_, p, take);
+      held_ += take, p += take, n -= take;
+      if (held_ < sizeof(tail_)) return;
+      Lanes(tail_, sizeof(tail_));
+      held_ = 0;
     }
-  uint64_t h = uint64_t(n) * kMul;
-  for (const uint64_t v : lane) h = (h ^ v) * kMul, h ^= h >> 31;
-  for (; i < n; ++i) h = (h ^ p[i]) * kMul, h ^= h >> 31;
-  return h;
+    const size_t whole = n / sizeof(tail_) * sizeof(tail_);
+    Lanes(p, whole);
+    held_ = n - whole;
+    if (held_) std::memcpy(tail_, p + whole, held_);
+  }
+  uint64_t Value() const {
+    uint64_t h = bytes_ * kMul;
+    for (const uint64_t v : lane_) h = (h ^ v) * kMul, h ^= h >> 31;
+    for (size_t i = 0; i < held_; ++i) h = (h ^ tail_[i]) * kMul, h ^= h >> 31;
+    return h;
+  }
+
+ private:
+  static constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+  void Lanes(const uint8_t* p, size_t n) {
+    uint64_t lane[4] = {lane_[0], lane_[1], lane_[2], lane_[3]};
+    for (size_t i = 0; i < n; i += 32)
+      for (int k = 0; k < 4; ++k) {
+        uint64_t word;
+        std::memcpy(&word, p + i + 8 * k, 8);
+        lane[k] = (lane[k] ^ word) * kMul;
+        lane[k] ^= lane[k] >> 29;
+      }
+    std::copy(std::begin(lane), std::end(lane), lane_);
+  }
+  uint64_t lane_[4] = {0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull};
+  uint64_t bytes_ = 0;
+  uint8_t tail_[32] = {};
+  size_t held_ = 0;
+};
+inline uint64_t StateChecksum(const uint8_t* p, size_t n) {
+  StateChecksumStream sum;
+  sum.Update(p, n);
+  return sum.Value();
+}
+// DigestRanges, and the StateChecksum of each `chunk` bytes of the same stream in `sums`. One pass reads the bytes, so the
+// two describe the same data: a writer that finds the same checksums later writes the bytes of the digest.
+inline StateDigest DigestAndChecksumRanges(const SnapshotBytes& source, std::span<const StreamRange> ranges, size_t chunk,
+                                           std::vector<uint64_t>& sums) {
+  if (!chunk) throw std::invalid_argument("a checksum chunk cannot be empty");
+  constexpr size_t kSlice = size_t(64) << 10;  // both passes over a slice find it in the core's own cache
+  Sha256 hash;
+  StateChecksumStream sum;
+  size_t left = chunk;
+  sums.clear();
+  sums.reserve(size_t((RangeBytes(ranges) + chunk - 1) / chunk));
+  for (const auto& range : ranges)
+    source.ForEachPiece(size_t(range.offset), size_t(range.bytes), [&](const SnapshotChunk& piece, size_t inside, size_t n, size_t) {
+      for (const uint8_t* p = piece.host + inside; n;) {
+        const size_t take = std::min({n, left, kSlice});
+        hash.Update(p, take);
+        sum.Update(p, take);
+        p += take, n -= take, left -= take;
+        if (left) continue;
+        sums.push_back(sum.Value());
+        sum = {};
+        left = chunk;
+      }
+    });
+  if (left != chunk) sums.push_back(sum.Value());
+  return hash.Digest();
 }
 
 class StateBytesOut {
@@ -84,6 +145,7 @@ class StateBytesIn {
     at_ += n;
   }
   size_t At() const { return at_; }
+  size_t Remaining() const { return n_ - at_; }
  private:
   size_t Count(size_t each) {
     const uint64_t count = U64();
@@ -213,12 +275,14 @@ struct StateMeta {
   bool superseded = false;  // index only: a longer state on disk extends this one (its own branch moved on)
   bool rung = false;        // index only: the branch ladder keeps this older state (state_disk.h Prune)
   uint64_t revision = 0;    // index only: a name can be reused while a reader holds the old file open
+  PrefixLink<StateMeta> prefix{};  // index only: the longest other state that this one extends (prefix_links.h)
 };
 // One block of a state file's list: its digest, its size and the snapshot ranges that it fills.
 struct StateBlockEntry {
   StateDigest digest{};
   uint64_t bytes = 0;
   std::vector<StreamRange> ranges;
+  std::vector<uint64_t> sums{};  // writer only: the chunk checksums of the bytes that gave the digest
 };
 // One state file's header, parsed. The index section (Rebuild reads only it) comes first, then the resume section.
 struct StateHeader {
@@ -242,8 +306,9 @@ inline void WriteRanges(StateBytesOut& out, std::span<const StreamRange> ranges)
 }
 inline std::vector<StreamRange> ReadRanges(StateBytesIn& in) {
   const uint64_t count = in.U64();
-  if (count > (uint64_t(1) << 20)) throw std::runtime_error("state header ranges");
-  std::vector<StreamRange> ranges(count);
+  if (count > (uint64_t(1) << 20) || count > in.Remaining() / (2 * sizeof(uint64_t)))
+    throw std::runtime_error("state header ranges");
+  std::vector<StreamRange> ranges(static_cast<size_t>(count));
   for (auto& range : ranges) range.offset = in.U64(), range.bytes = in.U64();
   return ranges;
 }
@@ -336,7 +401,9 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   header.meta.guarded = in.U8() != 0;
   header.meta.key = in.Vec<int>();
   const uint64_t layers = in.U64();
-  if (layers > 4096) throw std::runtime_error("state header layout");
+  if (layers > 4096 || layers > in.Remaining() / (2 * sizeof(int32_t)))
+    throw std::runtime_error("state header layout");
+  header.layout.reserve(size_t(layers));
   for (uint64_t i = 0; i < layers; ++i) {
     const int layer = in.I32();
     header.layout.emplace_back(layer, in.I32());
@@ -344,8 +411,9 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   header.kv = in.Vec<uint64_t>();
   header.block_rows = in.U64();
   const uint64_t blocks = in.U64();
-  if (blocks > 65536) throw std::runtime_error("state header blocks");
-  header.blocks.resize(blocks);
+  if (blocks > 65536 || blocks > in.Remaining() / (sizeof(StateDigest) + 2 * sizeof(uint64_t)))
+    throw std::runtime_error("state header blocks");
+  header.blocks.resize(size_t(blocks));
   for (auto& block : header.blocks) {
     in.Raw(block.digest.data(), block.digest.size());
     block.bytes = in.U64();

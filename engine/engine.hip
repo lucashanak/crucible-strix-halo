@@ -18,9 +18,12 @@
 #include "model/flashnext/model.h"
 #include "model/flashnext/prefill_wide.h"
 #include "runtime/qsa_kv_slab.h"
+#include "runtime/paged_spill_identity.h"
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
+#include "runtime/head_support.h"
+#include "exl3/head_support_gpu.h"
 #include "runtime/sampling_topk_gpu.h"
 #include "runtime/draft_accept.h"
 #include "runtime/retained_prefix.h"
@@ -72,14 +75,12 @@
 #include "runtime/verify_dispatch.h"
 
 #include "layers/gdn_rows.h"
-#ifdef QWEN4_MODEL_TARGET
 #include "layers/gdn_verify_split.h"
-#endif
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
 #include "runtime/ablate_request.h"
-#include "layers/lm_head_lora_device.h"
+#include "layers/peft_lora_device.h"
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
 #include "runtime/loop_pass_pool.h"
@@ -134,6 +135,20 @@ namespace {
 #if CRUCIBLE_DEBUG_NONFINITE & 8
 __global__ void FlipLowBitKernel(float* p) { *p = __uint_as_float(__float_as_uint(*p) ^ 1u); }
 #endif
+__global__ void __launch_bounds__(256) PeftMaterializeSharedXhKernel(
+    const LinJob* __restrict__ gu, const LinJob* __restrict__ dn, int first_u, int n_chunks) {
+  constexpr int kMidBlocks = kMoeInter / 128;
+  const int w = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  if (w >= n_chunks * kMidBlocks) return;
+  const int u = first_u + (w / kMidBlocks);
+  const int blk = w % kMidBlocks;
+  MoeSgMidJobs(gu[2 * u], gu[2 * u + 1], dn[u], blk, dn[u].R);
+}
+__global__ void __launch_bounds__(256) PeftRestoreSharedWeightKernel(
+    float* __restrict__ wts, const float* __restrict__ saved, int n_tok, int top_k) {
+  const int r = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (r < n_tok) wts[static_cast<size_t>(r) * (top_k + 1) + top_k] = saved[r];
+}
 static_assert(kPrefillCoreRows == kPrefillLaunchCoreRows, "merged launches cut GDN/QSA parts on the grid");
 static_assert(prefill::kUnionRows == kQsaUnionTileRows, "resume points keep the QSA union tiles");
 
@@ -147,6 +162,14 @@ class Engine {
          bool paged_kv = false, DeepConfReadout* confidence = nullptr)
       : paged_kv_(paged_kv), ctx_(max_ctx), mtp_rows_(mtp_rows), confidence_(confidence) {
     OpenSplit();  // before the reads below
+    struct InitGuard {
+      Engine* self;
+      bool armed = true;
+      ~InitGuard() { if (armed) { self->DrainSplit(); self->ReleaseOwnedResources(); } }
+    } init_guard{this};
+    if (const char* route_path = crucible::SwitchText("CRUCIBLE_ROUTE_DUMP")) {
+      route_dump_ = std::fopen(route_path, "ab");
+    }
     // The start switch checks (runtime/engine_start_switches.h, shared with the C ABI's CPU fake): a bad value is
     // fatal (exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load).
     const EngineStartSwitches start = ReadEngineStartSwitches(hc_wmma_, ctx_);
@@ -293,36 +316,20 @@ class Engine {
     qsa_sync_ = Zeros<unsigned>(4);
     hcw_ = HcW2Alloc();
     hcw_.hi_only = hc_mix_hi_;
-#ifdef QWEN4_MODEL_TARGET
     gdn_split_ = GdnSplitAlloc();
-#endif
     LoadAblation(capacity);
     if (prefill_rows_) InitPrefill();
     InitHeadScreen();
-    std::fprintf(stderr, "weights %.2f GB, context %d, prefill rows %d\n", m_.bytes / 1e9, ctx_, prefill_rows_);
-    std::fprintf(stderr, "prefill: %s\n", prefill_path_.c_str());
-    if (compact_state_)
-      std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_, qsa_kv_layout_), SequenceState::FixedBytes());
-    if (qsa_kv_layout_ != kQsaKvLayoutFp16) {
-      const auto kvd = KvqLayoutDesc(qsa_kv_layout_);
-      const char* lbl = qsa_kv_layout_ == kQsaKvLayoutQ8Q4_1 ? "q8-q4_1" : "q8";
-      std::fprintf(stderr, "qsa kv cache: CRUCIBLE_QSA_KV_QUANT=%s layout=%d k_head=%zu v_head=%zu pos_bytes=%zu\n",
-                   lbl, qsa_kv_layout_, kvd.k_head_bytes, kvd.v_head_bytes, kvd.TotalPosBytes());
-    }
-    if (loop_loaded_)
-      std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
-                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_),
-                   SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
-    if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
-    FinishSplitStart();
-    const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
-    if (!paged_kv_ && (!warmup || std::string(warmup) != "0")) WarmUp();
-    else if (warmup && std::string(warmup) == "0") std::fprintf(stderr, "warmup disabled by CRUCIBLE_WARMUP=0\n");
-    ReportMemory("ready");
+    FinishSplitStart();  // before a warm-up
+    FinishEngineStart();
+    init_guard.armed = false;
   }
-  ~Engine() { DrainSplit(); }  // queued kernels of both devices read what the members free
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+  ~Engine() {
+    DrainSplit();  // queued kernels of both devices read what the next call frees
+    ReleaseOwnedResources();
+  }
 
   bool PagedKvEnabled() const noexcept { return paged_kv_ && paged_kv_ctrl_ != nullptr; }
   QsaUnifiedKvController* PagedKvController() noexcept { return paged_kv_ctrl_.get(); }
@@ -336,36 +343,27 @@ class Engine {
   }
 
   std::string PagedSpillIdentityKey(const std::string& checkpoint, bool vision) const {
-    const char* abl_path = crucible::SwitchText("CRUCIBLE_ABLATE");
-    std::string abl_sha;
-    if (abl_path && *abl_path) {
-      std::ifstream in(abl_path, std::ios::binary);
-      if (in) {
-        Sha256 sha;
-        char buf[8192];
-        while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
-          sha.Update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(in.gcount()));
-        }
-        abl_sha = sha.HexDigest();
-      }
-    }
-    std::ostringstream oss;
-    oss << "qwen4-kv-v1|arch=" << kModelArch << "|layers=" << kLayers << "|hidden=" << kHidden
-        << "|ckpt=" << checkpoint << "|fp8=" << (m_.native_fp8_bf16 ? 1 : 0)
-        << "|exact=" << (NumericsExact() ? 1 : 0) << "|kvl=" << qsa_kv_layout_
-        << "|pool_bf16=" << (qsa_pool_bf16_ ? 1 : 0)
-        << "|gdn_bf16=" << (gdn_state_bf16_ ? 1 : 0)
-        << "|rope_start=" << RopeModeName(rope_.start)
-        << "|rope_forced=" << (rope_.Forced() ? 1 : 0)
-        << "|moe_k=" << moe_routing_.top_k
-        << "|moe_anorm=" << (moe_routing_.alpha_norm ? 1 : 0)
-        << "|abl_req=" << (abl_request_ ? 1 : 0)
-        << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
-        << "|vision=" << (vision ? 1 : 0);
-    // A long union uses 32-key steps, not the old per-row reduction. Never
-    // restore its recurrent state or K/V across that arithmetic change.
-    if (pf_qsa_union_.list && !NumericsExact()) oss << "|qsa_union=long";
-    return oss.str();
+    crucible::PagedSpillIdentityInput in;
+    in.arch = kModelArch;
+    in.layers = kLayers;
+    in.hidden = kHidden;
+    in.checkpoint = checkpoint;
+    in.environ_list = crucible::SwitchEnvironment();
+    in.prefill_rows = prefill_rows_;
+    in.native_fp8_bf16 = m_.native_fp8_bf16;
+    in.numerics_exact = NumericsExact();
+    in.qsa_kv_layout = qsa_kv_layout_;
+    in.qsa_pool_bf16 = qsa_pool_bf16_;
+    in.gdn_state_bf16 = gdn_state_bf16_;
+    in.rope_start = rope_.start;
+    in.rope_forced = rope_.Forced();
+    in.moe_top_k = moe_routing_.top_k;
+    in.moe_alpha_norm = moe_routing_.alpha_norm;
+    in.abl_request = abl_request_;
+    in.lora_sha256 = peft_lora_.Sha256();
+    in.vision = vision;
+    in.qsa_union_long = pf_qsa_union_.list != nullptr;
+    return crucible::BuildPagedSpillIdentityKey(in);
   }
 
   void ConfigurePagedKvPool(QsaKvPoolOptions opts) {
@@ -390,7 +388,7 @@ class Engine {
             uint8_t* const slab = const_cast<uint8_t*>(s.FixedSlabBase());
             if (host_buf) HIP_OK(hipMemcpy(slab, host_buf, s.FixedSlabBytes(), hipMemcpyHostToDevice));
             else HIP_OK(hipMemcpyAsync(slab, CardCheckpoint(), s.FixedSlabBytes(), hipMemcpyDeviceToDevice, 0));
-            s.gdn_lazy = s.gdn_bf16 = s.gdn_bf16_unknown = false;
+            s.gdn_lazy = s.gdn_bf16 = s.gdn_bf16_unknown = false; gdn_deferred_.erase(&s);
             return true;
           }
           static_assert(kGdnPendFloats == kPend, "host pending-row fold layout must match GdnKernel");
@@ -426,13 +424,15 @@ class Engine {
           }
           return FoldSequenceSlabPendingGdn(host_buf, s, SequenceState::PendBytes(), fold_rows, was_bf16);
         },
-        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); });
+        [this](int dst_slot, int src_slot) { FlushGdnDeferred(*sequences_.at(src_slot)); gdn_deferred_.erase(sequences_.at(dst_slot).get()); return CopyPagedSlotState(dst_slot, src_slot); },
+        [this](int slot, uint8_t* host_buf, size_t token_pos) { FlushGdnDeferred(*sequences_.at(slot)); return SavePagedCut(slot, host_buf, token_pos); });
     if (CardCheckpoint())
       paged_kv_slab_->SetCardCheckpoint([this](uint8_t* host_buf) {
         HIP_OK(hipMemcpy(host_buf, CardCheckpoint(), RecurrentCheckpointBytes(), hipMemcpyDeviceToHost));
         CheckSplit();
       });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
+    AllocatePagedCut();
 
     for (int slot = 0; slot < opts.max_slots; ++slot) {
       SequenceState& s = *sequences_[size_t(slot)];
@@ -459,33 +459,7 @@ class Engine {
   // ForkSlot). The bytes and the flags go verbatim: a lazy GDN scale stays lazy, so the first decode row of each slot
   // materializes it as a cold run does. The raw ring holds the keys of the open 4-row group, which no page has yet.
   // Every check comes before the first write. The copies run on the null stream, in order with the passes around them.
-  bool CopyPagedSlotState(int dst_slot, int src_slot) {
-    if (dst_slot == src_slot) return false;
-    SequenceState& dst = *sequences_.at(size_t(dst_slot));
-    const SequenceState& src = *sequences_.at(size_t(src_slot));
-    const auto rows = src.retained.Fields();
-    if (rows[0] != rows[1] || rows[0] != src.hist.size() || src.hist.empty() || src.rope_mode != dst.rope_mode ||
-        !src.borrowed_qsa_layers.empty() || !src.borrowed_gdn_layers.empty() || !dst.borrowed_qsa_layers.empty() ||
-        !dst.borrowed_gdn_layers.empty() || !src.FixedSlabBytes() || src.FixedSlabBytes() != dst.FixedSlabBytes())
-      return false;
-    std::vector<std::pair<float*, const float*>> rings;
-    for (const auto& [layer, cache] : src.qc) {
-      if (QsaUnifiedKvSlab::TrunkQsaIndex(layer) < 0) continue;
-      const auto found = dst.qc.find(layer);
-      if (found == dst.qc.end() || cache.raw_slots != kQsaRawSlots || found->second.raw_slots != kQsaRawSlots) return false;
-      rings.emplace_back(found->second.ik_raw, cache.ik_raw);
-    }
-    HIP_OK(hipMemcpyAsync(const_cast<uint8_t*>(dst.FixedSlabBase()), src.FixedSlabBase(), src.FixedSlabBytes(),
-                          hipMemcpyDeviceToDevice, 0));
-    for (const auto& [to, from] : rings)
-      HIP_OK(hipMemcpyAsync(to, from, size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float), hipMemcpyDeviceToDevice, 0));
-    dst.gdn_lazy = src.gdn_lazy;
-    dst.gdn_bf16 = src.gdn_bf16;
-    dst.gdn_bf16_unknown = src.gdn_bf16_unknown;
-    dst.hist = src.hist;
-    dst.retained = src.retained;
-    return true;
-  }
+  bool CopyPagedSlotState(int dst_slot, int src_slot);
 
   void RestorePagedPrefixState(int slot, std::span<const int> prefix_tokens) {
     SequenceState& s = *sequences_.at(size_t(slot));
@@ -500,17 +474,13 @@ class Engine {
   void DraftHead(const std::vector<int>& blocks, bool last_only, bool dense = false, bool adapt = false) {
     // A resident harness reconfigures the head between requests. Dense mode
     // owns its uploaded selection; block mode's mapping belongs to block_head_.
-    if (draft_dense_) {
-      HIP_OK(hipFree(draft_dense_));
-      if (draft_blocks_) HIP_OK(hipFree(draft_blocks_));
-    }
+    ClearDraftGroups();
+    if (__half* p = std::exchange(draft_dense_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(draft_dense_blocks_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
 #ifdef QWEN4_MODEL_TARGET
     // Captured nodes own the current draft head's device addresses.
     draft_graph_.Clear();
-    if (bf16_draft_blocks_dev_) {
-      HIP_OK(hipFree(bf16_draft_blocks_dev_));
-      bf16_draft_blocks_dev_ = nullptr;
-    }
+    if (int* p = std::exchange(bf16_draft_blocks_dev_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     bf16_draft_q_.reset();
     bf16_draft_active_ = false;
     bf16_draft_dense_ = false;
@@ -521,7 +491,6 @@ class Engine {
     draft_q_.reset();  // it reads the block head's tiles
     block_head_.reset();
     draft_blocks_ = nullptr;
-    draft_dense_ = nullptr;
     draft_size_ = 0;
     draft_head_.O = 0;
     draft_last_only_ = last_only || !blocks.empty();
@@ -533,13 +502,20 @@ class Engine {
     }
 #ifdef QWEN4_MODEL_TARGET
     if (m_.head.IsBf16()) {
+      const size_t cap = dense ? blocks.size() : (adapt ? (size_t)(kVocab / 128) : blocks.size());
+      int* dev_blocks = nullptr;
+      HIP_OK(hipMalloc(&dev_blocks, cap * sizeof(int)));
+      try {
+        HIP_OK(hipMemcpy(dev_blocks, blocks.data(), blocks.size() * sizeof(int), hipMemcpyHostToDevice));
+      } catch (...) {
+        HIP_OK_CLEANUP(hipFree(dev_blocks));
+        throw;
+      }
       bf16_draft_active_ = true;
       bf16_draft_dense_ = dense;
       bf16_draft_adaptive_ = !dense && adapt;
       bf16_draft_blocks_host_ = blocks;
-      const size_t cap = dense ? blocks.size() : (adapt ? (size_t)(kVocab / 128) : blocks.size());
-      HIP_OK(hipMalloc(&bf16_draft_blocks_dev_, cap * sizeof(int)));
-      HIP_OK(hipMemcpy(bf16_draft_blocks_dev_, blocks.data(), blocks.size() * sizeof(int), hipMemcpyHostToDevice));
+      bf16_draft_blocks_dev_ = dev_blocks;
       draft_blocks_ = bf16_draft_blocks_dev_;
       if (dense) {
         draft_size_ = (int)blocks.size();
@@ -561,10 +537,10 @@ class Engine {
         return ResolveDraftHeadBits(raw);
       }();
       if (!dense && bf16_q_bits > 0) {
-        const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
-                                     : (int)blocks.size();
+        const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, kVocab / 128) : (int)blocks.size();
         bf16_draft_q_ = std::make_unique<qwen4::Bf16DraftQuantHead>(
-            m_.head.bf16, bf16_draft_blocks_dev_, (int)blocks.size(), cap_blocks, bf16_q_bits, m_.head.huff);
+            m_.head.bf16, bf16_draft_blocks_dev_, (int)blocks.size(), cap_blocks, bf16_q_bits, m_.head.huff,
+            dflash2_ != nullptr && bf16_q_bits == 2);
         HIP_OK(hipDeviceSynchronize());
         std::fprintf(stderr, "draft head q%d (BF16 GPU-quantized): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                      bf16_q_bits, bf16_draft_q_->Vocabulary(), bf16_draft_q_->Bytes() / 1e6, kDraftQBlocks);
@@ -574,9 +550,18 @@ class Engine {
 #endif
     if (m_.head.IsBf16()) return;
     if (dense) {
-      draft_blocks_ = Upload(blocks);
+      int* blocks_dev = crucible::Upload(blocks);
+      __half* dense_dev = nullptr;
+      try {
+        dense_dev = PackDraftDense(m_.head, blocks);
+      } catch (...) {
+        HIP_OK_CLEANUP(hipFree(blocks_dev));
+        throw;
+      }
+      draft_dense_blocks_ = blocks_dev;
+      draft_blocks_ = blocks_dev;
       draft_size_ = (int)blocks.size();
-      draft_dense_ = PackDraftDense(m_.head, blocks);
+      draft_dense_ = dense_dev;
       std::fprintf(stderr, "draft head %d tokens, %.2f MB, fp16 selected rows\n",
                    draft_size_, (double)draft_size_ * kHidden * sizeof(__half) / 1e6);
       return;
@@ -597,8 +582,7 @@ class Engine {
       return ResolveDraftHeadBits(raw);
     }();
     if (exl3_q_bits > 0) {
-      const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
-                                   : (int)blocks.size();
+      const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, kVocab / 128) : (int)blocks.size();
       // Use WMMA tile-pair layout for DFlash2 multi-row drafting (n=3..16); keep DraftQGemv for MTP (n=1).
       draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks,
                                                   !build_front);
@@ -657,6 +641,7 @@ class Engine {
 
   void Reset() {
     sequence_->Reset();
+    gdn_deferred_.erase(sequence_);
     ClearPendingSideLists();
     overlap_logits_.Clear();
     head_screen_ws_.active = false;
@@ -666,17 +651,6 @@ class Engine {
 #endif
   }
 
-  void LoadLmHeadLora(const crucible::LmHeadLoraHost& host) {
-    RefuseInSplit("an lm_head LoRA (--lora)");
-    lm_head_lora_.Load(host);
-    std::fprintf(stderr, "lm_head lora: r=%d alpha=%.6g scale=%.6g dtype=%s sha256=%.16s\n",
-                 host.cfg.r, host.cfg.lora_alpha, host.cfg.scale, host.dtype.c_str(), host.sha256.c_str());
-  }
-  void LoadLmHeadLora(const std::string& dir) {
-    LoadLmHeadLora(crucible::LoadLmHeadLora(dir, kHidden, kVocab));
-  }
-  bool HasLmHeadLora() const { return lm_head_lora_.dev.Valid(); }
-  const std::string& LmHeadLoraSha256() const { return lm_head_lora_.sha256; }
 #ifdef QWEN4_MODEL_TARGET
   void LoadDFlash2(const std::string& dir, int slots = 1) {
     draft_graph_.Clear();
@@ -687,6 +661,10 @@ class Engine {
   void DFlashStart(int slot, int prompt_end) { dflash2_->Reset(slot, prompt_end); }
   bool DFlashExtend(int slot, int prompt_end, int live) { return dflash2_->ExtendWindow(slot, prompt_end, live); }
   bool HasDFlash2() const { return dflash2_ != nullptr; }
+  void SetDFlashTapSink(float* device_aux, int cap_rows, int skip_rows = 0) noexcept {
+    dflash_tap_sink_ = device_aux; dflash_tap_cap_ = cap_rows; dflash_tap_skip_ = skip_rows;
+  }
+  void ClearDFlashTapSink() noexcept { SetDFlashTapSink(nullptr, 0, 0); }
   void DFlashCommit(int pos0, int count, int row_offset = 0) {
     if (!dflash2_) return;
     const bool standalone = prof_ && marks_.empty();
@@ -707,13 +685,18 @@ class Engine {
   qwen4::DFlashSelection ReplayDFlash(int slot, qwen4::DFlashStep step, int block_size = qwen4::kDFlashBlock) {
     const int B = std::clamp(block_size, qwen4::kDFlashBlock, qwen4::kDFlashMaxBlock);
     const int rows = B - 1;
-    const Group& hg = PlansFor(rows).head;
-    const int width = draft_q_->Vocabulary();
+    const bool bf16_head = m_.head.IsBf16();
+    const Group* hg = bf16_head ? nullptr : &PlansFor(rows).head;
+    const int width = bf16_head ? bf16_draft_q_->Vocabulary() : draft_q_->Vocabulary();
     const auto stream = draft_graph_.Replay({slot, dflash2_->Splits(step), width, B}, step,
         [&](hipStream_t capture, qwen4::DFlashStep params) {
           dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, params, x_, capture, {}, B);
-          LinInKernel<<<(hg.nin + 7) / 8, 256, 0, capture>>>(hg.d_jobs, hg.d_in, hg.nin);
-          draft_q_->Score(hg.jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
+          if (bf16_head) {
+            bf16_draft_q_->Score(x_, xh_, rows, logits_, draft_blocks_, nullptr, capture);
+          } else {
+            LinInKernel<<<(hg->nin + 7) / 8, 256, 0, capture>>>(hg->d_jobs, hg->d_in, hg->nin);
+            draft_q_->Score(hg->jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
+          }
           dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture, {}, rows);
         });
     return dflash2_->ReadSelection(stream, rows);
@@ -739,7 +722,8 @@ class Engine {
     const int proposals = B - 1;
     const auto step = dflash2_->Step(slot, cur_pos, anchor_tok);
     head_screen_ws_.active = false;
-    if (peers.empty() && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
+    if (peers.empty() && !prof_ && !full_head && draft_blocks_ &&
+        ((!m_.head.IsBf16() && draft_q_) || (m_.head.IsBf16() && bf16_draft_q_)))
       return ReplayDFlash(slot, step, B);
     profile_scope_ = "dflash2:";
     Mark("start");
@@ -759,9 +743,10 @@ class Engine {
       } else {
         qwen4::LaunchBf16LinearView(m_.head.bf16, m_.head.huff, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
                                     proposals, false, false);
-        if (lm_head_lora_.dev.Valid())
-          crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
-                                        proposals, 0);
+        if (const auto* lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead))
+          crucible::LaunchPeftLoraAddF32(*lm_lora, x_, kHidden, logits_, kVocab, peft_lora_.Mid(), proposals,
+                                         crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0,
+                                         NumericsExact());
       }
     } else if (exl3_q_head) {
       const Group& hg = PlansFor(proposals).head;
@@ -775,9 +760,10 @@ class Engine {
       lookahead_.Start(P7.policy);
       RunGroup(P7.head, true, true);
       lookahead_.Stop();
-      if (lm_head_lora_.dev.Valid())
-        crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
-                                      proposals, 0);
+      if (const auto* lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead))
+        crucible::LaunchPeftLoraAddF32(*lm_lora, x_, kHidden, logits_, kVocab, peft_lora_.Mid(), proposals,
+                                       crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0,
+                                       NumericsExact());
     }
     Mark("dflash_head");
     dflash2_->LaunchSelector(x_, logits_, stride, V, b_ids, step, nullptr, peers, proposals);
@@ -796,7 +782,7 @@ class Engine {
       HIP_OK(hipMemset(const_cast<void*>(span.pointer), 0, span.bytes));
     sequence_->hist.clear();
     sequence_->retained.Reset();
-    sequence_->gdn_lazy = false;
+    sequence_->gdn_lazy = false; gdn_deferred_.erase(sequence_);
     sequence_->gdn_bf16 = false;
     sequence_->gdn_bf16_unknown = false;
     DraftHead({}, true);
@@ -806,7 +792,8 @@ class Engine {
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
     head_screen_hint_ = crucible::HeadScreenHint::kTopK;
-    for (auto& mark : marks_) HIP_OK(hipEventDestroy(mark.first));
+    for (auto& mark : marks_)
+      if (hipEvent_t ev = std::exchange(mark.first, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
     marks_.clear();
     prof_ = false;
     ptime_.clear();
@@ -901,7 +888,14 @@ class Engine {
   // S_true in every GDN state of `s` before a small-row forward reads it (a bulk prefill or a restore may
   // have left the lazy form, prefill_gdn.h). Once per request; a no-op kernel for heads whose scale is 1.
   // When CRUCIBLE_GDN_STATE_BF16=1, also packs the materialized state into tight BF16 once before decode/verify.
-  void MaterializeGdn(SequenceState& s) {
+  void FlushGdnDeferred(SequenceState& s) {
+    auto it = gdn_deferred_.find(&s);
+    if (it == gdn_deferred_.end() || it->second <= 0) return;
+    const int n = std::exchange(it->second, 0);
+    for (const auto& [layer, state] : s.gstate) LaunchGdnFlushDeferred(state, s.gpend.at(layer), n, s.gdn_bf16);
+  }
+  void MaterializeGdn(SequenceState& s, bool allow_deferred = false) {
+    if (!allow_deferred) FlushGdnDeferred(s);
     if (NeedGdnMaterializeFp32Unpack(gdn_state_bf16_, s.gdn_bf16, s.gdn_bf16_unknown)) EnsureGdnFp32(s);
     if (s.gdn_lazy) {
       std::vector<float*> states;
@@ -917,6 +911,7 @@ class Engine {
     }
   }
   void EnsureGdnFp32(SequenceState& s) {
+    FlushGdnDeferred(s);
     if (!NeedGdnUnpackToFp32(s.gdn_bf16, s.gdn_bf16_unknown)) return;
     std::vector<float*> states;
     for (const auto& [layer, state] : s.gstate) states.push_back(state);
@@ -956,8 +951,12 @@ class Engine {
       std::exit(1);
     }
     sequence_->hist.insert(sequence_->hist.end(), tokens, tokens + R);
-    MaterializeGdn(*sequence_);
     const Plans& P = PlansFor(R);
+    const bool can_defer = P.policy.blocks == 0 && R == 1 && replay == 0 && commit == 1 && batch_streams_.empty() &&
+                           !VerificationSpansActive() && GdnVerifyOn(1) && !PersistentGdnOn() && !ActivePassLoop() && !peft_has_gdn_;
+    MaterializeGdn(*sequence_, can_defer);
+    int gdn_replay = replay, gdn_commit = commit;
+    if (can_defer) { int& d = gdn_deferred_[sequence_]; gdn_replay = d; gdn_commit = (d + 1 < kGdnDeferPeriod) ? 0 : 1; d = gdn_commit ? 0 : (d + 1); }
     lookahead_.Start(P.policy);
     host_tokens_.CopyTo(tok_, tokens, R);
     host_rows_.FillTo(rows_, R * kPleHeads, [&](int64_t* rows) { PleRows(pos0, R, rows); });
@@ -971,8 +970,10 @@ class Engine {
     if (!lane_rows.Trunk({{0, 0, pos0, R, replay, commit}}, [&](int) { Ple(R, pos0); Mark("ple"); }))
     RunActiveTrunk(R, H_, kWide,
                    [&](int) { Ple(R, pos0); Mark("ple"); },
-                   [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, replay, commit); },
-                   [&](int l) { Dump(dump, l + 1, R); });
+                   [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, gdn_replay, gdn_commit); },
+                   [&](int l) {
+                     Dump(dump, l + 1, R);
+                   });
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_ && commit == R) DFlashCommit(pos0, R);
 #endif
@@ -989,7 +990,7 @@ class Engine {
       std::vector<int> ids;
       {
         OverlapScope overlap_guard(overlap_active_);
-        const crucible::LmHeadLoraDev* const lora_dev = lm_head_lora_.dev.Valid() ? &lm_head_lora_.dev : nullptr;
+        const crucible::PeftLoraDev* const lora_dev = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead);
 #ifdef QWEN4_MODEL_TARGET
         if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, m_.head.huff, x_, H_, R, lora_dev);
         else
@@ -1298,7 +1299,7 @@ class Engine {
                             ldh * sizeof(float), kWide * sizeof(float), rows, hipMemcpyDeviceToDevice, 0));
   }
   void Truncate(size_t n) {
-    overlap_logits_.Clear();
+    FlushGdnDeferred(*sequence_); overlap_logits_.Clear();
     const std::string state_error = sequence_->retained.Truncate(n);
     if (!state_error.empty()) {
       std::fprintf(stderr, "truncate state error: %s; use Reset() to start a new sequence\n", state_error.c_str());
@@ -1327,7 +1328,7 @@ class Engine {
     if (!confidence_ || size_t(row) >= confidence_->Rows().size()) throw std::logic_error("missing target head row");
     return ConfidenceTracker::DeviceConfidence(confidence_->Rows()[row]);
   }
-  SequenceState& ActiveSequence() { return *sequence_; }
+  SequenceState& ActiveSequence() { FlushGdnDeferred(*sequence_); return *sequence_; }
 
   // ---- image input (serve --vision 1) ----
   void EnableVision(const std::string& dir) {
@@ -1337,6 +1338,52 @@ class Engine {
     ReportMemory("vision");
   }
   bool HasVision() const { return vision_ != nullptr; }
+
+  // Frees the embeddings of encoded images that end at or before prompt row `cursor`: no later chunk reads them.
+  void ReleaseImageRows(SequenceState& state, size_t cursor) {
+    bool synced = false;
+    for (size_t i = 0; i < state.vision_next; ++i) {
+      auto& bound = state.vision_images[i];
+      if (!bound.embeds || size_t(bound.image.End()) > cursor) continue;
+      if (!synced) { HIP_OK(hipDeviceSynchronize()); synced = true; }
+      uint16_t* ptr = std::exchange(bound.embeds, nullptr);
+      state.image_spans[i].embeds = nullptr;
+      HIP_OK_CLEANUP(hipFree(ptr));
+    }
+  }
+  void ClearImages(SequenceState& state) {
+    const bool held = state.vision_x || std::any_of(state.vision_images.begin(), state.vision_images.end(),
+                                                    [](const auto& bound) { return bound.embeds != nullptr; });
+    if (held) HIP_OK(hipDeviceSynchronize());
+    for (size_t i = 0; i < state.vision_images.size(); ++i) {
+      if (uint16_t* p = std::exchange(state.vision_images[i].embeds, nullptr)) {
+        if (i < state.image_spans.size()) state.image_spans[i].embeds = nullptr;
+        HIP_OK_CLEANUP(hipFree(p));
+      }
+    }
+    if (float* p = std::exchange(state.vision_x, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    state.vision_images.clear();
+    std::vector<uint8_t>().swap(state.vision_rgb);
+    state.image_spans.clear();
+    state.vision_next = 0;
+    state.vision_slice = 0;
+    state.mrope_on = false;
+  }
+  // Test hook: encoder output of one image, bf16 rows copied to the host.
+  std::vector<uint16_t> EncodeImage(const ImageInput& image, const std::vector<uint8_t>& rgb) {
+    if (!vision_) throw std::runtime_error("vision is not enabled");
+    struct OutGuard {
+      uint16_t* ptr = nullptr;
+      ~OutGuard() {
+        if (uint16_t* p = std::exchange(ptr, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      }
+    } out;
+    HIP_OK(hipMalloc(&out.ptr, size_t(image.Tokens()) * kHidden * sizeof(uint16_t)));
+    vision_->Encode(image, rgb.data(), out.ptr);
+    std::vector<uint16_t> host(size_t(image.Tokens()) * kHidden);
+    HIP_OK(hipMemcpy(host.data(), out.ptr, host.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    return host;
+  }
 
   // Binds a request's images to state before its prompt runs. Images that end inside the first
   // `cached` prompt tokens come from a restored snapshot: they need no encoder pass and no pixels.
@@ -1398,8 +1445,7 @@ class Engine {
       state.vision_slice = 0;
     }
     if (state.vision_next == state.vision_images.size() && state.vision_x) {
-      HIP_OK(hipFree(state.vision_x));
-      state.vision_x = nullptr;
+      HIP_OK_CLEANUP(hipFree(std::exchange(state.vision_x, nullptr)));
     }
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   }
@@ -1408,32 +1454,6 @@ class Engine {
   void PrepareVisionPixels(SequenceState& state) const {
     if (state.vision_next >= state.vision_images.size() || state.vision_slice || !state.vision_rgb.empty()) return;
     state.vision_rgb = ReadImagePixels(state.vision_images[state.vision_next].image);
-  }
-  // Frees the embeddings of encoded images that end at or before prompt row `cursor`: no later chunk reads them.
-  void ReleaseImageRows(SequenceState& state, size_t cursor) {
-    bool synced = false;
-    for (size_t i = 0; i < state.vision_next; ++i) {
-      auto& bound = state.vision_images[i];
-      if (!bound.embeds || size_t(bound.image.End()) > cursor) continue;
-      if (!synced) { HIP_OK(hipDeviceSynchronize()); synced = true; }
-      HIP_OK(hipFree(bound.embeds));
-      bound.embeds = nullptr;
-      state.image_spans[i].embeds = nullptr;
-    }
-  }
-  void ClearImages(SequenceState& state) {
-    const bool held = state.vision_x || std::any_of(state.vision_images.begin(), state.vision_images.end(),
-                                                    [](const auto& bound) { return bound.embeds != nullptr; });
-    if (held) HIP_OK(hipDeviceSynchronize());
-    for (const auto& bound : state.vision_images) if (bound.embeds) HIP_OK(hipFree(bound.embeds));
-    if (state.vision_x) HIP_OK(hipFree(state.vision_x));
-    state.vision_x = nullptr;
-    state.vision_images.clear();
-    std::vector<uint8_t>().swap(state.vision_rgb);
-    state.image_spans.clear();
-    state.vision_next = 0;
-    state.vision_slice = 0;
-    state.mrope_on = false;
   }
   // Startup admission (train13-audit L1): the encoder scratch at the largest image, and per slot the residual stream
   // and the embeddings of the images that can overlap one bulk launch (a merged launch can pass the grid).
@@ -1445,17 +1465,6 @@ class Engine {
     bytes -= std::min<uint64_t>(bytes, vision_->ScratchBytes());
     for (const int context : slot_contexts) bytes += VisionSlotBytes(context, chunk, kHidden);
     return bytes;
-  }
-  // Test hook: encoder output of one image, bf16 rows copied to the host.
-  std::vector<uint16_t> EncodeImage(const ImageInput& image, const std::vector<uint8_t>& rgb) {
-    if (!vision_) throw std::runtime_error("vision is not enabled");
-    uint16_t* out = nullptr;
-    HIP_OK(hipMalloc(&out, size_t(image.Tokens()) * kHidden * sizeof(uint16_t)));
-    vision_->Encode(image, rgb.data(), out);
-    std::vector<uint16_t> host(size_t(image.Tokens()) * kHidden);
-    HIP_OK(hipMemcpy(host.data(), out, host.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
-    HIP_OK(hipFree(out));
-    return host;
   }
   void ResetMtp() {
     ResetQsaCache(sequence_->qc, kLayers, sequence_->mtp_capacity,
@@ -1476,7 +1485,7 @@ class Engine {
   void EnsureFullTargetLogits(bool from_overlap = false) const {
     if (from_overlap) {
       if (overlap_ && overlap_->IsScreened()) {
-        const crucible::LmHeadLoraDev* const lora_dev = lm_head_lora_.dev.Valid() ? &lm_head_lora_.dev : nullptr;
+        const crucible::PeftLoraDev* const lora_dev = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead);
         overlap_->EnsureFullLogits(lora_dev);
       }
       return;
@@ -1560,6 +1569,15 @@ class Engine {
     CheckLogitRead();
     return result;
   }
+  std::vector<sampling::HeadSupport> TargetHeadSupport(int rows, int first, double temperature) const {
+    if (!head_screen_ || rows > kHeadScreenMaxRows) return {};
+    // The native head does not use the Q2 split partials. TargetLogits also resolves overlap.
+    static_assert(sizeof(sampling::HeadSupport) <= sizeof(float) * kHeadScreenMaxTopB * kHeadScreenSplits * 128);
+    auto* scratch = reinterpret_cast<sampling::HeadSupport*>(head_screen_ws_.partial);
+    auto packets = sampling::CollectHeadSupport(TargetLogits(rows, first), rows, kVocab, temperature, scratch, nullptr);
+    CheckLogitRead();
+    return packets;
+  }
   std::vector<float> CopyLogits(int rows, int first = 0) const {
     const float* host = HostLogits(TargetLogits(rows, first), size_t(rows) * kVocab);
     return {host, host + size_t(rows) * kVocab};
@@ -1624,6 +1642,13 @@ class Engine {
     pf_join_ = std::move(spec);
     pf_join_set_ = true;
   }
+  // x4-tail with paged KV (paged_slot_state.inc): the next launch of the active stream copies its fixed state at the cut
+  // that ends at `token_pos`, and SavePagedCut gives that copy as the checkpoint of the page boundary.
+  bool PagedCutAvailable() const;
+  std::vector<crucible::PrefillCutCopy> PagedCutCopies(size_t token_pos);
+  bool SavePagedCut(int slot, uint8_t* host_buf, size_t token_pos);
+  size_t PagedCutBytes() const;  // the device bytes of that copy, for the memory plan (0: the engine holds none)
+  void AllocatePagedCut();
   // PrefillRows() trunk stacks for MTP prompt pairing (nullptr without prefill).
   float* PromptStacks() const { return pf_prompt_stacks_; }
 
@@ -1713,13 +1738,13 @@ class Engine {
 
   template <class T> T* Zeros(size_t n) {
     T* pointer = crucible::Zeros<T>(n);
-    buffers_.push_back({pointer, n * sizeof(T)});
+    TrackOwned(pointer, n * sizeof(T));
     return pointer;
   }
 
   template <class T> T* Scratch(size_t n) {
     T* pointer = crucible::Scratch<T>(n);
-    buffers_.push_back({pointer, n * sizeof(T)});
+    TrackOwned(pointer, n * sizeof(T));
     return pointer;
   }
 
@@ -1810,7 +1835,7 @@ class Engine {
 
   template <class T> T* Upload(const std::vector<T>& values) {
     T* pointer = crucible::Upload(values);
-    if (pointer) buffers_.push_back({pointer, values.size() * sizeof(T)});
+    TrackOwned(pointer, values.size() * sizeof(T));
     return pointer;
   }
 
@@ -1878,14 +1903,39 @@ class Engine {
   };
   // output_abl: CRUCIBLE_ABLATE_MODE=request only, the ablated output projection (output is then the stock one).
   // sh_gu, sh_dn: CRUCIBLE_LOOP_ADAPTER bulk shared-expert prefill GEMMs for layers with shared-expert LoRAs.
-  struct PrefillLayer { PrefillLinear input, output, output_abl, sh_gu, sh_dn; };
+  struct PrefillLayer {
+    PrefillLinear input, output, output_abl, sh_gu, sh_dn;
+    void Free() noexcept {
+      input.Free();
+      output.Free();
+      output_abl.Free();
+      sh_gu.Free();
+      sh_dn.Free();
+    }
+  };
   // The bulk MTP warm-up of one row count: fc_embedding and fc_hidden groups, and the MTP layer's input projections.
   struct MtpPrefillPlan {
     std::vector<PrefillLinear> fuse;
     PrefillLayer layer;
+    MtpPrefillPlan() = default;
+    MtpPrefillPlan(const MtpPrefillPlan&) = delete;
+    MtpPrefillPlan& operator=(const MtpPrefillPlan&) = delete;
+    ~MtpPrefillPlan() { Free(); }
+    void Free() noexcept {
+      for (auto& g : fuse) g.Free();
+      fuse.clear();
+      layer.Free();
+    }
   };
   struct PrefillPlans {
     PrefillLayer layers[kLayers];
+    PrefillPlans() = default;
+    PrefillPlans(const PrefillPlans&) = delete;
+    PrefillPlans& operator=(const PrefillPlans&) = delete;
+    ~PrefillPlans() { Free(); }
+    void Free() noexcept {
+      for (auto& layer : layers) layer.Free();
+    }
     size_t DeviceBytes() const {
       size_t bytes = 0;
       for (const auto& layer : layers)
@@ -1894,14 +1944,34 @@ class Engine {
       return bytes;
     }
   };
+  static void FreeGroupBuffers(Group& g) noexcept {
+    if (LinJob* p = std::exchange(g.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    g.d_front = nullptr;
+    if (GemvItem* p = std::exchange(g.d_items, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (XfItem* p = std::exchange(g.d_in, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (XfItem* p = std::exchange(g.d_out, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    g.nitems = 0;
+    g.nin = 0;
+    g.nout = 0;
+    g.jobs.clear();
+  }
   struct Plans {
     int moe_width = 0;
     LayerGroups L[kLayers + 1];  // index kLayers: the MTP block
     Group head, mtp_in;
     // Spill-free fused WMMA plan for wide-verify LM head projections.
     PrefillLinear head_wmma;
+    Plans() = default;
+    Plans(const Plans&) = delete;
+    Plans& operator=(const Plans&) = delete;
     ~Plans() {
-      for (auto& layer : L) layer.a_in_wmma.Free();
+      const FatalMode mode = CurrentFatalMode();
+      const FatalScope scope(mode == FatalMode::kExit ? mode : FatalMode::kRecord);
+      for (auto& layer : L) {
+        layer.a_in_wmma.Free();
+        FreeGroupBuffers(layer.sh_gu);
+        FreeGroupBuffers(layer.sh_dn);
+      }
       head_wmma.Free();
     }
     RowPolicy policy;
@@ -1919,19 +1989,12 @@ class Engine {
       return;
     }
 #endif
-    for (void* p : {(void*)draft_group_.d_jobs, (void*)draft_group_.d_items,
-                    (void*)draft_group_.d_in, (void*)draft_group_.d_out})
-      if (p) HIP_OK(hipFree(p));
-    for (auto& group : draft_groups_) {
-      if (!group) continue;
-      for (void* p : {(void*)group->d_jobs, (void*)group->d_items, (void*)group->d_in, (void*)group->d_out})
-        if (p) HIP_OK(hipFree(p));
-      group.reset();
-    }
+    ClearDraftGroups();
     draft_head_ = block_head_->Front();
     draft_blocks_ = block_head_->Mapping();
     Build(draft_group_, {Job(draft_head_, x_, kHidden, logits_, draft_head_.O,
-                              kEpiStore, nullptr, 1)}, 1, true, 0, {draft_head_.front_s});
+                              kEpiStore, nullptr, 1)}, 1, true, 0, {draft_head_.front_s},
+          8, -1, 0, false, nullptr, 0, 0, /*tracked=*/false);
   }
 
   // front_s: one entry per job for dense decode groups that may use the front
@@ -1961,7 +2024,8 @@ class Engine {
 
   void Build(Group& g, std::vector<LinJob> jobs, int R, bool fixedS, size_t poff0 = 0,
              const std::vector<int>& front_s = {}, int item_blocks = 8, int shared_job = -1, size_t xoff0 = 0,
-             bool use_front_splits = false, ExpertTable* experts = nullptr, int pass_rows = 0, int stride = 0) {
+             bool use_front_splits = false, ExpertTable* experts = nullptr, int pass_rows = 0, int stride = 0,
+             bool tracked = true) {
     std::vector<std::pair<int, int>> io;
     for (const LinJob& j : jobs) io.push_back({j.I, j.O});
     const bool pin_front = use_front_splits && !fixedS && !front_s.empty() && front_s[0] > 0;
@@ -2006,29 +2070,14 @@ class Engine {
       std::fprintf(stderr, "scratch overflow\n");
       std::exit(1);
     }
-    g.jobs = jobs;
-    g.has_k6 = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return j.K == 6; });
-    g.wide = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return WideDecodeK(j.K); });
-    g.d_jobs = Upload(jobs);
     const bool loaded_front = !front_s.empty() && front_s[0] > 0;
     for (size_t i = 0; loaded_front && i < jobs.size(); ++i)
       if (front_s[i] != jobs[i].S) {
         std::fprintf(stderr, "front tile order split %d differs from decode split %d\n", front_s[i], jobs[i].S);
         std::exit(1);
       }
-    if (loaded_front) g.d_front = g.d_jobs;
-    if (experts && phase_routing_) BuildExpertTable(*experts, g, items, item_blocks, pass_rows, stride);
-    else g.d_items = shared_job<0?Upload(items):Upload(MoeSharedFirstItems(items,shared_job));
-    g.d_in = need_xf ? Upload(in) : nullptr;
-    g.d_out = need_xf ? Upload(out) : nullptr;
-    if (!experts || !phase_routing_) g.nitems = (int)items.size();
-    g.nin = (int)in.size();
-    g.nout = (int)out.size();
-    g.R = R;
-    g.lds = (size_t)R * maxspan * 32;
-    g.aligned = std::all_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return (j.I / 16 / j.S) % kPrefetch == 0; });
-    g.aligned_chunk = std::all_of(jobs.begin(), jobs.end(),
-                                  [](const LinJob& j) { return (j.I / 16 / j.S) % lin_ring::kChunk == 0; });
+    CommitBuiltGroup(g, jobs, items, in, out, R, maxspan, loaded_front, need_xf, item_blocks, shared_job, experts,
+                     pass_rows, stride, tracked);
   }
 
   static_assert(kHcWRows == kHcWRowsMax);
@@ -2353,16 +2402,18 @@ class Engine {
     }
   }
 
-  // y is in abl_y_; post_ holds the inject gates of the current HC read.
-  void AblateWrite(const float* ab, int rank, float* H, int ldh, int R) {
+  // y is in abl_y_; post_ holds the inject gates of the current HC read. h_fp16: H is the fp16 stream of a bulk prefill.
+  void AblateWrite(const float* ab, int rank, float* H, int ldh, int R, bool h_fp16 = false) {
     CheckAblRows(R);
-    if (rank == 2) LaunchAblateWriteRank2(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
+    if (h_fp16) AblateWriteFp16(ab, rank, H, ldh, R);
+    else if (rank == 2) LaunchAblateWriteRank2(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
     else LaunchAblateWrite(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
   }
+  void AblateWriteFp16(const float* ab, int rank, float* H, int ldh, int R);
 
   // The attention site of layer li; x is the output projection's input (F16 rows of kMixerOutWidth), which only
   // abl_attn_in reads.
-  void AblateWriteAttn(int li, const float* ab, const __half* x, float* H, int ldh, int R) {
+  void AblateWriteAttn(int li, const float* ab, const __half* x, float* H, int ldh, int R, bool h_fp16 = false) {
     const int rank = abl_attn_rank_[li];
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblAttnIn(li)) {
@@ -2373,12 +2424,12 @@ class Engine {
     }
 #endif
     (void)x;
-    AblateWrite(ab, rank, H, ldh, R);
+    AblateWrite(ab, rank, H, ldh, R, h_fp16);
   }
 
   // The MoE site of layer li; ys is the shared expert output before its gate (rows of ldys), which only
   // abl_routed and abl_shexp read.
-  void AblateWriteMoe(int li, const float* ab, const float* ys, int ldys, float* H, int ldh, int R) {
+  void AblateWriteMoe(int li, const float* ab, const float* ys, int ldys, float* H, int ldh, int R, bool h_fp16 = false) {
     const int rank = abl_mlp_rank_[li];
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblMoeExt(li)) {
@@ -2395,7 +2446,7 @@ class Engine {
 #endif
     (void)ys;
     (void)ldys;
-    AblateWrite(ab, rank, H, ldh, R);
+    AblateWrite(ab, rank, H, ldh, R, h_fp16);
   }
 
   // Opt-in (CRUCIBLE_PERSISTENT_GDN=1): one persistent kernel runs the R=1
@@ -2411,8 +2462,14 @@ class Engine {
     auto& b = pgdn_items_[li];
     if (!b[0].items) {
       const int grid = PersistentGdnBlocks(lds);
-      b[0] = BuildBalancedItems(G.a_in.jobs, grid, true);
-      b[1] = BuildBalancedItems(G.a_out.jobs, grid, true);
+      BalancedItems in_items = BuildBalancedItems(G.a_in.jobs, grid, true);
+      try {
+        b[1] = BuildBalancedItems(G.a_out.jobs, grid, true);
+      } catch (...) {
+        FreeBalancedItems(in_items);
+        throw;
+      }
+      b[0] = in_items;
     }
     // The grid barriers need every block resident; lookahead blocks take CU slots.
     if (PlansFor(1).policy.blocks != 0) {
@@ -2438,7 +2495,7 @@ class Engine {
     abl_now_ = li < kLayers ? AblPass(R) : AblPassRows{};
     const float* const abl_attn = AblAttn(li);
     if (li < kLayers && !L.attn && R == 1 && replay == 0 && commit == 1 && batch_streams_.empty() && !VerificationSpansActive() &&
-        PersistentGdnOn() && !abl_attn && loop_active_passes_ == 0) {
+        PersistentGdnOn() && !abl_attn && loop_active_passes_ == 0 && !peft_lora_.HasGdnLayer(li)) {
       PersistentGdnSide(li, L, G, pos0);
       Mark("gdn_side");
 #ifdef QWEN4_MODEL_TARGET
@@ -2448,6 +2505,7 @@ class Engine {
         dflash2_->CaptureMixed(li - 1, x_, 1, false, false);
         if (prof_) Mark("dflash_tap");
       }
+      if (li > 0 && dflash_tap_sink_) CaptureDFlashTapSink(li - 1, x_, 1, false);
 #endif
       BlockMoe(li, L, G, R);
       return;
@@ -2514,8 +2572,10 @@ class Engine {
       LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
       draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
     } else RunGroup(head, true, true);
-    if (!dense_head && !block_head && !q_head && lm_head_lora_.dev.Valid())
-      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
+    if (!dense_head && !block_head && !q_head)
+      if (const auto* lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead))
+        crucible::LaunchPeftLoraAddF32(*lm_lora, x_, kHidden, logits_, kVocab, peft_lora_.Mid(), 1,
+                                       crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
     if (!q_head && out_choice)
       DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
                                     full_head ? nullptr : draft_blocks_, out_choice, dense_head);
@@ -2630,6 +2690,7 @@ class Engine {
       dflash2_->CaptureMixed(li - 1, x_, R, false, false);
       if (prof_) Mark("dflash_tap");
     }
+    if (li > 0 && li < kLayers && dflash_tap_sink_) CaptureDFlashTapSink(li - 1, x_, R, false);
 #endif
 #ifdef QWEN4_MODEL_TARGET
     const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
@@ -2669,7 +2730,7 @@ class Engine {
       G.a_in_wmma.Run(true, true);
     } else
     RunGroup(G.a_in, true, true);
-    loop_ab_delta_active_ = false;
+    gdn_ab_delta_ = nullptr;
     if (loop_active_passes_ > 0 && li < kLayers) {
       if (L.attn) {
         LoopLoraAddF32(x_, kHidden, q_, kQsaQWidth, loop_pass_, li, LoopTarget::kQsaQ, R);
@@ -2682,10 +2743,11 @@ class Engine {
           HIP_OK(hipMemsetAsync(loop_ab_delta_, 0, sizeof(float) * (size_t)R * (2 * kGdnHeads), 0));
           LoopLoraAddF32(x_, kHidden, loop_ab_delta_, 2 * kGdnHeads, loop_pass_, li, LoopTarget::kGdnA, R);
           LoopLoraAddF32(x_, kHidden, loop_ab_delta_ + kGdnHeads, 2 * kGdnHeads, loop_pass_, li, LoopTarget::kGdnB, R);
-          loop_ab_delta_active_ = true;
+          gdn_ab_delta_ = loop_ab_delta_;
         }
       }
     }
+    PeftApplyDecodeAttnIn(li, L.attn, R);
     Mark(L.attn ? "qsa_proj" : "gdn_proj");
     if (VerificationSpansActive()) VerificationAttentionCore(li,L,G);
     else
@@ -2694,7 +2756,7 @@ class Engine {
     } else {
       BatchAttentionCore(li, L, G, R);
     }
-    loop_ab_delta_active_ = false;
+    gdn_ab_delta_ = nullptr;
     Mark(L.attn ? "qsa_core" : "gdn_core");
 #ifdef QWEN4_MODEL_TARGET
     if (bf16_attn) {
@@ -2707,9 +2769,8 @@ class Engine {
                                     post_, R, true, true);
     } else
 #endif
-#ifdef QWEN4_MODEL_TARGET
     {
-      const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : G.a_out;
+      const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : OutGroup(li, G);
       if (!NumericsExact() && R > ring_rows::kRingChunkRows && R <= kPackedRows && ReadsFront(aout) &&
           aout.jobs.size() == 1 && VerifyWmmaOutSplitWidthSupported(aout.jobs[0].K) && aout.jobs[0].O % 128 == 0 &&
           aout.jobs[0].S >= 1 && (aout.jobs[0].I / 16) % (aout.jobs[0].S * kFrontTiles) == 0 && aout.jobs[0].epi != kEpiResidualFp16) {
@@ -2722,9 +2783,6 @@ class Engine {
         RunGroup(aout, false, true);
       }
     }
-#else
-    RunGroup(abl_attn && abl_request_ ? G.a_out_abl : OutGroup(li, G), false, true);
-#endif
     if (loop_active_passes_ > 0 && li < kLayers) {
       const LoopTarget out_t = L.attn ? LoopTarget::kQsaO : LoopTarget::kGdnOut;
       const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
@@ -2733,6 +2791,7 @@ class Engine {
         else LoopLoraAddF16Residual(G.a_out.jobs[0].xh, out_in, H_, kWide, loop_pass_, li, out_t, R);
       }
     }
+    PeftApplyDecodeAttnOut(li, L.attn, G.a_out.jobs[0].xh, abl_attn != nullptr, R);
     if (abl_attn) AblateWriteAttn(li, abl_attn, G.a_out.jobs[0].xh, H_, kWide, R);
     Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   }
@@ -2760,27 +2819,32 @@ class Engine {
     LaunchDense(L.moe.router, kExperts + 1, kHidden, x_, kHidden, rlog_, kExperts + 1, R);
     if (loop_active_passes_ > 0 && li < kLayers)
       LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
-    if (SplitMoe(li, L, G, R, sg_stage, stage)) return;
+    if (SplitMoe(li, L, G, R, sg_stage, stage)) return;  // a split refuses every LoRA
+    if (li < kLayers) PeftAddF32If(li, crucible::PeftLoraTarget::kMoeGate, x_, kHidden, rlog_, kExperts + 1, R);
+    const bool peft_sh_fast = li < kLayers && PeftUsesSharedFastPath(li);
     if (sg_stage) {
-      if (const float* ab = AblMlp(li)) {
-        MoeSgStage(L, G, R, true, AblMoeExt(li));
-        Mark("moe_gateup");
+      const float* ab = AblMlp(li);
+      const bool ab_ext = ab && AblMoeExt(li);
+      MoeSgStage(L, G, R, ab != nullptr, ab_ext, peft_sh_fast);
+      Mark("moe_gateup");
+      if (peft_sh_fast) PeftApplySharedDownFastDecode(li, G, R, true, ab != nullptr, ab_ext);
+      if (ab) {
         AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
         Mark("moe_combine");
-      } else {
-        MoeSgStage(L, G, R, false, false);
-        Mark("moe_gateup");
       }
       return;
     }
     if (stage) {
       const float* ab = AblMlp(li);
-      MoeStage(L, G, ab != nullptr, ab && AblMoeExt(li));
+      const bool ab_ext = ab && AblMoeExt(li);
+      MoeStage(L, G, ab != nullptr, ab_ext, peft_sh_fast);
       Mark("moe_gateup");
+      if (peft_sh_fast) PeftApplySharedDownFastDecode(li, G, R, false, ab != nullptr, ab_ext);
       if (ab) { AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R); Mark("moe_combine"); }
       return;
     }
-    const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
+    const bool sh_lora =
+        (loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li)) || NeedsPeftSharedFallback(li);
 #ifdef QWEN4_MODEL_TARGET
 #if !(CRUCIBLE_DEBUG_NONFINITE & 1)
     if (L.moe.is_fp8 && !route_dump_ && !ecount_ && !sh_lora && R == 1) {
@@ -2797,7 +2861,7 @@ class Engine {
     if (route_dump_ && li < kLayers) DumpRoutes(li, R);
     if (ecount_) CountExpertsKernel<<<1, 32>>>(sel_moe_, R, ecount_ + (li == kLayers ? 2 * (kPackedRows + 1) : 0),
                                                moe_top_k_);
-    if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, loop_sh_w_, R, moe_top_k_);
+    if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, SharedFallbackW(), R, moe_top_k_);
     MoeRows(li, L, G, R, sh_lora);
   }
 
@@ -2821,6 +2885,8 @@ class Engine {
       const int max_u = std::min(R * moe_top_k_, kExperts);
       qwen4::LaunchFp8MoeDecode(L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_,
                                 fp8_moe_mid_, fp8_moe_dn_, max_u, R);
+      const bool peft_sh_gu = li < kLayers && peft_lora_.HasSharedGateUp(li);
+      const bool peft_sh_dn = li < kLayers && peft_lora_.HasSharedDown(li);
       if (R > kMaxRows) {
         // Packed verify (R = 9..32): shared sg+su+sd then combine.
         if (L.moe.sg.huff.Valid() || L.moe.su.huff.Valid()) {
@@ -2828,16 +2894,16 @@ class Engine {
                                       kMoeInter, nullptr, R, false, false);
           qwen4::LaunchBf16LinearView(L.moe.su.bf16, L.moe.su.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_u_,
                                       kMoeInter, nullptr, R, false, false);
-          qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
-                                                                            (size_t)R * kMoeInter);
         } else {
           qwen4::LaunchBf16FusedProj2Split4(L.moe.sg.bf16, kMoeInter, fp8_sh_g_, L.moe.su.bf16, kMoeInter, fp8_sh_u_,
                                             x_, kHidden, R);
-          qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
-                                                                            (size_t)R * kMoeInter);
         }
+        if (peft_sh_gu) PeftApplyFp8SharedGu(li, x_, fp8_sh_g_, fp8_sh_u_, R);
+        qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
+                                                                          (size_t)R * kMoeInter);
         qwen4::LaunchBf16LinearView(L.moe.sd.bf16, L.moe.sd.huff, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_,
                                     kHidden, nullptr, R, false, false);
+        if (peft_sh_dn) PeftAddF32If(li, crucible::PeftLoraTarget::kShDown, fp8_sh_g_, kMoeInter, fp8_sh_dn_, kHidden, R);
         Mark("moe_gateup");
         if (const float* ab = AblMlp(li)) {
           if (!MoeOverrideActive())
@@ -2858,11 +2924,12 @@ class Engine {
         Mark("moe_combine");
         return;
       }
-      if (L.moe.sg.huff.Valid() || L.moe.su.huff.Valid()) {
+      if (L.moe.sg.huff.Valid() || L.moe.su.huff.Valid() || peft_sh_gu) {
         qwen4::LaunchBf16LinearView(L.moe.sg.bf16, L.moe.sg.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_g_, kMoeInter,
                                     nullptr, R, false, false);
         qwen4::LaunchBf16LinearView(L.moe.su.bf16, L.moe.su.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_u_, kMoeInter,
                                     nullptr, R, false, false);
+        if (peft_sh_gu) PeftApplyFp8SharedGu(li, x_, fp8_sh_g_, fp8_sh_u_, R);
         qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
                                                                           (size_t)R * kMoeInter);
       } else {
@@ -2870,18 +2937,23 @@ class Engine {
       }
       Mark("moe_gateup");
       if (const float* ab = AblMlp(li)) {
+        const bool ab_ext = AblMoeExt(li);
         qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
                                                  wts_, nullptr, abl_y_, kHidden, R, true,
-                                                 AblMoeExt(li) ? abl_ys_ : nullptr, nullptr, moe_top_k_);
+                                                 ab_ext ? abl_ys_ : nullptr, nullptr, moe_top_k_);
+        if (peft_sh_dn) PeftApplyFp8SharedDownDecode(li, fp8_sh_g_, true, ab_ext, R);
         AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
       } else {
         qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
                                                  wts_, post_, H_, kWide, R, false, nullptr, nullptr, moe_top_k_);
+        if (peft_sh_dn) PeftApplyFp8SharedDownDecode(li, fp8_sh_g_, false, false, R);
       }
       Mark("moe_combine");
       return;
     }
 #endif
+    const bool peft_sh_fast = !sh_lora && li < kLayers && PeftUsesSharedFastPath(li);
+    const bool xh_ready = MoeSgOn(G, R);
 #ifdef MODULAR_BUILD
     LaunchMoeRowsUniqueModular(sel_moe_, R, L.moe.d_experts, G.gu.d_jobs, G.dn.d_jobs, map_, mapj_, rowl_, moe_done_,
                                moe_top_k_);
@@ -2893,14 +2965,19 @@ class Engine {
     if (store_y || ab) {
       LaunchMoeRowsCombineModular(true, G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R, moe_top_k_);
       if (store_y) return;
-      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
+      const bool ab_ext = AblMoeExt(li);
+      if (sh_lora) RunSharedExpertFallbackDecode(li, G, R, abl_y_, kHidden, false, ab_ext ? abl_ys_ : nullptr);
+      else {
 #ifdef QWEN4_ABLATE_EXT_WRITE
-      if (AblMoeExt(li)) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R, moe_top_k_);
+        if (ab_ext) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R, moe_top_k_);
 #endif
+        if (peft_sh_fast) PeftApplySharedDownFastDecode(li, G, R, xh_ready, true, ab_ext);
+      }
       AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
     } else {
       LaunchMoeRowsCombineModular(false, G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R, moe_top_k_);
-      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, H_, kWide, true);
+      if (sh_lora) RunSharedExpertFallbackDecode(li, G, R, H_, kWide, true);
+      else if (peft_sh_fast) PeftApplySharedDownFastDecode(li, G, R, xh_ready, false, false);
     }
     Mark("moe_combine");
 #else
@@ -2924,17 +3001,22 @@ class Engine {
       else
         MoeRowsCombineDynKernel<true><<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R, moe_top_k_);
       if (store_y) return;
-      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
+      const bool ab_ext = AblMoeExt(li);
+      if (sh_lora) RunSharedExpertFallbackDecode(li, G, R, abl_y_, kHidden, false, ab_ext ? abl_ys_ : nullptr);
+      else {
 #ifdef QWEN4_ABLATE_EXT_WRITE
-      if (AblMoeExt(li)) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R, moe_top_k_);
+        if (ab_ext) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R, moe_top_k_);
 #endif
+        if (peft_sh_fast) PeftApplySharedDownFastDecode(li, G, R, xh_ready, true, ab_ext);
+      }
       AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
     } else {
       if (!MoeOverrideActive())
         MoeRowsCombineKernel<<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R);
       else
         MoeRowsCombineDynKernel<<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R, moe_top_k_);
-      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, H_, kWide, true);
+      if (sh_lora) RunSharedExpertFallbackDecode(li, G, R, H_, kWide, true);
+      else if (peft_sh_fast) PeftApplySharedDownFastDecode(li, G, R, xh_ready, false, false);
     }
     Mark("moe_combine");
 #endif
@@ -2950,7 +3032,7 @@ class Engine {
 #endif
     const auto& moe = li == kLayers ? m_.mtp.L.moe : m_.L[li].moe;
     const bool layer_fp8 = moe.is_fp8;
-    return G.moe_uniform_k && G.kr == G.kr_dn &&
+    return G.moe_uniform_k && G.kr == G.kr_dn && !NeedsPeftSharedFallback(li) &&
            MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
                               route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
                               loop_active_passes_ > 0, kDebugNonfinite, G.kr_dn, MoeOverrideActive());
@@ -2964,10 +3046,11 @@ class Engine {
            MoeSgModeSupportsWidths(moe_b128_, G.kr, G.kr_dn, G.ks);
   }
 
-  void MoeSgStage(const Layer& L, const LayerGroups& G, int R, bool ablate_store_y = false, bool ablate_ext = false) {
+  void MoeSgStage(const Layer& L, const LayerGroups& G, int R, bool ablate_store_y = false, bool ablate_ext = false,
+                  bool write_sh_wts = false) {
     const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, ablate_store_y ? nullptr : post_,
                            ablate_store_y ? abl_y_ : H_, moe_sg_ctl_, ablate_ext ? abl_ys_ : nullptr,
-                           ablate_ext ? wts_ : nullptr, moe_top_k_, moe_alpha_norm_ ? 1 : 0};
+                           (ablate_ext || write_sh_wts) ? wts_ : nullptr, moe_top_k_, moe_alpha_norm_ ? 1 : 0};
 #ifdef MODULAR_BUILD
     LaunchMoeSgStageModeModular(R, moe_b128_, G.kr, G.ks, a);
 #else
@@ -2995,13 +3078,15 @@ class Engine {
     return false;  // the probes sit in MoeRouteKernel
 #endif
     const bool layer_fp8 = li == kLayers ? m_.mtp.L.moe.is_fp8 : m_.L[li].moe.is_fp8;
-    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ && loop_active_passes_ == 0;
+    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ && loop_active_passes_ == 0 &&
+           !NeedsPeftSharedFallback(li);
   }
 
-  void MoeStage(const Layer& L, const LayerGroups& G, bool ablate_store_y = false, bool ablate_ext = false) {
+  void MoeStage(const Layer& L, const LayerGroups& G, bool ablate_store_y = false, bool ablate_ext = false,
+                bool write_sh_wts = false) {
     const MoeStageArgs a{G.gu.d_jobs, G.d_gu8, G.n_gu8, G.dn.d_jobs, G.dn.d_items, G.dn.nitems, rlog_, L.moe.d_experts,
                          ablate_store_y ? nullptr : post_, ablate_store_y ? abl_y_ : H_, moe_sync_,
-                         ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr};
+                         ablate_ext ? abl_ys_ : nullptr, (ablate_ext || write_sh_wts) ? wts_ : nullptr};
     const int grid = G.n_gu8 + G.dn.nitems;
 #ifdef MODULAR_BUILD
     LaunchMoeStageModular(G.kr, grid, MoeFusedLds(1, 0, G.gu.lds, G.dn.lds), a);
@@ -3189,6 +3274,8 @@ class Engine {
       head_screen_ = std::make_unique<crucible::HeadScreenWeights>(
           m_.head.tiles, m_.head.suh, m_.head.svh, m_.head.I, m_.head.O, m_.head.K, m_.head.front_s, confidence_ != nullptr);
       head_screen_ws_.Init(m_.head.I, m_.head.O);
+    } catch (const crucible::FatalError&) {
+      throw;  // A C ABI call: the device failed, so the caller must poison the session.
     } catch (const std::exception& e) {
       head_screen_.reset();
       head_screen_ws_.Release();
@@ -3208,8 +3295,9 @@ class Engine {
                           hipMemcpyDeviceToDevice, 0));
     if (P.head_wmma.fused) P.head_wmma.Run(true, true);
     else RunGroup(P.head, true, true);
-    if (lm_head_lora_.dev.Valid())
-      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
+    if (const auto* lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead))
+      crucible::LaunchPeftLoraAddF32(*lm_lora, x_, kHidden, logits_, kVocab, peft_lora_.Mid(), R,
+                                     crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
     head_screen_ws_.active = false;
   }
 
@@ -3221,8 +3309,9 @@ class Engine {
     HcRead(mixer, R, false);
     Mark("hc_mix");
     auto* scores = confidence_ && !draft ? confidence_->Begin(R) : nullptr;
+    const crucible::PeftLoraDev* const lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead);
     const bool use_screen = !draft && head_screen_ != nullptr && !m_.head.IsBf16() &&
-                            !lm_head_lora_.dev.Valid() && R >= 1 && R <= crucible::kHeadScreenMaxRows &&
+                            !lm_lora && R >= 1 && R <= crucible::kHeadScreenMaxRows &&
                             head_screen_hint_ != crucible::HeadScreenHint::kExact;
     if (use_screen) {
       // Stop the static-weight lookahead before streaming the 2-bit screen table so it does not prefetch full lm_head.
@@ -3241,8 +3330,9 @@ class Engine {
         P.head_wmma.Run(true, true);
       else
       RunGroup(P.head, true, true);
-      if (lm_head_lora_.dev.Valid())
-        crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
+      if (lm_lora)
+        crucible::LaunchPeftLoraAddF32(*lm_lora, x_, kHidden, logits_, kVocab, peft_lora_.Mid(), R,
+                                       crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
       LaunchHeadArgmax(logits_, R, ids_, partial_, scores);
     }
     Mark("head");
@@ -3269,7 +3359,7 @@ class Engine {
   // True when an EXL3 dense group in wide verify fits the fused packed WMMA path:
   // Qwen4 uses R > 16 (RM=2); Flash-Next uses R > 8 (RM=1 for R=9..16, RM=2 for R=17..32).
   static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
-    constexpr int kMinWmmaRows = ring_rows::kRingChunkRows;
+    constexpr int kMinWmmaRows = VerifyWmmaMinRows(ring_rows::kRingChunkRows);
     if (NumericsExact() || jobs.empty() || jobs[0].R <= kMinWmmaRows) return false;
     std::vector<int> widths;
     widths.reserve(jobs.size());
@@ -3357,13 +3447,10 @@ class Engine {
       std::fprintf(stderr, "ablated output plan does not share the stock plan's input\n");
       std::exit(2);
     }
-    if (loop_loaded_ && li < kLayers && li >= loop_cfg_.core_start &&
-        li < loop_cfg_.core_end + loop_cfg_.coda_lora_layers) {
-      Build(G.sh_gu,
-            {Job(L.moe.sg, loop_sh_x_, kHidden, loop_sh_g_, kMoeInter, kEpiStore, nullptr, N),
-             Job(L.moe.su, loop_sh_x_, kHidden, loop_sh_u_, kMoeInter, kEpiStore, nullptr, N)},
-            N, true);
-      Build(G.sh_dn, {Job(L.moe.sd, loop_sh_mid_, kMoeInter, loop_sh_y_, kHidden, kEpiStore, nullptr, N)}, N, true);
+    if ((loop_loaded_ && li < kLayers && li >= loop_cfg_.core_start &&
+         li < loop_cfg_.core_end + loop_cfg_.coda_lora_layers) ||
+        NeedsPeftSharedFallback(li)) {
+      BuildSharedFallbackGroups(G, L, N);
     }
     // Unique-expert jobs [0, R*kTopK), then the shared expert in chunks of
     // kMaxRows rows (moe_chunk_map.h). Routed slots start on expert 0;
@@ -3916,6 +4003,12 @@ class Engine {
                    int R, bool x_in_xh = false) {
     if (DenseUsesBulkPrefill(in_prefill_, R)) {
       if (I != kHidden || ldx != kHidden) std::abort();
+#ifndef QWEN4_MODEL_TARGET
+      if (!x_in_xh && O == kPleKvWidth && PrefillPleHalfStride(kHidden, R) != kHidden) {
+        LaunchPaddedPle(W, x, xh_, y, ldy, R);
+        return;
+      }
+#endif
       if (!x_in_xh) LaunchPrefillPack(x, xh_, nullptr, R * kHidden);
       // Measured (bench/prefill_dense.hip, us at R4096 / R1024): a/b O=96
       // tile 116 / 32, big 98 / 51; router O=513 big 557 / 113, fast 410 /
@@ -4187,25 +4280,6 @@ class Engine {
     }
   }
 
-  // R rows of stride ldh as one tight device block: H itself, or a copy in the debug staging buffer.
-  const float* TightRows(const float* H, int ldh, int R, bool h_fp16 = false) {
-    if (ldh == kWide && !h_fp16) return H;
-    const size_t floats = (size_t)R * kWide;
-    if (dump_pack_floats_ < floats) {
-      if (dump_pack_) HIP_OK(hipFree(dump_pack_));
-      HIP_OK(hipMalloc(&dump_pack_, floats * sizeof(float)));
-      dump_pack_floats_ = floats;
-    }
-    if (h_fp16) {
-      Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, R), 256>>>(
-          reinterpret_cast<const uint16_t*>(H), ldh, dump_pack_, kWide, R);
-      return dump_pack_;
-    }
-    HIP_OK(hipMemcpy2D(dump_pack_,kWide*sizeof(float),H,ldh*sizeof(float),
-                       kWide*sizeof(float),R,hipMemcpyDeviceToDevice));
-    return dump_pack_;
-  }
-
   void Dump(const std::string& dir, int idx, int R, const float* H = nullptr, int ldh = kWide, bool h_fp16 = false) {
 #if CRUCIBLE_DEBUG_NONFINITE & 13
     DebugAfterLayer(idx, R, const_cast<float*>(H ? H : H_), ldh);
@@ -4226,31 +4300,9 @@ class Engine {
                  h.data() + (size_t)r * kWide, kWide);
   }
 
-  void Mark(const char* name) {
-#ifdef CRUCIBLE_QSA_TRACE
-    StageTrace(name);
-#endif
-    if (!prof_) return;
-    hipEvent_t e;
-    HIP_OK(hipEventCreate(&e));
-    HIP_OK(hipEventRecord(e, 0));
-    marks_.push_back({e, profile_scope_ + name});
-  }
-  void Collect() {
-    if (!prof_ || marks_.empty()) return;
-    HIP_OK(hipEventSynchronize(marks_.back().first));
-    for (size_t i = 1; i < marks_.size(); ++i) {
-      float ms;
-      HIP_OK(hipEventElapsedTime(&ms, marks_[i - 1].first, marks_[i].first));
-      ptime_[marks_[i].second] += ms;
-    }
-    for (auto& m : marks_) HIP_OK(hipEventDestroy(m.first));
-    marks_.clear();
-  }
-
   // CRUCIBLE_ROUTE_DUMP=FILE (analysis only; it synchronizes): appends one record per trunk MoE call:
   // int32 layer, int32 R, then R x kTopK int32 expert IDs.
-  FILE* route_dump_ = crucible::SwitchText("CRUCIBLE_ROUTE_DUMP") ? std::fopen(crucible::SwitchText("CRUCIBLE_ROUTE_DUMP"), "ab") : nullptr;
+  FILE* route_dump_ = nullptr;
   void DumpRoutes(int li, int R) {
     std::vector<int> ids(size_t(R) * moe_top_k_);
     HIP_OK(hipMemcpy(ids.data(), sel_moe_, ids.size() * sizeof(int), hipMemcpyDeviceToHost));
@@ -4299,6 +4351,7 @@ class Engine {
   std::unique_ptr<DraftQuantHead> draft_q_;
   Lin draft_head_;
   __half* draft_dense_ = nullptr;
+  int* draft_dense_blocks_ = nullptr;
   int draft_size_ = 0;
   Group draft_group_;
   DraftChoice* choice_ = nullptr;
@@ -4317,6 +4370,12 @@ class Engine {
   void FreePrefillPlans(bool oldest_only);
   void PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only = false,
                     int first = 0);
+#ifdef QWEN4_MODEL_TARGET
+  void CaptureDFlashTapSink(int target_layer, const void* X, int R, bool x_fp16) const;
+  void CapturePrefillMixedTap(int li, int R, bool half_x);
+#endif
+  void LaunchPrefillMoeCombineStep(bool half_pd, bool ablated, bool h_fp16, int R, const PrefillMoe& a, float* H,
+                                   int ldh);
   void PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x);
   using Owner = Engine;  // for the scopes in the next fragment
 #include "runtime/split_members.inc"
@@ -4343,6 +4402,7 @@ class Engine {
   PinnedBuffer<int, kPackedRows> host_ids_;
   bool prof_ = false, warming_ = false;
   std::vector<DeviceSpan> buffers_;
+  std::vector<void*> owned_allocs_;
   std::vector<std::pair<hipEvent_t, std::string>> marks_;
   std::map<std::string, double> ptime_;
   Model m_;
@@ -4362,6 +4422,9 @@ class Engine {
   // x4-tail: the spec of the next Prefill call, and the cut of the running call with its copies done.
   crucible::PrefillJoinSpec pf_join_{}, pf_cut_{};
   bool pf_join_set_ = false;
+  crucible::ScopedFixedSlab paged_cut_;  // PagedCutCopies: the state at a cut, from the launch to its SavePagedCut
+  const SequenceState* paged_cut_owner_ = nullptr;
+  size_t paged_cut_pos_ = 0;
   std::vector<char> pf_cut_done_;
   size_t xh_capacity_, partial_capacity_, partial_plan_floats_ = 0;  // floats; the plan size is the old partial size
   // Budget: 1 GiB and 16 entries, or one oversized custom plan. Keyed by {rows, h_fp16} so
@@ -4434,10 +4497,8 @@ class Engine {
   bool last_prefill_h_fp16_ = false;
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
-  bool CanUseFp16PrefillH(int R, bool pass_ablated) const {
-    return pf_h_fp16_ && crucible::PrefillFp16ResidualAllowed(abl_y_ != nullptr, abl_request_, pass_ablated) &&
-           R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
-  }
+  bool CanUseFp16PrefillH(int R, bool pass_ablated) const;
+  bool AblateFp16Sites() const;
   bool UseFp16PrefillH(int R) const {
     return pf_pass_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
   }
@@ -4497,8 +4558,9 @@ class Engine {
   // CRUCIBLE_GDN_VERIFY (gdn_verify_switch.h): resolved here so a bad value stops the engine at start, not at the first
   // GDN launch. The launch paths read the same value through GdnVerifyOn.
   [[maybe_unused]] const int gdn_verify_ = GdnVerifyMinRows();
-  // CRUCIBLE_GDN_STATE_BF16 (layers/gdn_state_bf16.h): BF16 recurrent state storage (100% FP32 arithmetic;
-  // default on for Qwen4 in numerics B, opt-in on Flash-Next, off under CRUCIBLE_EXACT=1).
+  std::unordered_map<const SequenceState*, int> gdn_deferred_;
+  // CRUCIBLE_GDN_STATE_BF16=auto selects BF16 state on Qwen4 and Flash-Next in numerics B.
+  // CRUCIBLE_EXACT=1 or CRUCIBLE_PERSISTENT_GDN=1 keeps auto on FP32.
   const bool gdn_state_bf16_ = [this] {
     const bool on = GdnStateBf16On(use_pgdn_);
     if (on && use_pgdn_) {
@@ -4531,9 +4593,7 @@ class Engine {
   bool hc_mix_hi_ = false;
   HcWScratch hcw_{};
   unsigned hcw_epoch_ = 0;
-#ifdef QWEN4_MODEL_TARGET
   GdnSplitScratch gdn_split_{};
-#endif
   float *H_, *x_, *dots_, *ss_, *post_, *qkv_, *z_, *q_, *k_, *v_, *idx_, *rlog_, *wts_;
   // CRUCIBLE_ABLATE: per layer [a; b] (or Rank-2 [a0; b0; a1; b1]) on the device, or null; y scratch [rows][kHidden].
   std::array<const float*, kLayers> abl_attn_{}, abl_mlp_{};
@@ -4546,6 +4606,7 @@ class Engine {
   int abl_rows_ = 0;
   // CRUCIBLE_ABLATE_MODE=request: the mode of each stream's request, and the rows of the current pass.
   bool abl_request_ = false;
+  bool abl_fp16_ = false;  // ablated bulk prefill passes keep the fp16 residual stream (InitPrefill)
   std::vector<uint8_t> stream_ablate_;
   AblPassRows abl_now_;
   std::vector<AddonSet> stream_addons_;
@@ -4581,7 +4642,6 @@ class Engine {
   std::vector<uint8_t> stream_loop_;
   int loop_active_passes_ = 0;
   int loop_pass_ = 0;
-  bool loop_ab_delta_active_ = false;
   float *loop_anchor_ = nullptr, *loop_mprev_ = nullptr, *loop_mref_ = nullptr;
   float *loop_ws_ns_ = nullptr, *loop_ws_na_ = nullptr, *loop_ws_rms_ = nullptr;
   float *loop_tmp_ = nullptr, *loop_ab_delta_ = nullptr;
@@ -4607,41 +4667,6 @@ class Engine {
     return uint64_t(loop_pool_banks_) *
            crucible::LoopBankBytes(LoopBankContext(context), compact_state_, SequenceState::PendBytes(),
                                    loop_cfg_.core_start, loop_cfg_.core_end, qsa_pool_bf16_, qsa_kv_layout_);
-  }
-  std::vector<DeviceSpan> EnsureLoopBankPool() {
-    std::vector<DeviceSpan> added;
-    if (!loop_loaded_ || loop_pool_banks_ <= 0 || !loop_banks_.empty()) return added;
-    const int bctx = LoopBankContext();
-    const auto kv_desc = KvqLayoutDesc(qsa_kv_layout_);
-    loop_banks_.reserve(size_t(loop_pool_banks_));
-    for (int b = 0; b < loop_pool_banks_; ++b) {
-      LoopPassBankStorage bank;
-      bank.bank_ctx = bctx;
-      for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l) {
-        if (IsQsa(l)) {
-          QsaCache c{};
-          c.k = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.k_pos_bytes));
-          c.v = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.v_pos_bytes));
-          c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
-          c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
-          c.ik_pool = reinterpret_cast<QsaPoolElem*>(crucible::Zeros<uint8_t>(QsaPoolBytes(bctx, qsa_pool_bf16_)));
-          c.pool_bf16 = qsa_pool_bf16_;
-          c.kv_layout = qsa_kv_layout_;
-          bank.qsa.push_back(c);
-        } else {
-          LoopPassBankStorage::GdnBuffers g{};
-          g.state = crucible::Zeros<float>(kGdnStateBytes / sizeof(float));
-          g.hist = crucible::Zeros<float>(kGdnHistBytes / sizeof(float));
-          g.pend = crucible::Zeros<float>(SequenceState::PendBytes() / sizeof(float));
-          bank.gdn.push_back(g);
-        }
-      }
-      const auto spans = bank.Spans();
-      added.insert(added.end(), spans.begin(), spans.end());
-      buffers_.insert(buffers_.end(), spans.begin(), spans.end());
-      loop_banks_.push_back(std::move(bank));
-    }
-    return added;
   }
   int StateLayer(int li) const {
     return (li < kLayers && loop_pass_ > 0) ? LoopStateLayer(li, loop_pass_, loop_cfg_.core_start, loop_cfg_.core_end) : li;
@@ -4898,49 +4923,6 @@ class Engine {
     }
   }
 
-  void LoopRunSharedExpertDecode(int pass, int li, const LayerGroups& G, int R, float* dst, int ldd, bool to_hc) {
-    HIP_OK(hipMemcpyAsync(loop_sh_x_, x_, sizeof(float) * (size_t)R * kHidden, hipMemcpyDeviceToDevice, 0));
-    RunGroup(G.sh_gu, true, true);
-    LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_g_, kMoeInter, pass, li, LoopTarget::kShGate, R);
-    LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_u_, kMoeInter, pass, li, LoopTarget::kShUp, R);
-    LoopSharedSiluMulKernel<<<(R * kMoeInter + 255) / 256, 256>>>(loop_sh_g_, loop_sh_u_, loop_sh_mid_, R * kMoeInter);
-    RunGroup(G.sh_dn, true, true);
-    LoopLoraAddF32(loop_sh_mid_, kMoeInter, loop_sh_y_, kHidden, pass, li, LoopTarget::kShDown, R);
-    LoopSharedWriteKernel<<<dim3((kHidden + 255) / 256, (unsigned)R), 256>>>(loop_sh_y_, loop_sh_w_, post_, dst, ldd,
-                                                                             to_hc);
-  }
-
-  void LoopRunSharedExpertPrefill(int pass, int li, const PrefillLayer& P, int R, float* dst, int ldd, bool to_hc,
-                                  bool bulk_ok) {
-    if (bulk_ok && P.sh_gu.count > 0 && P.sh_dn.count > 0) {
-      const auto lin = [&](const char* n) { Mark(n); };
-      // Stage attention buffers qkv_, z_, kv_ are dead after PrefillMoeCombineKernel and disjoint from partial_/wcopy_/xh_.
-      P.sh_gu.Run(true, true, lin);
-      LoopLoraAddF32(x_, kHidden, qkv_, kMoeInter, pass, li, LoopTarget::kShGate, R);
-      LoopLoraAddF32(x_, kHidden, z_, kMoeInter, pass, li, LoopTarget::kShUp, R);
-      LoopSharedSiluMulKernel<<<(R * kMoeInter + 255) / 256, 256>>>(qkv_, z_, kv_, R * kMoeInter);
-      P.sh_dn.Run(true, true, lin);
-      LoopLoraAddF32(kv_, kMoeInter, qkv_, kHidden, pass, li, LoopTarget::kShDown, R);
-      LoopSharedWriteKernel<<<dim3((kHidden + 255) / 256, (unsigned)R), 256>>>(qkv_, loop_sh_w_, post_, dst, ldd, to_hc);
-      return;
-    }
-    for (int r0 = 0; r0 < R; r0 += kMaxRows) {
-      const int nr = std::min(kMaxRows, R - r0);
-      const LayerGroups& G = PlansFor(nr).L[li];
-      HIP_OK(hipMemcpyAsync(loop_sh_x_, x_ + (size_t)r0 * kHidden, sizeof(float) * (size_t)nr * kHidden,
-                            hipMemcpyDeviceToDevice, 0));
-      RunGroup(G.sh_gu, true, true);
-      LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_g_, kMoeInter, pass, li, LoopTarget::kShGate, nr);
-      LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_u_, kMoeInter, pass, li, LoopTarget::kShUp, nr);
-      LoopSharedSiluMulKernel<<<(nr * kMoeInter + 255) / 256, 256>>>(loop_sh_g_, loop_sh_u_, loop_sh_mid_,
-                                                                     nr * kMoeInter);
-      RunGroup(G.sh_dn, true, true);
-      LoopLoraAddF32(loop_sh_mid_, kMoeInter, loop_sh_y_, kHidden, pass, li, LoopTarget::kShDown, nr);
-      LoopSharedWriteKernel<<<dim3((kHidden + 255) / 256, (unsigned)nr), 256>>>(
-          loop_sh_y_, loop_sh_w_ + r0, post_ + (size_t)r0 * kStreams, dst + (size_t)r0 * (size_t)ldd, ldd, to_hc);
-    }
-  }
-
   template <class Pre, class Body, class After>
   void RunActiveTrunk(int R, float* H, int ldh, Pre&& pre, Body&& body, After&& after) {
     if (loop_active_passes_ <= 0) {
@@ -5004,6 +4986,8 @@ class Engine {
   std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
   qwen4::DFlashGraphRuntime draft_graph_;
   int prefill_draft_skip_ = 0;
+  float* dflash_tap_sink_ = nullptr;
+  int dflash_tap_cap_ = 0, dflash_tap_skip_ = 0;
 #endif
   float* hc_huff_inv_ = nullptr;
   float* hc_huff_t_ = nullptr;
@@ -5015,52 +4999,10 @@ class Engine {
   int ple_host_count_ = 0;
   std::chrono::steady_clock::time_point ple_gather_start_;
   const bool ple_trace_ = crucible::SwitchText("CRUCIBLE_PLE_TRACE") != nullptr;
-  struct LmHeadLoraGpuStorage {
-    crucible::LmHeadLoraDev dev;
-    float* a = nullptr;
-    uint16_t* b_bf16_t = nullptr;
-    float* b_f32_t = nullptr;
-    float* mid = nullptr;
-    std::string sha256;
-
-    ~LmHeadLoraGpuStorage() { Free(); }
-    void Free() {
-      if (a) { HIP_OK_CLEANUP(hipFree(a)); a = nullptr; }
-      if (b_bf16_t) { HIP_OK_CLEANUP(hipFree(b_bf16_t)); b_bf16_t = nullptr; }
-      if (b_f32_t) { HIP_OK_CLEANUP(hipFree(b_f32_t)); b_f32_t = nullptr; }
-      if (mid) { HIP_OK_CLEANUP(hipFree(mid)); mid = nullptr; }
-      dev = {};
-      sha256.clear();
-    }
-    void Load(const crucible::LmHeadLoraHost& host) {
-      Free();
-      if (!host.Valid()) return;
-      HIP_OK(hipMalloc(&a, host.a.size() * sizeof(float)));
-      HIP_OK(hipMemcpy(a, host.a.data(), host.a.size() * sizeof(float), hipMemcpyHostToDevice));
-      if (host.b_is_bf16) {
-        HIP_OK(hipMalloc(&b_bf16_t, host.b_bf16_t.size() * sizeof(uint16_t)));
-        HIP_OK(hipMemcpy(b_bf16_t, host.b_bf16_t.data(), host.b_bf16_t.size() * sizeof(uint16_t),
-                         hipMemcpyHostToDevice));
-      } else {
-        HIP_OK(hipMalloc(&b_f32_t, host.b_f32_t.size() * sizeof(float)));
-        HIP_OK(hipMemcpy(b_f32_t, host.b_f32_t.data(), host.b_f32_t.size() * sizeof(float),
-                         hipMemcpyHostToDevice));
-      }
-      HIP_OK(hipMalloc(&mid, static_cast<size_t>(kPackedRows) * static_cast<size_t>(host.cfg.r) * sizeof(float)));
-      dev.a = a;
-      dev.b_bf16_t = b_bf16_t;
-      dev.b_f32_t = b_f32_t;
-      dev.hidden = host.hidden;
-      dev.vocab = host.vocab;
-      dev.rank = host.cfg.r;
-      dev.scale = host.cfg.scale;
-      sha256 = host.sha256;
-    }
-  };
-  LmHeadLoraGpuStorage lm_head_lora_;
 };
 
 #include "runtime/prefill_engine.inc"
+#include "runtime/paged_slot_state.inc"
 
 #include "runtime/split_engine.inc"
 

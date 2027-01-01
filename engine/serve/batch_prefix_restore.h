@@ -35,18 +35,19 @@ crucible::BatchRestore BatchPrefixCacheT<E>::Restore(const crucible::ServeReques
     miss.diag.miss = "too_short";
     return miss;
   }
-  const auto key = Key(r, r.ids);
-  if (disk_) read_queue_.Opened(key);
+  std::vector<int> storage;
+  const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
+  if (disk_) read_queue_.Opened(key, r.tenant);
   if (r.cache_control != "auto") {
     // The client asked for no cache (`cache_control` bypass or guard); the read-ahead queue still notes the open.
-    crucible::BatchRestore skipped = MissedReadAhead(key, 0);
+    crucible::BatchRestore skipped = MissedReadAhead(key, r.tenant, 0);
     skipped.tier = crucible::BatchCacheTier::Host;
     skipped.diag.miss = "bypass";
     return skipped;
   }
   std::shared_ptr<const Entry> entry;
   const crucible::BatchRestore restored = Lookup(r, key, entry);
-  MissedReadAhead(key, restored.tokens);
+  MissedReadAhead(key, r.tenant, restored.tokens);
   // A replay miss by the prompt's own tokens: counts only, so the line is safe on user traffic.
   if (session_replay_)
     if (const auto missed = cache_.MissedTail(key, Policy(r.tenant), entry.get()))
@@ -54,9 +55,9 @@ crucible::BatchRestore BatchPrefixCacheT<E>::Restore(const crucible::ServeReques
   return restored;
 }
 
-// `key`: the prompt's cache key, Key(r, r.ids).
+// `key`: the prompt's cache key (BatchPromptKey).
 template <class E>
-crucible::BatchRestore BatchPrefixCacheT<E>::Lookup(const crucible::ServeRequest& r, const std::vector<int>& key,
+crucible::BatchRestore BatchPrefixCacheT<E>::Lookup(const crucible::ServeRequest& r, std::span<const int> key,
                                                     std::shared_ptr<const Entry>& entry) {
   // A disk state that a stage step read, when it is longer than the host cache's state. The device copy is the
   // same as a host restore: the bytes are the bytes that Save wrote.
@@ -78,7 +79,8 @@ crucible::BatchRestore BatchPrefixCacheT<E>::Lookup(const crucible::ServeRequest
       const auto& meta = ready.meta;
       std::fprintf(stderr, "state_disk restore tokens=%zu tail=%d bytes=%llu seconds=%.6f tag=%llu request=%llu\n",
                    meta.key.size(), int(!meta.resume.prompt_only), static_cast<unsigned long long>(meta.payload),
-                   crucible::GenerationNow() - start, static_cast<unsigned long long>(read_queue_.Restored(meta.key)),
+                   crucible::GenerationNow() - start,
+                   static_cast<unsigned long long>(read_queue_.Restored(meta.key, r.tenant)),
                    static_cast<unsigned long long>(request_));
       counters_.Count(crucible::BatchCacheTier::Disk, meta.key.size());
       crucible::BatchRestore hit = meta.resume.prompt_only
@@ -131,7 +133,8 @@ crucible::BatchRestore BatchPrefixCacheT<E>::Lookup(const crucible::ServeRequest
 // (or the same tokens with other pending rows); otherwise the slot state is the state a restore would write.
 template <class E>
 crucible::BatchRestore BatchPrefixCacheT<E>::Resume(const crucible::ServeRequest& r, crucible::BatchResident resident) {
-  const auto key = Key(r, r.ids);
+  std::vector<int> storage;
+  const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
   if (const auto tail = cache_.FindTail(key, Policy(r.tenant))) {
     const auto& snapshot = *tail->snapshot;
     if (crucible::HostTailFirst(snapshot.hist.size(), snapshot.resume.replay, resident)) {

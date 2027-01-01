@@ -11,17 +11,22 @@ use std::sync::Mutex;
 mod api_contracts;
 mod choices;
 mod client_history;
+mod cut_connection;
 mod drifted_calls;
 mod guard_torture;
 mod held;
 mod jobs;
 mod lenient_calls;
+mod lora;
 mod models;
 mod muse_vision;
 mod native_calls;
 mod native_close;
 mod pd;
+mod prefill_wait;
 mod requests;
+mod sec_framing_ratelimit;
+mod sec_json_body_limit;
 mod second_thought;
 mod thinking_loop_guard;
 mod tool_loop_guard;
@@ -48,6 +53,10 @@ struct Trace {
     times: Vec<f64>,
     logs: Vec<String>,
     submissions: Vec<(Vec<i64>, String)>,
+    /// The next end_headers fails after the status line.
+    cut_headers: bool,
+    /// The client closed its side.
+    left: bool,
 }
 
 impl Trace {
@@ -95,7 +104,10 @@ impl Conn for MemoryConn {
         }
     }
     fn end_headers(&mut self) -> Res<()> {
-        Ok(())
+        match std::mem::take(&mut self.record.0.lock().unwrap().cut_headers) {
+            true => Err(Fail::Gone("TimeoutError")),
+            false => Ok(()),
+        }
     }
     fn write(&mut self, bytes: &[u8]) -> Res<()> {
         let mut trace = self.record.0.lock().unwrap();
@@ -104,7 +116,7 @@ impl Conn for MemoryConn {
         Ok(())
     }
     fn client_gone(&mut self) -> bool {
-        false
+        self.record.0.lock().unwrap().left
     }
     fn read_body(&mut self, n: usize) -> Res<Vec<u8>> {
         assert_eq!(n, self.body.len());
@@ -137,7 +149,8 @@ impl Tokenizer for Script {
         Ok(self.pieces[token as usize] == EOS)
     }
     fn has(&self, name: &str) -> bool {
-        self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id")
+        (self.family == "breakpoints" && name == "cache_breakpoint_tokens")
+            || (self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id"))
     }
     fn think_end_id(&self) -> Value {
         if self.family.starts_with("phase_") {
@@ -172,7 +185,7 @@ impl Tokenizer for Script {
         unreachable!()
     }
     fn render_chat(&self, req: &Request) -> Res<String> {
-        let tools = req.render_tools.as_ref().unwrap_or(&req.tools);
+        let tools = req.render_tools.as_deref().unwrap_or(&req.tools);
         let (messages, tools) =
             qwen4::prepare_chat_inputs(&req.messages, &Value::List(tools.clone()), &req.tool_choice).unwrap();
         Ok(qwen4::Qwen4ChatEncoder::default().render_string(&messages, &tools, &Default::default()).unwrap())
@@ -204,6 +217,9 @@ impl Job for Events {
 }
 
 impl Backend for Script {
+    fn model_vocab(&self) -> Res<i64> {
+        Ok(if self.family == "small_vocab" { 129_280 } else { crate::traits::LEGACY_VOCAB })
+    }
     fn constraint_ready(&self) -> bool {
         self.family == "structured"
     }
@@ -322,28 +338,106 @@ fn serve_pair(
 ) -> Trace {
     {
         let service = Service::new(backend, tokenizer, opt, None, None, record.clone());
-        let raw = pyjson::dumps(body).into_bytes();
-        let incoming = Incoming {
-            command: if body.is_null() { "GET" } else { "POST" }.into(),
-            path: path.into(),
-            headers: Some(Headers::new(vec![
-                ("Content-Type".into(), "application/json".into()),
-                ("Content-Length".into(), raw.len().to_string()),
-            ])),
-        };
-        let wire = Wire {
-            conn: Box::new(MemoryConn { record: record.clone(), body: raw }),
-            response_started: false,
-            close_connection: false,
-            last_write: 0.0,
-            jobs: vec![],
-            client_request_id: None,
-            log: record.clone(),
-            canary: false,
-        };
-        Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        dispatch(&service, &record, path, body);
     }
     Arc::into_inner(record).unwrap().0.into_inner().unwrap()
+}
+
+fn dispatch(service: &Service, record: &Arc<Recorder>, path: &str, body: &Value) {
+    let raw = pyjson::dumps(body).into_bytes();
+    let incoming = Incoming {
+        command: if body.is_null() { "GET" } else { "POST" }.into(),
+        path: path.into(),
+        headers: Some(Headers::new(vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), raw.len().to_string()),
+        ])),
+    };
+    let wire = Wire {
+        conn: Box::new(MemoryConn { record: record.clone(), body: raw }),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: record.clone(),
+        canary: false,
+    };
+    Handler::new(service, wire, incoming).dispatch_raising().unwrap();
+}
+
+#[test]
+fn r1_dct3_guard_marks_replaced_end_of_turn_tokens_as_forced() {
+    use crate::draft_capture::{spool_header, DraftCapture};
+    use jobs::{turn, Jobs};
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("crucible-guard-dct3-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let cap = Arc::new(DraftCapture::with_clock(dir.clone(), "tokens", 4096, false, Arc::new(|| 0.0)).unwrap());
+    let record = Arc::new(Recorder::default());
+    let turns = [turn(&["Plan.", EOS], "stop"), turn(&["</think>", "OK", EOS], "stop")];
+    let jobs = Arc::new(Jobs::new("qwen4", &turns, &[], false, Default::default()).with_think_end("</think>"));
+    let service = Service::new(jobs.clone(), jobs, ServiceOptions::default(), None, Some(cap.clone()), record.clone());
+    let body = json(r#"{"messages":[{"role":"user","content":"Go"}],"enable_thinking":true,"max_tokens":100}"#);
+    dispatch(&service, &record, CHAT, &body);
+    cap.close().unwrap();
+    let data = std::fs::read(dir.join("draft-tokens-1970-01-01.bin")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let trace = record.0.lock().unwrap();
+    assert_eq!(trace.status, [200]);
+    let reply = json(&trace.writes.concat());
+    let details = reply.get("usage").unwrap().get("completion_tokens_details").unwrap();
+    assert!(matches!(details.get("end_of_turn_kept"), Some(Value::Int(1))));
+    assert_ne!(data[spool_header().len() + 22] & (1 << 3), 0);
+}
+
+#[test]
+fn dct3_handler_records_engine_vocabulary_and_final_reason_for_stream_and_choices() {
+    use crate::draft_capture::{canary::canary_bytes, DraftCapture};
+    use jobs::{turn, Jobs};
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("crucible-handler-dct3-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let cap = Arc::new(DraftCapture::with_clock(dir.clone(), "tokens", 4096, false, Arc::new(|| 0.0)).unwrap());
+    let record = Arc::new(Recorder::default());
+    let engine = Arc::new(Script {
+        record: record.clone(),
+        pieces: vec!["out".into()],
+        family: "small_vocab",
+        empty_polls: 0,
+        mask: 0,
+    });
+    let service = Service::new(engine.clone(), engine, ServiceOptions::default(), None, Some(cap.clone()), record.clone());
+    dispatch(&service, &record, "/v1/completions", &json(r#"{"prompt":"a","stream":true,"spec":0}"#));
+    let spool = dir.join("draft-tokens-1970-01-01.bin");
+    let data = std::fs::read(&spool).unwrap();
+    let body = &data[4 + canary_bytes().len()..];
+    assert_eq!(body.len(), 56 + 2 * 5);
+    assert_ne!(&body[..16], &[0; 16]);
+    assert_eq!(&body[16..20], &129_280_u32.to_le_bytes());
+    assert_eq!(&body[21..24], &[1, 1, 0]); // stop, streamed
+    assert_eq!(&body[64..], &[0, 1]);
+    service.capture_turn(false, false, &[1], &[129_280]);
+    assert_eq!(std::fs::read(&spool).unwrap(), data);
+    cap.close().unwrap();
+
+    let cap = Arc::new(DraftCapture::with_clock(dir.clone(), "tokens", 4096, false, Arc::new(|| 0.0)).unwrap());
+    let mut jobs = Jobs::new("qwen4", &[turn(&["a"], "stop"), turn(&["b"], "length")], &[], false, Default::default());
+    jobs.streams = 2;
+    let jobs = Arc::new(jobs);
+    let service = Service::new(jobs.clone(), jobs, ServiceOptions::default(), None, Some(cap.clone()), record.clone());
+    dispatch(&service, &record, CHAT, &json(r#"{"messages":[{"role":"user","content":"hi"}],"n":2}"#));
+    cap.close().unwrap();
+    let all = std::fs::read(&spool).unwrap();
+    let records = &all[data.len()..];
+    assert_eq!(records.len(), 2 * 66);
+    let mut reasons = [records[21], records[66 + 21]];
+    reasons.sort();
+    assert_eq!(reasons, [1, 2]);
+    assert_ne!(&records[..16], &body[..16]);
+    assert_eq!(&records[16..20], &248_320_u32.to_le_bytes());
+    assert_eq!(record.0.lock().unwrap().status, [200, 200]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn timed(path: &str, body: &Value, pieces: &[&str], empty_polls: usize) -> Trace {
@@ -545,7 +639,8 @@ fn a_request_without_events_ends_at_its_deadline() {
     // The seconds that the request waits while the disk makes progress until `until`.
     let waited = |until: f64| {
         let previous = TEST_MONOTONIC.replace(Some(1000.0));
-        let error = next_event(&Nothing, 360.0, Some(&mut || Ok(())), &|| monotonic().min(1000.0 + until));
+        let progress = Progress { disk_at: &|| monotonic().min(1000.0 + until), prompts: &Vec::new };
+        let error = next_event(&Nothing, 360.0, Some(&mut || Ok(())), &progress);
         let seconds = TEST_MONOTONIC.replace(previous).unwrap() - 1000.0;
         assert!(matches!(&error, Err(Fail::Api(e)) if e.status == 503), "{error:?}");
         seconds
@@ -1253,6 +1348,7 @@ fn identity_endpoint_returns_engine_weights_triggers_full_digest_and_leaks_no_pa
                 append_op: true,
                 constraint_ready: true,
                 state_disk: false,
+                lora: None,
                 load_seconds: Some(2.345),
             })
         }
@@ -1320,7 +1416,13 @@ fn identity_endpoint_returns_engine_weights_triggers_full_digest_and_leaks_no_pa
     let body = json(&raw);
     assert_eq!(body.get("object").and_then(Value::as_str), Some("crucible.identity"));
     assert_eq!(body.get("model").and_then(|m| m.get("arch")).and_then(Value::as_str), Some("nemochonk"));
-    assert!(matches!(body.get("model").and_then(|m| m.get("streams")), Some(Value::Int(4))));
+    for key in ["kv_pool", "kv_pool_op"] {
+        assert!(matches!(body.get("model").unwrap().get(key), Some(Value::Bool(true))), "{key}");
+    }
+    assert!(body.get("model").unwrap().get("streams").is_none());
+    assert!(body.get("effective_runtime_flags").unwrap().get("streams").is_none());
+    assert!(matches!(body.get("model").unwrap().get("context"), Some(Value::Int(65536))));
+    assert!(!raw.contains("lora_"));
     let weights = body.get("weights").unwrap();
     assert_eq!(weights.get("format").and_then(Value::as_str), Some("safetensors"));
     assert_eq!(weights.get("sha256_status").and_then(Value::as_str), Some("not_computed"));

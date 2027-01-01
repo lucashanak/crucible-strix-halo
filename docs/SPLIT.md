@@ -1,6 +1,6 @@
 # One model on two GPUs
 
-This page describes what my fork adds to [Crucible](https://github.com/jaedync/crucible-strix-halo) v0.62.0.
+This page describes what my fork adds to [Crucible](https://github.com/jaedync/crucible-strix-halo) v0.63.0 (main at e8b64ac4).
 The fork is not made or supported by the Crucible authors.
 Please report problems with the split to this fork, not to them.
 
@@ -226,6 +226,26 @@ The numbers above are from builds on v0.61.0. After the update to v0.62.0 I ran 
 
 I did not repeat the long exactness runs, the stress test and the conversation of 250,000 tokens on v0.62.0.
 
+### Check with v0.63.0
+
+The last build on v0.62.0 and the build on v0.63.0 (main at e8b64ac4), on Jan 1, 2027, one after the other. One run each:
+
+| v0.62.0 to v0.63.0 | Mistral 5 Nano | Swift 1.5 Flash-Next |
+|---|---:|---:|
+| One user, decode, average of two prompts | 194 to 193 tok/s | 113 to 114 tok/s |
+| Eight users, all together, with their prompts | 303 to 301 tok/s | 124 to 135 tok/s |
+| Prompt of 13,546 / 14,840 tokens, first token | 1.83 to 1.83 s | 5.58 to 4.71 s |
+| 12 users on eight slots, until the last answer | 33.6 to 34.0 s | 88 to 82 s |
+| One conversation of 249,632 / 244,508 tokens | passed | passed |
+
+Flash-Next gave the same answers in 11 conversation turns and 8 long prompts. Mistral gives other words from the second turn on:
+v0.63.0 keeps the empty thinking block of an earlier answer in the history.
+
+**My change to the queue:** v0.63.0 lets waiting requests take turns with running ones, after as few as 8 tokens. On the
+Mistral split 12 users then needed 43 s. In this fork a turn lasts at least 256 tokens, and none ends while an accepted prompt is unread.
+
+The split refuses LoRA adapters and NemoChonk Flash.
+
 ### Prompt lanes
 
 Mistral 5 Nano, engine without the server, the same prompts in one start, equal tokens and logits:
@@ -288,10 +308,10 @@ The second question uses the stored state of the first turn. Its answer had slig
 
 ## Changes to Crucible
 
-The base is Crucible v0.62.0 by jaedync, under the Apache License 2.0. The changes have the same license.
+The base is Crucible v0.63.0 (main at e8b64ac4) by jaedync, under the Apache License 2.0. The changes have the same license.
 `LICENSE` and `NOTICE` are unchanged.
 Each changed file of Crucible says so in a comment. `tools/layout_map.tsv` was changed too, but it cannot hold a comment.
-`git diff v0.62.0` shows all changes. In short:
+`git diff e8b64ac4` shows all changes. In short:
 
 - new: `engine/split/`, the `split_*` files of both models, `engine/exl3/fast_load.h`, their tests and tools
 - changed: loading, memory plan, prompt and decode paths of both models, so that they can use the split

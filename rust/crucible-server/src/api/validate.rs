@@ -4,7 +4,10 @@ use super::*;
 use crate::modifiers::Modifiers;
 use crate::request::MAX_THINK_MOE_TOP_K;
 use crate::{ablation, looped};
+use crucible_chat::exact_cache::{list_bytes, ExactCache};
 use crucible_chat::tools::hy4;
+use std::convert::Infallible;
+use std::sync::Arc;
 
 pub(crate) fn validate_with_recipe(
     body: &Value,
@@ -35,7 +38,7 @@ pub(crate) fn validate_with_recipe(
 
     let mut r = Request::new(kind, requested_name, 0, 0);
     let penalties = input.explicit_penalties()?;
-    r.stop = crate::stop::validate_stop(body.get("stop"))?;
+    r.stop = crate::stop::validate_stop_with_max(body.get("stop"), o.max_stop_sequences)?;
     r.ignore_eos = boolean(controls.get("ignore_eos").or(Some(&Value::Bool(false))), "ignore_eos")?;
     r.ablate = ablation_mode(body, &mode, o)?;
     r.loop_passes = loop_passes(body, &mode, o)?;
@@ -55,6 +58,9 @@ pub(crate) fn validate_with_recipe(
         input.read_chat(&mut r)?;
     } else {
         r.prompt = completion_prompt(body, o.vocab)?;
+    }
+    if o.defaults.refuses_logprobs && asks_scores(body) {
+        return Err(ApiError::param("This model does not support logprobs.", "logprobs"));
     }
     r.top_logprobs = scoring_count(body, kind, r.max_tokens, r.temperature, r.stream)?;
     r.constraint = input.constraint(&r)?;
@@ -77,6 +83,13 @@ pub(crate) fn validate_with_recipe(
     r.render_tools = input.render_tools(&r.tools);
     resolve_phase_sampling(&mut r, &controls, o)?;
     Ok((r, rules))
+}
+
+/// A copy of the list, shared with the earlier requests that had an equal list.
+fn shared_list(items: &[Value]) -> Arc<Vec<Value>> {
+    static LISTS: ExactCache<Vec<Value>> = ExactCache::new();
+    let copy = || Ok::<_, Infallible>(items.to_vec());
+    LISTS.get_or_compute("", &[items], |list| list_bytes(list), copy).unwrap_or_else(|never| match never {})
 }
 
 /// Normalize the native word before the shared checks compare the two effort fields and select sampling defaults.
@@ -443,8 +456,7 @@ impl Input<'_> {
 
     /// The tools, the messages and the images of a chat body.
     fn read_chat(&self, r: &mut Request) -> Result<(), ApiError> {
-        let tools = self.optional("tools").cloned().unwrap_or(Value::List(vec![]));
-        r.tools = crate::tool_requests::validate_tools(&tools)?;
+        r.tools = self.optional("tools").map(crate::tool_requests::validate_tools).transpose()?.unwrap_or_default();
         let choice = self.optional("tool_choice").cloned().unwrap_or(Value::str("auto"));
         r.tool_choice = crate::tool_requests::validate_choice(&choice, &r.tools)?;
         r.parallel_tool_calls =
@@ -501,13 +513,13 @@ impl Input<'_> {
     }
 
     /// The tool definitions for the prompt, when they differ from the validated tools.
-    fn render_tools(&self, tools: &[Value]) -> Option<Vec<Value>> {
+    fn render_tools(&self, tools: &[Value]) -> Option<Arc<Vec<Value>>> {
         if self.nemochonk {
             // Validation supplies a generic object schema for an omitted parameters field. Mistral v15
             // renders it as {} instead. Retain the original definitions only for prompt rendering.
-            self.body.get("tools").and_then(Value::as_list).map(<[Value]>::to_vec)
+            self.body.get("tools").and_then(Value::as_list).map(shared_list)
         } else if self.o.structured || !self.o.render_strict {
-            rendered_tools(tools)
+            rendered_tools(tools).map(Arc::new)
         } else {
             None
         }

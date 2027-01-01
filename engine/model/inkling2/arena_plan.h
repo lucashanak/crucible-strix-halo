@@ -84,6 +84,41 @@ inline size_t Exl3MatrixBytes(int in_dim, int out_dim, int k) {
   return CheckedAddBytes(trellis_b, CheckedAddBytes(suh_b, svh_b));
 }
 
+// The helper follows logical visits. Physical addresses go backwards at both loop restarts.
+inline constexpr unsigned kLookaheadMatrices = 6;
+struct InklingLookaheadSpan {
+  const uint32_t* tiles;
+  unsigned first, bytes;  // Logical byte offset and length, including the two FP16 scales.
+};
+
+// Only the contiguous EXL3 representation in the attention arena is eligible. Do not
+// prefetch other layouts, experts, or the head. Keep device offset arithmetic below 2 GiB.
+template <class Layer>
+inline std::vector<InklingLookaheadSpan> PlanInkling2Lookahead(
+    const Inkling2Geometry& g, const std::vector<Layer>& layers, const uint8_t* base, size_t used) {
+  if (!base || !g.IsValid() || layers.size() != size_t(g.layers) || g.LogicalApps() > kInkling2Mini.LogicalApps()) {
+    return {};
+  }
+  const auto begin = reinterpret_cast<uintptr_t>(base);
+  std::vector<InklingLookaheadSpan> spans;
+  spans.reserve(size_t(g.LogicalApps()) * kLookaheadMatrices);
+  unsigned first = 0;
+  for (const auto& step : g.BuildSchedule()) {
+    const auto& l = layers[size_t(step.phys)];
+    for (const auto* m : {&l.wq, &l.wk, &l.wv, &l.wr, &l.gate_attn, &l.wo}) {
+      if (!m->IsExl3()) return {};
+      const size_t bytes = Exl3MatrixBytes(m->in_dim, m->out_dim, m->k);
+      const auto p = reinterpret_cast<uintptr_t>(m->tiles);
+      if (bytes > std::numeric_limits<int>::max() - first || p % 16 || p < begin || bytes > used ||
+          p - begin > used - bytes || reinterpret_cast<uintptr_t>(m->svh) != p + bytes - 2u * m->out_dim ||
+          reinterpret_cast<uintptr_t>(m->suh) != p + bytes - 2u * m->out_dim - 2u * m->in_dim) return {};
+      spans.push_back({m->tiles, first, unsigned(bytes)});
+      first += unsigned(bytes);
+    }
+  }
+  return spans;
+}
+
 // Repacks row-major EXL3 safetensors trellis [A=I/16, B=O/16, 16*K] I16 into Crucible
 // column-block-major order [B, A, 8*K] U32 consumed by engine/exl3/exl3.h.
 inline void RepackExl3TrellisToCrucible(const uint8_t* src_bytes, int in_dim, int out_dim, int k,
@@ -331,14 +366,41 @@ inline decltype(auto) WithKvElement(KvFormat f, Fn&& fn) {
   return f == KvFormat::kBf16 ? fn.template operator()<uint16_t>() : fn.template operator()<float>();
 }
 
+template <class Kv>
+struct KvPair {
+  Kv* k;
+  Kv* v;
+};
+
+// Graphs capture the table address, never a physical page. Each page holds
+// [full visit in schedule order][K, V][64 rows][kv_dim elements].
+struct KvPages {
+  static constexpr int kRows = 64;
+  uint8_t* const* table = nullptr;
+  int visit = 0;
+
+  template <class Kv>
+#if defined(__HIPCC__)
+  __host__ __device__
+#endif
+  KvPair<Kv> Row(Kv* k, Kv* v, size_t row, size_t width) const {
+    if (!table) return {k + row * width, v + row * width};
+    Kv* page = reinterpret_cast<Kv*>(table[row / kRows]);
+    const size_t plane = kRows * width;
+    Kv* key = page + 2 * size_t(visit) * plane + (row % kRows) * width;
+    return {key, key + plane};
+  }
+};
+
 // Pure-host checked byte sizing for GPU device state and activation workspace (testable on CPU).
 struct Inkling2StateBytesPlan {
   size_t kv_pool_bytes = 0;
   size_t conv_pool_bytes = 0;
+  size_t page_table_bytes = 0;
 };
 
 inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, int max_context,
-                                                     KvFormat format = KvFormat::kF32) {
+                                                     KvFormat format = KvFormat::kF32, bool paged = false) {
   if (!g.IsValid() || max_context <= 0) {
     throw std::invalid_argument("inkling2: invalid GPU state geometry or max_ctx");
   }
@@ -348,7 +410,7 @@ inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, 
   size_t kv_elems = 0;
   size_t conv_elems = 0;
   for (const AppStep& s : g.BuildSchedule()) {
-    const size_t cap = size_t(s.is_full ? max_context : std::min(max_context, g.sliding_window));
+    const size_t cap = s.is_full ? (paged ? 0 : max_context) : std::min(max_context, g.sliding_window);
     const size_t slot_kv = CheckedMulBytes(cap, kv_dim);
     kv_elems = CheckedAddBytes(kv_elems, CheckedMulBytes(2, slot_kv));
     const size_t conv_kv = CheckedMulBytes(hist, kv_dim);
@@ -356,7 +418,10 @@ inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, 
     conv_elems = CheckedAddBytes(conv_elems, CheckedMulBytes(2, conv_kv));
     conv_elems = CheckedAddBytes(conv_elems, CheckedMulBytes(2, conv_d));
   }
-  return {CheckedMulBytes(kv_elems, KvElemBytes(format)), CheckedMulBytes(conv_elems, sizeof(float))};
+  // Reserve one extra entry for a speculative tail.
+  const size_t entries = paged ? (size_t(max_context) + KvPages::kRows - 1) / KvPages::kRows + 1 : 0;
+  return {CheckedMulBytes(kv_elems, KvElemBytes(format)), CheckedMulBytes(conv_elems, sizeof(float)),
+          CheckedMulBytes(entries, sizeof(uint8_t*))};
 }
 
 // Keep half inputs within the multi-row LDS budget. The 9216-wide draft
@@ -452,16 +517,36 @@ struct AttentionRun {
   bool staged;
 };
 
-// A wave visits every eighth key. Stop at the ring wrap or the first staged key.
+// A wave visits every eighth key. Stop at a page boundary, ring wrap or the first staged key.
 #if defined(__HIPCC__)
 __host__ __device__
 #endif
-inline AttentionRun AttentionSpan(int pk, int pos0, int end, int cap, bool full, bool staged) {
+inline AttentionRun AttentionSpan(int pk, int pos0, int end, int cap, bool full, bool staged, bool paged = false) {
   const bool chunk = staged && pk >= pos0;
   const int offset = chunk ? pk - pos0 : full ? pk : pk % cap;
   int left = (staged && !chunk ? pos0 : end) - pk;
+  if (paged) {
+    const int remaining = KvPages::kRows - pk % KvPages::kRows;
+    if (left > remaining) left = remaining;
+  }
   if (!full && !chunk && left > cap - offset) left = cap - offset;
   return {offset, 1 + (left - 1) / 8, chunk};
+}
+
+// Pack each group independently. The final group uses its actual row count
+// as the fragment stride so its last store stays inside the FP16 workspace.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr size_t WmmaPackedOffset(int row, int column, int rows) {
+  return (size_t(column / 16) * rows + row) * 16 + column % 16;
+}
+
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr int WmmaGroupRows(int rows) {
+  return rows <= 32 ? 32 : rows <= 64 ? 64 : 128;
 }
 
 struct ExpertGroup {

@@ -4,6 +4,7 @@
 
 #include "schema.h"
 #include "../../exl3/safetensors.h"
+#include "../../runtime/pixel_staging.h"
 #include "../../runtime/sha256.h"
 
 #include <fcntl.h>
@@ -147,17 +148,16 @@ inline std::string ComputeImageDigest(int height, int width, const uint8_t* rgb,
   return hash.HexDigest();
 }
 
-// O_NONBLOCK prevents a FIFO from blocking open() before S_ISREG rejects it.
+// OpenBelowStaging confines reads to staging roots without following intermediate symlinks or blocking on FIFOs.
 // Error messages omit host paths so private paths never leak into client responses.
 inline int OpenImageFile(const ImageInput& img) {
-  const int fd = ::open(img.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) throw std::runtime_error("NemoChonk: an image file could not be opened");
   struct stat info {};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 || size_t(info.st_size) != img.Bytes()) {
-    ::close(fd);
+  st::FdGuard file = crucible::OpenBelowStaging(img.path, &info);
+  if (file.Get() < 0) throw std::runtime_error("NemoChonk: an image file could not be opened");
+  if (info.st_size < 0 || size_t(info.st_size) != img.Bytes()) {
     throw std::runtime_error("NemoChonk: an image file is not a regular file of height * width * 3 bytes");
   }
-  return fd;
+  return file.Release();
 }
 
 inline std::vector<uint8_t> ReadImageFdAndVerify(int fd, const ImageInput& img) {
@@ -258,6 +258,8 @@ inline void ValidateImages(const std::vector<ImageInput>& images, std::span<cons
     if (img.path.empty() || img.path.size() > kVisionMaxImagePath || img.path.front() != '/' ||
         img.path.find('\0') != std::string::npos)
       throw std::runtime_error("NemoChonk: image path must be a valid absolute path");
+    if (!crucible::SplitStagingPath(img.path))
+      throw std::runtime_error("NemoChonk: an image file could not be opened");
     if (!IsValidHex64(img.digest))
       throw std::runtime_error("NemoChonk: image digest must be 64 hex characters");
     const int span = img.SpanTokens();
@@ -344,12 +346,15 @@ inline std::vector<size_t> ImagesToEncode(const std::vector<ImageInput>& images,
 
 // Collect (local_row, embed_ptr) overrides for all [IMG] tokens falling in [chunk_start, chunk_start + chunk_len).
 inline void CollectChunkOverrides(const std::vector<EncodedImageSpan>& spans, int chunk_start, int chunk_len,
-                                  std::vector<int>& local_rows, std::vector<float>& flat_embeds) {
+                                  std::vector<int>& local_rows, std::vector<float>& flat_embeds, int width = kWidth) {
   local_rows.clear();
   flat_embeds.clear();
   const int chunk_end = chunk_start + chunk_len;
   for (const auto& sp : spans) {
     if (sp.embeds.empty() || sp.end <= chunk_start || sp.offset >= chunk_end) continue;
+    if (width <= 0 || sp.grid_h <= 0 || sp.grid_w <= 0 ||
+        sp.embeds.size() != size_t(sp.grid_h)*sp.grid_w*width)
+      throw std::runtime_error("NemoChonk: invalid projected image dimensions");
     const int row_stride = sp.grid_w + 1;
     for (int r = 0; r < sp.grid_h; ++r) {
       const int row_pos = sp.offset + r * row_stride;
@@ -360,8 +365,8 @@ inline void CollectChunkOverrides(const std::vector<EncodedImageSpan>& spans, in
         if (pos < chunk_start || pos >= chunk_end) continue;
         local_rows.push_back(pos - chunk_start);
         const size_t img_idx = size_t(r) * size_t(sp.grid_w) + size_t(c);
-        const float* src = sp.embeds.data() + img_idx * size_t(kWidth);
-        flat_embeds.insert(flat_embeds.end(), src, src + kWidth);
+        const float* src = sp.embeds.data() + img_idx * size_t(width);
+        flat_embeds.insert(flat_embeds.end(), src, src + width);
       }
     }
   }

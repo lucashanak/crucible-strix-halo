@@ -1,9 +1,9 @@
-// Parallel 128-block column+key-split GDN verify kernel for Qwen4 (R = 1..13 per span).
+// Column and key splits for Qwen4 and Flash-Next GDN verification (R = 1..16 per span).
 //
-// GdnVerifyKernel runs only 32 blocks (1/head) on 40 CUs with 4 state waves holding 128 VGPRs each
+// On Qwen4, GdnVerifyKernel runs 32 blocks (1/head) on 40 CUs with 4 state waves holding 128 VGPRs each
 // (2 waves/SIMD), reaching only ~25 GB/s on the 2.1 MB/layer BF16 state (90.6 us/layer at R=8).
-// GdnVerifySplitKernel launches 4 column-blocks per head (128 blocks = 3.2 blocks/CU for solo) where
-// each of the 8 waves owns 16 key rows x 32 value columns:
+// Four column blocks per head give 128 blocks on Qwen4 and 192 on Flash-Next (48 heads,
+// KH=10, kGdnVPerK=3). Each of the 8 waves owns 16 key rows x 32 value columns:
 //   - Only 2 coalesced 512 B raw_buffer_load_b128 state loads per thread (issued before prep).
 //   - Only 16 state VGPRs/thread (~64 VGPRs total -> 4 blocks/CU, all 128 blocks resident at once for R <= 8).
 //   - Pipelined 1-LDS-barrier-per-row recurrence over KR = replay + R rows (up to 31 LDS rows).
@@ -12,23 +12,41 @@
 //   - CRUCIBLE_EXACT=1 keeps GdnVerifyKernel / GdnKernel for 0-ULP reference parity.
 #pragma once
 
+#include <type_traits>
+#include <utility>
+
 #include "../exl3/plans.h"
+#include "gdn_strip.h"
 #include "gdn_verify.h"
+#include "gdn_verify_head.h"
 
 namespace crucible {
 
 struct GdnSplitScratch {
-  float* y = nullptr;        // [kPackedRows][kGdnValueWidth] (512 KB, L2-resident)
-  float* yy = nullptr;       // [kPackedRows][kGdnHeads][4] per-col-block y^2 wave sums (16 KB)
+  float* y = nullptr;        // [kPackedRows][kGdnValueWidth] (512 or 768 KiB)
+  float* yy = nullptr;       // [kPackedRows][kGdnHeads][4] per-col-block y^2 wave sums (16 or 24 KiB)
   unsigned* cnt = nullptr;   // [kMaxStreams][kGdnHeads] arrival counters (zeroed on exit)
   __half* xh_base = nullptr; // base of current forward's xh_out to compute packed span row0
 };
 
+inline void GdnSplitFree(GdnSplitScratch& sc) noexcept {
+  if (float* p = std::exchange(sc.y, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+  if (float* p = std::exchange(sc.yy, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+  if (unsigned* p = std::exchange(sc.cnt, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+  sc.xh_base = nullptr;
+}
+
 inline GdnSplitScratch GdnSplitAlloc() {
   GdnSplitScratch sc;
+  struct Guard {
+    GdnSplitScratch& sc;
+    bool armed = true;
+    ~Guard() { if (armed) GdnSplitFree(sc); }
+  } guard{sc};
   sc.y = Scratch<float>((size_t)kPackedRows * kGdnValueWidth);
   sc.yy = Scratch<float>((size_t)kPackedRows * kGdnHeads * 4);
   sc.cnt = Zeros<unsigned>((size_t)kMaxStreams * kGdnHeads);
+  guard.armed = false;
   return sc;
 }
 
@@ -47,7 +65,7 @@ struct alignas(16) GdnSplitLds {
     float red[8][32];           // wave partial reduction scratch (shared for m then y)
   } u;
 };
-// For MAX_R=8: 15*512 + 8*512 + 15*128 + 15*8 + 1152 = 14,968 B <= 16,384 B (4 blocks/CU -> all 128 blocks in 1 wave!).
+// Both families use 128 columns per head, so the LDS limits are independent of the head count.
 static_assert(sizeof(GdnSplitLds<8>) <= 16384, "GdnSplitLds<8> must fit 16 KiB for 4 blocks/CU");
 static_assert(sizeof(GdnSplitLds<16>) <= 32768, "GdnSplitLds<16> must fit 32 KiB for 2 blocks/CU");
 
@@ -219,14 +237,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
 #pragma unroll
     for (int c = 0; c < 4; ++c) kv[c] = k4[c];
 
-    float mw = 0.f;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      S[4 * c + 0] *= decay; mw += S[4 * c + 0] * kv[c].x;
-      S[4 * c + 1] *= decay; mw += S[4 * c + 1] * kv[c].y;
-      S[4 * c + 2] *= decay; mw += S[4 * c + 2] * kv[c].z;
-      S[4 * c + 3] *= decay; mw += S[4 * c + 3] * kv[c].w;
-    }
+    const float mw = GdnStripDecay(S, kv, decay);
     L.u.red[w][lane] = mw;
     GdnVerifyBarrier();
 
@@ -237,15 +248,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
     const int r = i - a.replay;
     if (r >= 0) {
       const float4* q4 = reinterpret_cast<const float4*>(L.q[r] + w * 16);
-      float yw = 0.f;
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float4 qv = q4[c];
-        S[4 * c + 0] += kv[c].x * delta; yw += S[4 * c + 0] * qv.x;
-        S[4 * c + 1] += kv[c].y * delta; yw += S[4 * c + 1] * qv.y;
-        S[4 * c + 2] += kv[c].z * delta; yw += S[4 * c + 2] * qv.z;
-        S[4 * c + 3] += kv[c].w * delta; yw += S[4 * c + 3] * qv.w;
-      }
+      const float yw = GdnStripUpdate(S, kv, delta, q4);
       GdnVerifyBarrier();  // all waves done reading L.u.red for m before writing y partials
       L.u.red[w][lane] = yw;
       GdnVerifyBarrier();
@@ -259,31 +262,11 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
       }
       if (i + 1 < KR) GdnVerifyBarrier();  // wave 0 done reading L.u.red for y before next row's m
     } else {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        S[4 * c + 0] += kv[c].x * delta;
-        S[4 * c + 1] += kv[c].y * delta;
-        S[4 * c + 2] += kv[c].z * delta;
-        S[4 * c + 3] += kv[c].w * delta;
-      }
+      GdnStripUpdate(S, kv, delta);
       if (i + 1 < KR) GdnVerifyBarrier();  // all waves done reading L.u.red for m before next row's m
     }
 
-    if (r >= 0 && r == a.commit - 1) {
-      if constexpr (kBf16State) {
-        __builtin_amdgcn_raw_buffer_store_b128(PackBf16x8Rne(S), state_rs, jo, w * 4096,
-                                               STREAM_STORE ? CACHE : 0);
-        __builtin_amdgcn_raw_buffer_store_b128(PackBf16x8Rne(S + 8), state_rs, jo + 2048, w * 4096,
-                                               STREAM_STORE ? CACHE : 0);
-      } else {
-#pragma unroll
-        for (int ii = 0; ii < 16; ++ii) {
-          const int k_idx = w * 16 + ii;
-          __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(S[ii]), state_rs, jo + (k_idx & 7) * 512,
-                                                (k_idx >> 3) * 4096, STREAM_STORE ? CACHE : 0);
-        }
-      }
-    }
+    if (r >= 0 && r == a.commit - 1) GdnStripStore<StateT, STREAM_STORE ? CACHE : 0>(S, state_rs, jo, w);
     if constexpr (kBf16State) {
       if (i < KR - 1) {
 #pragma unroll
@@ -358,7 +341,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
 #else
     LinInLane(o4, sv, v);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
+    for (int i = 0; i < 4; ++i) d[i] = GdnVerifyScaleHalf(v[i], kHadNorm);
 #endif
   }
 }
@@ -372,29 +355,27 @@ inline void LaunchGdnVerifySplit(const Args& a, unsigned spans, int max_span_r, 
                  spans, max_span_r, max_span_kr, static_cast<const void*>(sc.xh_base));
     std::abort();
   }
-  const dim3 grid(kGdnHeads, 4, spans);
-  const bool use16 = (max_span_r > 8) || (max_span_kr > 15);
-  if (state_bf16) {
-    if (use16) {
-      if (state_cache == 6) GdnVerifySplitKernel<16, 4, true, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else if (state_cache == 4) GdnVerifySplitKernel<16, 4, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else GdnVerifySplitKernel<16, 0, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-    } else {
-      if (state_cache == 6) GdnVerifySplitKernel<8, 4, true, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else if (state_cache == 4) GdnVerifySplitKernel<8, 4, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else GdnVerifySplitKernel<8, 0, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-    }
-    return;
-  }
-  if (use16) {
-    if (state_cache == 6) GdnVerifySplitKernel<16, 4, true, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else if (state_cache == 4) GdnVerifySplitKernel<16, 4, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else GdnVerifySplitKernel<16, 0, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-  } else {
-    if (state_cache == 6) GdnVerifySplitKernel<8, 4, true, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else if (state_cache == 4) GdnVerifySplitKernel<8, 4, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else GdnVerifySplitKernel<8, 0, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-  }
+  // Callers pack a pass only when it has several spans. A solo pass keeps the four-block kernel.
+  constexpr bool kPacked =
+      std::is_same_v<Args, PackedStateArgs<GdnArgs, kMaxStreams>> || std::is_same_v<Args, GdnSpanPackedArgs>;
+  const auto launch = [&]<int MAX_R, int CACHE, bool STREAM_STORE, class StateT>() {
+    if constexpr (kPacked)
+      GdnVerifyHeadKernel<MAX_R, CACHE, STREAM_STORE, Args, StateT>
+          <<<dim3(kGdnHeads, spans), kGdnHeadThreads, 0, stream>>>(a);
+    else
+      GdnVerifySplitKernel<MAX_R, CACHE, STREAM_STORE, Args, StateT><<<dim3(kGdnHeads, 4), 256, 0, stream>>>(a, sc);
+  };
+  const auto with_cache = [&]<int MAX_R, class StateT>() {
+    if (state_cache == 6) launch.template operator()<MAX_R, 4, true, StateT>();
+    else if (state_cache == 4) launch.template operator()<MAX_R, 4, false, StateT>();
+    else launch.template operator()<MAX_R, 0, false, StateT>();
+  };
+  const auto with_rows = [&]<class StateT>() {
+    if (max_span_r > 8 || max_span_kr > 15) with_cache.template operator()<16, StateT>();
+    else with_cache.template operator()<8, StateT>();
+  };
+  if (state_bf16) with_rows.template operator()<uint16_t>();
+  else with_rows.template operator()<float>();
 }
 
 }  // namespace crucible

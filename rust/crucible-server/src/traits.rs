@@ -51,6 +51,11 @@ pub trait Job: Send + Sync {
     fn session_key(&self) -> Option<u64> {
         None
     }
+    /// Only a logical conversation ID can override zero. Neither a lease nor a
+    /// shared KV prefix establishes that two turns belong to the same conversation.
+    fn capture_session(&self) -> u64 {
+        0
+    }
     /// The progress of the job, without a lock of the scheduler. None: the backend does not report it.
     fn progress(&self) -> Option<JobProgress> {
         None
@@ -75,6 +80,15 @@ pub struct Load {
     pub sessions: Option<i64>,
 }
 
+/// A validated, path-free snapshot of the adapter the engine actually loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraIdentity {
+    pub sha256: [u8; 32],
+    pub rank: i64,
+    pub registered_modules: i64,
+    pub active_modules: i64,
+}
+
 /// Static engine identity reported for `GET /v1/identity` without acquiring scheduler locks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineIdentity {
@@ -90,6 +104,7 @@ pub struct EngineIdentity {
     pub append_op: bool,
     pub constraint_ready: bool,
     pub state_disk: bool,
+    pub lora: Option<LoraIdentity>,
     pub load_seconds: Option<f64>,
 }
 
@@ -103,6 +118,7 @@ pub trait Backend: Send + Sync {
     /// backend.submit(ids, request, **options)
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef>;
     /// A remote prefill can take seconds during submit. Let the caller interrupt that wait.
+    /// The default does not look at the client. A backend that queues its jobs must override it.
     fn submit_checked(
         &self,
         ids: &[i64],
@@ -144,6 +160,18 @@ pub trait Backend: Send + Sync {
     /// backend.continue_job(first, ids, request, **options)
     fn continue_job(&self, _first: &JobRef, _ids: &[i64], _request: &Request, _options: &Dict) -> Res<JobRef> {
         Err(ApiError::status("continue_job is not supported", 500).into())
+    }
+    /// continue_job for a client that can leave. The default does not look at the client: a batch engine can cancel the
+    /// job later. A backend that cannot, or that wraps another one, must override it.
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        _gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        self.continue_job(first, ids, request, options)
     }
     /// getattr(backend, "context", None)
     fn context(&self) -> Value {
@@ -352,7 +380,7 @@ pub trait Tokenizer: Send + Sync {
         Err(crate::error::Fail::unexpected("AttributeError", "tokenizer.render_prompt"))
     }
     /// getattr(tokenizer, "remember_output", None)(ids, message)
-    fn remember_output(&self, _ids: &[i64], _message: &Value) -> Res<()> {
+    fn remember_output(&self, _ids: &[i64], _message: &Value, _thinking_off_prefill: bool) -> Res<()> {
         Ok(())
     }
 }

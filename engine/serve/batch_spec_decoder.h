@@ -2,10 +2,11 @@
 #pragma once
 #include "../runtime/draft_accept.h"
 #include "../runtime/draft_policy.h"
+#include "../runtime/suffix_tree.h"
 #include "../runtime/draft_stop.h"
 #include "../runtime/draft_value.h"
 #include "../runtime/sampling_shortlist.h"
-#include "../runtime/constraint.h"
+#include "../runtime/constraint_forced.h"
 #include "../runtime/prefill_rows.h"
 #include "../switches.h"
 #include "batch_mtp_history.h"
@@ -34,7 +35,9 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   explicit BatchSpecDecoderT(E& engine, const std::vector<int>& blocks = {}) : engine_(engine) {
     for (int slot = 0; slot < kMaxStreams; ++slot) {
       stk_[slot] = Zeros<float>(size_t(stk_rows_) * kWide);
+      stk_memory_[slot].reset(stk_[slot]);
       carry_[slot] = Zeros<float>(kCarryFloats);
+      carry_memory_[slot].reset(carry_[slot]);
     }
     if (crucible::SpecSpanOn())
       std::fprintf(stderr, "verify span: %d rows for a solo step (CRUCIBLE_SPEC_SPAN=%d)\n", engine_.SpanRows(),
@@ -82,7 +85,8 @@ class BatchSpecDecoderT : public BatchMtpSlots {
       return crucible::BatchDraftCounts{s.proposed, s.accepted, s.steps};
     };
     hooks.close = [this](uint64_t id) {
-      const State& s = states_.at(id);
+      State& s = states_.at(id);
+      PublishSuffix(s);
       // The tail save (Settle) runs after the close and reads these pending pairs.
       closed_.at(size_t(s.slot)) = Closed{s.mpos, s.ctoks, s.Full()};
       // Opt-in draft statistics (G15 A/B: a tail restore starts the MTP warm-up at the restored length).
@@ -92,12 +96,19 @@ class BatchSpecDecoderT : public BatchMtpSlots {
                      static_cast<unsigned long long>(id), s.cached, s.proposed, s.accepted, s.steps, s.lookup_steps,
                      s.lookup_proposed, s.lookup_accepted, s.origin, int(s.continued), s.mtp_restarts);
       // Draft catch-up counters: drafts after packed rows show whether the flushed MTP state still drafts well.
+      if (s.grammar && crucible::SwitchText("CRUCIBLE_SPEC_STATS"))
+        std::fprintf(stderr, "constraint_verify id=%llu forced=%ld sparse=%ld shortlist=%ld fallback=%ld\n",
+                     static_cast<unsigned long long>(id), s.forced, s.sparse, s.shortlisted, s.fallback);
       if (s.packed_rows)
         std::fprintf(stderr, "spec_catchup id=%llu packed_rows=%d flushes=%d resumed_steps=%d resumed_proposed=%d "
                      "resumed_accepted=%d\n", static_cast<unsigned long long>(id), s.packed_rows, s.flushes,
                      s.resumed_steps, s.resumed_proposed, s.resumed_accepted);
       Zero(carry_[s.slot], kWide);
       restored_carry_.at(size_t(s.slot)) = false;
+      if (s.lookup) {
+        s.history.Clear();
+        spare_history_.at(size_t(s.slot)).emplace(std::move(s.history));
+      }
       states_.erase(id);
     };
     hooks.commit = [this](uint64_t id, int last) { return Commit(states_.at(id), last); };
@@ -114,7 +125,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     hooks.propose = [this](uint64_t id, int last, size_t remaining, uint64_t position, int cap) {
       State& s = states_.at(id);
       const int replay = s.replay;
-      return crucible::VerifySpan{s.slot, Propose(s, last, remaining, position, cap), replay, 1};
+      return crucible::VerifySpan{s.slot, Propose(s, last, remaining, position, cap), replay, 1, s.proposal.masks};
     };
     hooks.accept = [this](uint64_t id, int first, std::span<const int> greedy) {
       settle_.push_back(id);
@@ -203,6 +214,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     bool consumed = false;   // drafting fed the pending pairs to the MTP
     bool packed_draw = false;  // defer target logits until a verified row needs them
     bool lookup = false;     // the drafts are copied history tokens
+    std::vector<crucible::ConstraintRow> masks;
   };
   struct State {
     int slot = 0, spec = 0, mpos = 0, replay = 0, lookup = 0, lookup_min = 8;
@@ -236,9 +248,11 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     // The prompt and the emitted tokens of a penalized request (sampling_penalty.h); inactive for neutral ones.
     crucible::sampling::PenaltyHistory penalties;
     Proposal proposal;
-    std::vector<int> ids, ctoks;
+    std::shared_ptr<const std::vector<int>> ids;
+    std::vector<int> ctoks;
     std::vector<int> stops;      // the request's stop IDs: no draft follows one (draft_stop.h)
     crucible::LookupIndex history;  // prompt and emitted tokens (prompt lookup)
+    crucible::SuffixTree::Owner suffix_owner;  // zero wire key disables cross-request copies
     crucible::CopySpan copy;     // the rule for `lookup`, the copy depth of the next step (spec_span.h)
     bool value = false;          // draft_value: chain length by expected tokens per ms
     crucible::DraftCalibration greedy_cal = crucible::DraftCalibration::ForTarget(),
@@ -257,6 +271,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     bool Full() const { return origin == 0 && !mtp_off && mtp_restarts == 0 && !mtp_needs_reset; }
     // Structured output: the request's grammar (shared with the session), null for a request without one.
     std::shared_ptr<crucible::Constraint> grammar;
+    long forced = 0, sparse = 0, shortlisted = 0, fallback = 0;
     crucible::StateTenant tenant = crucible::kLocalTenant;
   };
   // The grouped draft chain of one request in a step (ProposeAll).
@@ -353,10 +368,16 @@ class BatchSpecDecoderT : public BatchMtpSlots {
       s.phase = s.phases.Next(s.phase, token);
     }
   }
-  // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
-  std::vector<int> Lookup(const State& s, int depth) const {
-    if (!s.lookup || depth < 2) return {};
-    return s.history.StackedDraft(std::min(s.lookup, depth));
+  // Only target output goes into the shared tree. A verify step can run past a stop.
+  void PublishSuffix(const State& s) {
+    if (s.suffix_owner.wire == crucible::kLocalTenant) return;
+    std::array<int, crucible::SuffixTree::kTokens> scratch;
+    const auto output = s.history.Tail(scratch, s.ids->size());
+    const auto stop = std::find_first_of(output.begin(), output.end(), s.stops.begin(), s.stops.end());
+    suffixes_.Publish(s.suffix_owner, output.first(size_t(stop - output.begin())));
+  }
+  std::vector<int> Lookup(const State& s, int depth, int first = -1) const {
+    return suffixes_.Lookup(s.suffix_owner, s.history, s.lookup_min, std::min(s.lookup, depth), first);
   }
   // Draft head pass counters: the host time of one head call, where the call already returns host values
   // (the choice and the margin), so these reads add no wait. Counters only.
@@ -443,7 +464,6 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     }
     crucible::TrimDrafts(drafts, s.stops, room);
     s.phases.LimitDrafts(drafts, s.phase, kTopK, s.buckets);
-    if (s.grammar) CutConstrained(s, drafts);
     p.input.insert(p.input.end(), drafts.begin(), drafts.end());
   }
 #endif
@@ -468,12 +488,13 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     }
     return drafts;
   }
-  // Structured output: a draft that the grammar refuses never equals a masked target, so the chain stops before it
-  // (the pass has fewer rows; no output changes). A value chain's margin buckets follow its drafts.
-  static void CutConstrained(State& s, std::vector<int>& drafts) {
-    crucible::CutDrafts(*s.grammar, drafts);
-    if (s.buckets.size() > drafts.size()) s.buckets.resize(drafts.size());
-  }
+  void PlanTargets(State& s, Proposal& p, int cap, size_t remaining, crucible::ConstraintRow first = {});
+  void PlanTargetsWithContext(State& s, Proposal& p, int cap, size_t remaining, int context_limit,
+                              crucible::ConstraintRow first = {});
+  std::vector<int> AcceptConstrained(State& s, int first, std::span<const int> greedy);
+  sampling::ShortlistPackets ConstraintPackets(State& s, int first, std::span<const int> greedy);
+  std::optional<int> DrawConstraintPacket(State& s, int first, int r, const sampling::Options& active,
+                                           const sampling::ShortlistPacket& packet);
   // Only independent rows have one immutable sampling law for the entire span.
   // A rejected draft ends the span, so never copy a fallback row after it.
   std::vector<int> ShortlistVerify(const Proposal& p, int first, std::span<const int> greedy,
@@ -509,7 +530,8 @@ class BatchSpecDecoderT : public BatchMtpSlots {
 
   // batch_spec_propose.h: the drafts of a step, for one request or for a group
   void Lead(State& s);
-  std::vector<int> Propose(State& s, int last, size_t remaining, uint64_t next, int cap);
+  std::vector<int> Propose(State& s, int last, size_t remaining, uint64_t next, int cap,
+                           crucible::ConstraintRow prefilled_first = {});
   std::vector<crucible::VerifySpan> ProposeAll(const std::vector<uint64_t>& ids, const std::vector<int>& last,
                                                const std::vector<size_t>& remaining,
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap);
@@ -540,11 +562,16 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   // adds one more before Flush, so the stacks hold kPackedRows pairs and the chain row.
   const int pend_cap_ = crucible::SpecSpanOn() ? crucible::kSpecSpanPendRows : kMaxRows;
   const int stk_rows_ = pend_cap_ + 1;
+  // The owners of the pair buffers of stk_ and carry_: they free them also when the constructor throws.
+  struct FreeDevice { void operator()(float* buffer) const noexcept { HIP_OK_CLEANUP(hipFree(buffer)); } };
+  std::array<std::unique_ptr<float, FreeDevice>, kMaxStreams> stk_memory_, carry_memory_;
   std::array<float*, kMaxStreams> stk_{}, carry_{};
   // For each slot: the MTP history that its MTP cache and carry hold, and a closed request's pending pairs.
   std::array<std::optional<crucible::MtpHeld>, kMaxStreams> held_{};
   std::array<std::optional<Closed>, kMaxStreams> closed_{};
+  std::array<std::optional<crucible::LookupIndex>, kMaxStreams> spare_history_{};
   std::array<bool, kMaxStreams> restored_carry_{};
+  crucible::SuffixTree suffixes_;
   std::map<uint64_t, State> states_;
   std::vector<uint64_t> settle_;
 #ifdef QWEN4_MODEL_TARGET

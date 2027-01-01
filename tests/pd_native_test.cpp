@@ -1,6 +1,27 @@
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <cstdlib>
+#include <filesystem>
+#include <new>
 #include <numeric>
 #include <random>
+#include <set>
+#include <utility>
+
+// ASan-safe std::malloc-forwarding OOM injector (same pattern as tail_incr_test.cpp).
+static thread_local long g_pd_fail_after = -1;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_pd_fail_after >= 0 && g_pd_fail_after-- == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (g_pd_fail_after >= 0 && g_pd_fail_after-- == 0) return nullptr;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+[[gnu::noinline]] void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 #include "pd_loopback.h"
 #include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
@@ -8,6 +29,101 @@
 #include "../engine/serve/batch_conversation_cache.h"
 #include "../engine/serve/batch_mtp_history.h"
 #include "../engine/serve/pd_native.h"
+
+namespace {
+std::set<void*> g_pd_bridge_device_allocs;
+int g_pd_bridge_fail_zeros_after = -1;
+}  // namespace
+
+inline int hipFree(void* p) {
+  if (!p) return 0;
+  assert(g_pd_bridge_device_allocs.erase(p) == 1);
+  std::free(p);
+  return 0;
+}
+
+template <class T>
+T* Zeros(size_t n) {
+  if (g_pd_bridge_fail_zeros_after >= 0 && g_pd_bridge_fail_zeros_after-- == 0) {
+    throw std::runtime_error("injected device allocation OOM");
+  }
+  T* p = static_cast<T*>(std::calloc(std::max<size_t>(1, n), sizeof(T)));
+  if (!p) throw std::bad_alloc();
+  g_pd_bridge_device_allocs.insert(p);
+  return p;
+}
+
+#include "../engine/runtime/generation.h"
+#include "../engine/serve/paged_pd_bridge.h"
+
+static void TestPagedPdBridgeCtorOomFreesStk() {
+  struct BridgeSlab final : crucible::QsaKvSlabBackend {
+    void ConfigureDynamic(uint32_t, uint32_t, uint32_t, int) override {}
+    bool TryAllocateKvSegment(uint32_t) override { return true; }
+    void FreeKvSegment(uint32_t) override {}
+    void BindSlotPages(int, std::span<const int32_t>, bool) override {}
+    void CopyPageRows(int32_t, int, int32_t, int, int) override {}
+    void CopyFromOverflow(int32_t, int, int) override {}
+    void ExtractKvPage(int32_t, uint8_t*) override {}
+    void RestoreKvPage(int32_t, const uint8_t*) override {}
+    bool SaveRecurrentCheckpoint(int, uint8_t*) override { return false; }
+    void RestoreRecurrentCheckpoint(int, const uint8_t*) override {}
+    void Synchronize() override {}
+  } bridge_slab;
+
+  struct BridgeEngine : Engine {
+    int stream = 0;
+    int prefill_rows = 4096;
+    SequenceState& ActiveSequence() { return *sequences_.at(size_t(stream)); }
+    int ActiveStream() const { return stream; }
+    int PrefillRows() const { return prefill_rows; }
+    int StreamMtpRows(int) const { return 4096; }
+  } bridge_engine;
+  bridge_engine.sequences_.push_back(std::make_unique<SequenceState>(4096));
+
+  crucible::QsaKvPoolOptions pool_opts;
+  pool_opts.max_slots = 1;
+  pool_opts.pages_per_segment = 2;
+  pool_opts.min_segments = 1;
+  pool_opts.max_segments = 1;
+  pool_opts.page_payload_bytes = 256;
+  pool_opts.recurrent_checkpoint_bytes = 64;
+  pool_opts.cache_budget_bytes = 1024;
+  crucible::QsaUnifiedKvController kv_ctrl(bridge_slab, pool_opts);
+
+  crucible::pd::Options pd_opts;
+  pd_opts.role = "send";
+  constexpr size_t kBudget = size_t(64) << 20;
+
+  // Fail on stk_ allocation (0th Zeros call): zero device leaks.
+  g_pd_bridge_fail_zeros_after = 0;
+  bool threw_stk = false;
+  try {
+    PagedPdBridgeT<BridgeEngine> bridge(bridge_engine, kv_ctrl, kBudget, pd_opts);
+  } catch (const std::runtime_error&) {
+    threw_stk = true;
+  }
+  g_pd_bridge_fail_zeros_after = -1;
+  assert(threw_stk && g_pd_bridge_device_allocs.empty());
+
+  // Fail on carry_ allocation (1st Zeros call): stk_ must be freed with zero device leaks.
+  g_pd_bridge_fail_zeros_after = 1;
+  bool threw_carry = false;
+  try {
+    PagedPdBridgeT<BridgeEngine> bridge(bridge_engine, kv_ctrl, kBudget, pd_opts);
+  } catch (const std::runtime_error&) {
+    threw_carry = true;
+  }
+  g_pd_bridge_fail_zeros_after = -1;
+  assert(threw_carry && g_pd_bridge_device_allocs.empty());
+
+  // Normal construction and destruction allocates both stk_ and carry_ and frees both cleanly.
+  {
+    PagedPdBridgeT<BridgeEngine> bridge(bridge_engine, kv_ctrl, kBudget, pd_opts);
+    assert(g_pd_bridge_device_allocs.size() == 2);
+  }
+  assert(g_pd_bridge_device_allocs.empty());
+}
 
 static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config config,
                                           ServeRequest request, const ConversationSnapshot& snapshot,
@@ -65,6 +181,23 @@ static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config con
     auto bf16_cfg = config;
     bf16_cfg.gdn_state_bf16 = !config.gdn_state_bf16;
     reject([&] { pd::Publish(bf16_cfg, request, snapshot, head, 4096, 48, logits); }, mismatch);
+    // PEFT LoRA: stock receiver must reject LoRA sender, and mismatched lora_sha256 must fail closed.
+    auto lora_cfg = config;
+    lora_cfg.lora_sha256 = std::string(64, 'c');
+    reject([&] { pd::Publish(lora_cfg, request, snapshot, head, 4096, 48, logits); }, mismatch);
+  }
+  // Verify matching lora_sha256 preserves PD_META4 tail unpacking (tenant + ids) and isolates distinct digests.
+  {
+    const std::string stock_prefix =
+        pd::Prefix(request, snapshot, 4096, config.identity, config.numerics_exact, config.gdn_state_bf16);
+    const std::string lora_a_prefix = pd::Prefix(request, snapshot, 4096, config.identity, config.numerics_exact,
+                                                 config.gdn_state_bf16, std::string(64, 'a'));
+    const std::string lora_b_prefix = pd::Prefix(request, snapshot, 4096, config.identity, config.numerics_exact,
+                                                 config.gdn_state_bf16, std::string(64, 'b'));
+    assert(lora_a_prefix.starts_with("PD_META4"));
+    assert(lora_a_prefix != stock_prefix && lora_a_prefix != lora_b_prefix);
+    const size_t ids_bytes = request.ids.size() * sizeof(int);
+    assert(std::memcmp(lora_a_prefix.data() + lora_a_prefix.size() - ids_bytes, request.ids.data(), ids_bytes) == 0);
   }
   view.header.resize(7);
   reject(send, "pd_receive refused: truncated PD metadata\n");
@@ -300,6 +433,159 @@ void TestKeyFileMustBePrivate() {
   fs::remove(path);
 }
 
+// CRU-M7: pd::LoadConfig must reject FIFOs without hanging, symlinks, dangling symlinks,
+// directories, non-existent files, wrong-sized files, and all-zero keys.
+void TestKeyFileHardening() {
+  namespace fs = std::filesystem;
+  char dir_tmpl[] = "/tmp/pd-key-hardening-XXXXXX";
+  assert(mkdtemp(dir_tmpl) != nullptr);
+  const fs::path dir(dir_tmpl);
+  fs::permissions(dir, fs::perms::owner_all);
+
+  const auto expect_refused = [](const std::string& path) {
+    crucible::pd::Options options;
+    options.key_file = path;
+    bool refused = false;
+    try {
+      (void)crucible::pd::LoadConfig(options);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    assert(refused);
+  };
+
+  // Valid regular file (mode 0600, 32 nonzero bytes).
+  const fs::path regular = dir / "valid.key";
+  {
+    const int fd = ::open(regular.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    const std::string key(32, 'K');
+    assert(::write(fd, key.data(), key.size()) == 32);
+    ::close(fd);
+  }
+  {
+    crucible::pd::Options ok_opts;
+    ok_opts.key_file = regular.string();
+    assert(crucible::pd::LoadConfig(ok_opts).key[0] == 'K');
+  }
+
+  // 1. Mode-0600 FIFO with no writer: must refuse immediately without hanging!
+  const fs::path fifo = dir / "fifo.key";
+  assert(::mkfifo(fifo.c_str(), 0600) == 0);
+  expect_refused(fifo.string());
+
+  // 2. Symlink to valid mode-0600 regular file: must refuse (O_NOFOLLOW).
+  const fs::path link = dir / "link.key";
+  fs::create_symlink(regular, link);
+  expect_refused(link.string());
+
+  // 3. Dangling symlink: must refuse.
+  const fs::path dangling = dir / "dangling.key";
+  fs::create_symlink(dir / "missing.target", dangling);
+  expect_refused(dangling.string());
+
+  // 4. Non-existent file, empty path, and embedded NUL byte: must refuse.
+  expect_refused((dir / "does-not-exist.key").string());
+  expect_refused("");
+  expect_refused(regular.string() + std::string("\0ignored", 8));
+
+  // 5. Directory (mode 0700): must refuse.
+  const fs::path subdir = dir / "subdir.key";
+  fs::create_directory(subdir);
+  fs::permissions(subdir, fs::perms::owner_all);
+  expect_refused(subdir.string());
+
+  // 6. World-readable (0644) regular file: must refuse.
+  fs::permissions(regular, fs::perms(0644));
+  expect_refused(regular.string());
+  fs::permissions(regular, fs::perms(0600));
+
+  // 7. Wrong lengths (0, 31, 33 bytes) and 32 all-zero bytes: must refuse.
+  for (const auto& [name, content] : std::vector<std::pair<std::string, std::string>>{
+           {"empty.key", ""},
+           {"short.key", std::string(31, 'x')},
+           {"long.key", std::string(33, 'x')},
+           {"zero.key", std::string(32, '\0')},
+       }) {
+    const fs::path p = dir / name;
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    if (!content.empty()) assert(::write(fd, content.data(), content.size()) == ssize_t(content.size()));
+    ::close(fd);
+    expect_refused(p.string());
+  }
+
+  fs::remove_all(dir);
+}
+
+// CRU-L2: BaseCache::Insert replacement and EvictForLocked must not underflow or drift total_bytes_
+// when std::bad_alloc is thrown inside Insert.
+void TestBaseCacheOomNoUnderflow() {
+  const auto make_snap = [](int seed) {
+    auto s = std::make_shared<ConversationSnapshot>();
+    s->hist.resize(kStateBlockRows);
+    std::iota(s->hist.begin(), s->hist.end(), seed);
+    s->bytes = SnapshotBytes(4096);
+    return std::shared_ptr<const ConversationSnapshot>(std::move(s));
+  };
+  StateTenant tenant{};
+  tenant[0] = 0x55;
+  const auto snap_a = make_snap(100);
+  const auto snap_b = make_snap(200);
+  const auto snap_b_replacement = make_snap(200);
+  const auto snap_c = make_snap(300);
+  const size_t charge = pd::BaseCache::EntryCharge(*snap_a);
+  assert(charge == pd::BaseCache::EntryCharge(*snap_b));
+  assert(charge == pd::BaseCache::EntryCharge(*snap_b_replacement));
+  assert(charge == pd::BaseCache::EntryCharge(*snap_c));
+
+  // Case 1: OOM during replacement path (garbage.push_back throws on first alloc).
+  for (long fail_at = 0; fail_at < 8; ++fail_at) {
+    pd::BaseCache cache(charge * 2);
+    cache.Insert(tenant, snap_a);
+    cache.Insert(tenant, snap_b);
+    assert(cache.Size() == 2 && cache.Bytes() == charge * 2);
+    bool threw = false;
+    g_pd_fail_after = fail_at;
+    try {
+      cache.Insert(tenant, snap_b_replacement);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    g_pd_fail_after = -1;
+    // Invariant: Bytes() MUST always equal Size() * charge (never decremented without erase!).
+    assert(cache.Bytes() == cache.Size() * charge);
+    // Draining all entries must reach exactly 0 bytes with zero size_t underflow.
+    while (cache.EvictOldest()) {
+      assert(cache.Bytes() == cache.Size() * charge);
+    }
+    assert(cache.Size() == 0 && cache.Bytes() == 0);
+    if (!threw) break;
+  }
+
+  // Case 2: OOM during EvictForLocked path (budget full, inserting C evicts oldest A).
+  for (long fail_at = 0; fail_at < 8; ++fail_at) {
+    pd::BaseCache cache(charge * 2);
+    cache.Insert(tenant, snap_a);
+    cache.Insert(tenant, snap_b);
+    assert(cache.Size() == 2 && cache.Bytes() == charge * 2);
+    bool threw = false;
+    g_pd_fail_after = fail_at;
+    try {
+      cache.Insert(tenant, snap_c);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    g_pd_fail_after = -1;
+    assert(cache.Bytes() == cache.Size() * charge);
+    while (cache.EvictOldest()) {
+      assert(cache.Bytes() == cache.Size() * charge);
+    }
+    assert(cache.Size() == 0 && cache.Bytes() == 0);
+    if (!threw) break;
+  }
+}
+
 static void TestPoisonedProducerRefusesBeforeAnyPrefill() {
   MockEngine engine;
   engine.context = 16384;
@@ -307,14 +593,16 @@ static void TestPoisonedProducerRefusesBeforeAnyPrefill() {
   pd::Options opts;
   opts.usb4 = std::array<int,4>{3,4,5,6};
   opts.streams = std::make_shared<pd::wire::HostStreams>(*opts.usb4);
-  int key = memfd_create("usb4-key", MFD_CLOEXEC);
+  char key_path[] = "/tmp/usb4-key-XXXXXX";
+  const int key = mkstemp(key_path);
   assert(key >= 0);
   std::string bytes(32, 'a');
   assert(fchmod(key, 0600) == 0);
   assert(write(key, bytes.data(), bytes.size()) == 32);
-  opts.key_file = "/proc/self/fd/" + std::to_string(key);
-  auto config = pd::LoadConfig(opts);
   close(key);
+  opts.key_file = key_path;
+  auto config = pd::LoadConfig(opts);
+  std::filesystem::remove(key_path);
   assert(config.streams == opts.streams);
   opts.streams->poisoned = true;
   BatchCacheHooks cache;
@@ -362,6 +650,78 @@ static void TestTransferFenceReleasesRequest() {
   const auto events = session.Prefill(1);
   assert(events.size() == 1 && events[0].error == "USB4 group fenced");
   assert(!events[0].token && !session.Active() && !session.Poisoned());
+}
+
+// The cache against a plain model of its rule: the most whole shared blocks win, the last use breaks a tie, an equal key
+// is replaced, and the least recently used entries leave first.
+static void TestBaseCacheEqualsAPlainModel() {
+  struct Kept { StateTenant tenant; std::shared_ptr<const ConversationSnapshot> snapshot; size_t bytes; uint64_t tick; };
+  std::mt19937 rng(17);
+  const auto ids = [&] {
+    std::vector<int> out;
+    for (int blocks = int(rng() % 5); blocks > 0; --blocks) {
+      out.insert(out.end(), kStateBlockRows, int(rng() % 4 == 0));
+      if (rng() % 6 == 0) out[out.size() - (rng() % 2 ? 1 : kStateBlockRows)] = 9;  // the first or the last token of a block
+    }
+    out.insert(out.end(), rng() % 3, 5);
+    return out;
+  };
+  size_t hits = 0, evicted = 0, ties = 0;
+  for (int round = 0; round < 40; ++round) {
+    std::vector<Kept> model;
+    uint64_t clock = 0;
+    ConversationSnapshot one;
+    one.hist.resize(2 * kStateBlockRows);
+    one.bytes = SnapshotBytes(4096);
+    const size_t limit = pd::BaseCache::EntryCharge(one) * (1 + rng() % 6) + rng() % (1 << 16);
+    pd::BaseCache cache(limit);
+    const auto used = [&] { size_t sum = 0; for (const Kept& k : model) sum += k.bytes; return sum; };
+    const auto oldest = [&] { return std::min_element(model.begin(), model.end(), [](auto& a, auto& b) { return a.tick < b.tick; }); };
+    for (int op = 0; op < 120; ++op) {
+      StateTenant tenant{};
+      tenant[0] = uint8_t(rng() % 2);
+      if (rng() % 2) {
+        auto made = std::make_shared<ConversationSnapshot>();
+        made->hist = ids();
+        made->bytes = SnapshotBytes(4096);
+        std::shared_ptr<const ConversationSnapshot> snapshot = std::move(made);
+        if (rng() % 5 == 0 && !model.empty()) snapshot = model[rng() % model.size()].snapshot;  // the same object again
+        const size_t bytes = pd::BaseCache::EntryCharge(*snapshot);
+        cache.Insert(tenant, snapshot);
+        if (snapshot->hist.size() >= kStateBlockRows && bytes <= limit) {
+          std::erase_if(model, [&](const Kept& k) { return k.tenant == tenant && k.snapshot->hist == snapshot->hist; });
+          while (used() + bytes > limit) model.erase(oldest()), ++evicted;
+          model.push_back({tenant, snapshot, bytes, ++clock});
+        }
+      } else if (rng() % 12 == 0) {
+        assert(cache.EvictOldest() == !model.empty());
+        if (!model.empty()) model.erase(oldest());
+      } else {
+        const auto prompt = ids();
+        const size_t least = rng() % 3 ? kStateBlockRows : 2 * kStateBlockRows - rng() % 2;
+        Kept* best = nullptr;
+        size_t blocks = 0;
+        for (Kept& k : model) {
+          const auto& hist = k.snapshot->hist;
+          const size_t common = size_t(std::mismatch(hist.begin(), hist.end(), prompt.begin(), prompt.end()).first - hist.begin());
+          const size_t shared = common / kStateBlockRows;
+          if (k.tenant != tenant || !shared || prompt.size() < least || shared * kStateBlockRows < least) continue;
+          ties += best && shared == blocks;
+          if (shared > blocks || (shared == blocks && k.tick > best->tick)) best = &k, blocks = shared;
+        }
+        const auto got = cache.FindLongestPrefix(prompt, tenant, least);
+        assert(got.snapshot == (best ? best->snapshot : nullptr));
+        if (best) {
+          assert(got.blocks && *got.blocks == blocks);
+          best->tick = ++clock;
+          ++hits;
+        }
+      }
+      assert(cache.Size() == model.size() && cache.Bytes() == used());
+    }
+  }
+  std::fprintf(stderr, "base cache model: %zu hits, %zu ties, %zu evictions\n", hits, ties, evicted);
+  assert(hits > 200 && ties > 50 && evicted > 50);
 }
 
 static void TestCacheBaseBudget() {
@@ -645,10 +1005,26 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
             }
           }
         }
+        std::fill(dst_page.begin(), dst_page.end(), 0xa5);
         crucible::GatherSnapshotToPagedQsaPage(layout, p, total_tokens, offsets, snap, dst_page.data());
         assert(dst_page == expected_page);
       }
+      crucible::GatherSnapshotToPagedQsaPage(layout, num_pages, total_tokens, offsets, snap, dst_page.data());
+      assert(std::ranges::all_of(dst_page, [](uint8_t byte) { return byte == 0; }));
     }
+  }
+
+  // An odd BF16 dimension leaves an unwritten half-word in each row of a full page.
+  {
+    const auto padded = crucible::PagedQsaLayout::Make(1, kQsaKvLayoutFp16, true, 127);
+    const std::array<crucible::PagedQsaLayerOffsets, 1> offsets{};
+    SnapshotBytes snap(padded.page_payload_bytes);
+    std::vector<uint8_t> page(padded.page_payload_bytes, 0xa5);
+    crucible::WriteSnapshotRange(snap, 0, page.data(), page.size());
+    crucible::GatherSnapshotToPagedQsaPage(padded, 0, 64, offsets, snap, page.data());
+    const size_t covered = padded.k_page_bytes + padded.v_page_bytes + size_t(padded.PoolWordsPerDim()) * 64;
+    assert(page[covered - 1] == 0xa5 && covered < page.size());
+    assert(std::all_of(page.begin() + covered, page.end(), [](uint8_t byte) { return byte == 0; }));
   }
 
   // 2. End-to-end SavePaged -> pd::Publish -> pd::Receiver (empty BaseLookup) -> RestorePaged with MtpHeld.
@@ -830,9 +1206,9 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
   assert(base_cache.Size() == 2);
 
   // 3. Strict tenant isolation: tenant_2 must NOT see tenant_1's cached base.
-  assert(!base_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+  assert(!base_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows).snapshot);
   // tenant_1 DOES see A's snapshot even though Receiver::base_ is now B.
-  auto hit = base_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+  auto hit = base_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows).snapshot;
   assert(hit && hit->hist == prompt_a);
 
   // 4. Receive A2 on tenant_1: Receiver uses BaseLookup (A) for delta reuse and verifies SHA-256.
@@ -936,8 +1312,8 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
     replace_cache.Insert(tenant_1, b2);
     assert(replace_cache.Size() == 1);
     assert(replace_cache.Bytes() == charge_b2);
-    assert(!replace_cache.FindLongestPrefix(prompt_a, tenant_1, kStateBlockRows));
-    auto found_b2 = replace_cache.FindLongestPrefix(prompt_b, tenant_1, kStateBlockRows);
+    assert(!replace_cache.FindLongestPrefix(prompt_a, tenant_1, kStateBlockRows).snapshot);
+    auto found_b2 = replace_cache.FindLongestPrefix(prompt_b, tenant_1, kStateBlockRows).snapshot;
     assert(found_b2 == b2);
   }
 
@@ -947,9 +1323,9 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
     std::atomic<bool> stop{false};
     std::thread reader([&] {
       while (!stop.load(std::memory_order_relaxed)) {
-        auto found = conc_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+        auto found = conc_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows).snapshot;
         if (found) assert(found->hist == prompt_a);
-        assert(!conc_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+        assert(!conc_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows).snapshot);
       }
     });
     for (int iter = 0; iter < 64; ++iter) {
@@ -971,8 +1347,12 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
 }
 
 int main() {
+  TestPagedPdBridgeCtorOomFreesStk();
   TestCacheBaseBudget();
   TestKeyFileMustBePrivate();
+  TestKeyFileHardening();
+  TestBaseCacheOomNoUnderflow();
+  TestBaseCacheEqualsAPlainModel();
   TestTransferFenceReleasesRequest();
   TestPoisonedProducerRefusesBeforeAnyPrefill();
   pd::Config cfg{};
@@ -984,14 +1364,14 @@ int main() {
   pd::Options options;
   // A matching full causal block permits negotiation but never replaces a byte digest.
   std::vector<int> prior(kStateBlockRows + 1, 7), incoming = prior;
-  assert(pd::MayReuse(prior, incoming));
+  assert(pd::SharedBlocks(prior, incoming) == 1);
   incoming.back()++;
-  assert(pd::MayReuse(prior, incoming));
+  assert(pd::SharedBlocks(prior, incoming) == 1);
   incoming[kStateBlockRows - 1]++;
-  assert(!pd::MayReuse(prior, incoming));
+  assert(pd::SharedBlocks(prior, incoming) == 0);
   prior.resize(kStateBlockRows - 1);
-  assert(!pd::MayReuse(prior, prior));
-  assert(!pd::MayReuse(incoming, prior));
+  assert(pd::SharedBlocks(prior, prior) == 0);
+  assert(pd::SharedBlocks(incoming, prior) == 0);
   Engine e;
   constexpr int n = 8320;
   for (int i = 0; i < 2; ++i) {

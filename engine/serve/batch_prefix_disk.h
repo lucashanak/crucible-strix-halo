@@ -49,9 +49,10 @@ void BatchPrefixCacheT<E>::OpenDisk(crucible::StateDiskOptions options, uint64_t
 template <class E>
 crucible::BatchStage BatchPrefixCacheT<E>::Stage(const crucible::ServeRequest& r, size_t floor,
                                                  const crucible::BatchStageQueue& queue) {
-  const auto key = Key(r, r.ids);
+  std::vector<int> storage;
+  const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
   const double now = crucible::GenerationNow();
-  read_queue_.Saw(key, queue.position, now);
+  read_queue_.Saw(key, r.tenant, queue.position, now);
   const auto room_now = [&] {
     return crucible::StageRoom(disk_->Disk().StagedBytes(), HostAvailable(), cache_.HostReserve(),
                                disk_->Disk().UnallocatedReadBytes());
@@ -60,21 +61,20 @@ crucible::BatchStage BatchPrefixCacheT<E>::Stage(const crucible::ServeRequest& r
   const size_t below = std::max(floor, Peek(r));
   const auto status = disk_->StageWith(Query(r, key), below, [&](const crucible::StateMeta& meta) {
     if (!queue.read) return crucible::StageAdmit{0, "queued"};
-    const auto behind = [&](std::span<const int> point) {
+    const auto behind = [&](std::span<const int> point, const crucible::ConversationPolicy& policy) {
       // Start plan B3: any live point (MayTake), not only one of a turn behind (Behind). b3-fix: a point of a session
       // in a slot too, through the disk, when it has the disk's minimum length (MayTakeFor).
-      return read_queue_.MayTakeFor(point, key, queue.position, queue.in_slot && queue.in_slot(point),
-                                    disk_->Disk().MinTokens());
+      return read_queue_.MayTakeFor(point, policy.tenant, key, r.tenant, queue.position,
+                                    queue.in_slot && queue.in_slot(point, policy.tenant), disk_->Disk().MinTokens());
     };
     // Fix 2 (cause.md items 7 and 8): a point leaves only when its state is on disk or queued (Took gives its tag);
     // a refused spill keeps the point in the cache (kept=1, no tag) and names the disk's reason.
-    const auto taken = [&](std::span<const int> point, size_t bytes, bool spilled) {
-      // cand-fri merge of W1 and fix 2: the evicted point's tenant is not in this callback, so the check uses the
-      // local tenant (every state today). For another tenant's point the answer can only keep or drop a host copy;
-      // a restore still matches the whole policy, so no state crosses tenants. Follow-up: pass the victim's policy.
-      const bool out = spilled || disk_->Holds(point, Policy(crucible::kLocalTenant));
+    const auto taken = [&](std::span<const int> point, const crucible::ConversationPolicy& policy, size_t bytes,
+                           bool spilled) {
+      // With the point's own policy (its tenant): a state of the same tokens of another tenant does not keep this one.
+      const bool out = spilled || disk_->Holds(point, policy);
       const char* disk = spilled ? "queued" : out ? "present" : "refused";
-      const uint64_t tag = out ? read_queue_.Took(point) : 0;
+      const uint64_t tag = out ? read_queue_.Took(point, policy.tenant) : 0;
       std::fprintf(stderr, "state_disk host_evict tokens=%zu bytes=%zu reason=read_ahead disk=%s spill=%s kept=%d "
                    "tag=%llu position=%zu job=%llu\n", point.size(), bytes, disk,
                    crucible::StageReason(spilled ? "" : disk_->LastSpill()).c_str(), int(!out),
@@ -85,8 +85,10 @@ crucible::BatchStage BatchPrefixCacheT<E>::Stage(const crucible::ServeRequest& r
     // and keeps kStageKeepFree; the guard then uses only memory that is free now (ReadRoom).
     auto& disk = disk_->Disk();
     const auto retention = meta.shared ? crucible::CacheRetention::Shared : crucible::CacheRetention::Session;
-    if (!cache_.MakeRoom(meta.payload, HostAvailable() + disk.QueuedBytes(), behind, taken, crucible::kStageKeepFree,
-                         retention)) {
+    if (!cache_.MakeRoom(meta.payload,
+                         crucible::StageMakeRoomAvailable(HostAvailable(), disk.QueuedBytes(),
+                                                          disk.UnallocatedReadBytes()),
+                         behind, taken, crucible::kStageKeepFree, retention)) {
       const std::string_view refused = cache_.LastRefusal();
       if (refused == "spill") return crucible::StageAdmit{0, SpillRefusal(disk_->LastSpill())};
       return crucible::StageAdmit{0, refused == "host" ? "room" : cache_.LastRefusal()};
@@ -103,7 +105,8 @@ crucible::BatchStage BatchPrefixCacheT<E>::Stage(const crucible::ServeRequest& r
   // `tag`: a read took this turn's host point earlier (host_evict tag=); the turn line carries it (state_disk_tag).
   // Start plan B1a: the best disk state's length also for a refused read, and what the read waits for.
   return {crucible::StageName(status.state), status.state == crucible::StageState::None ? 0 : status.tokens,
-          crucible::StageReason(status.reason), read_queue_.TagOf(key), status.tokens, crucible::StageWaitCause(status)};
+          crucible::StageReason(status.reason), read_queue_.TagOf(key, r.tenant), status.tokens,
+          crucible::StageWaitCause(status)};
 }
 
 template <class E>

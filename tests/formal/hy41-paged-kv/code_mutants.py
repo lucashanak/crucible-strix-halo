@@ -21,6 +21,10 @@ from replay import FLAGS, HERE, REPO, build, run
 HOST_TEST = 'tests/hy4flash/test_hy4flash_paged_kv.cc'
 HOST_TEST_HEADER = 'tests/spill_test_helpers.h'
 STORE = 'runtime/host_checkpoint_store.h'
+POOL = 'runtime/kv_page_pool.h'
+SEGMENTS = 'runtime/kv_page_pool_segments.h'
+EVICTION = 'runtime/kv_page_pool_eviction.h'
+CONTROLLER = 'runtime/kv_segment_controller.h'
 
 # name: (program, path under engine/, exact single-occurrence old text, replacement text)
 MUTANTS = {
@@ -180,9 +184,188 @@ MUTANTS = {
     'pool-shrink-keeps-grandchildren': (
         'conformance',
         'runtime/kv_page_pool_segments.h',
-        '    EvictColdSubtree(child, retiring_seg_id, clock, allow_spill_retiring);\n',
-        '    if (!nodes_[child].children.empty()) return;\n'
-        '    EvictColdSubtree(child, retiring_seg_id, clock, allow_spill_retiring);\n',
+        '    while (!nodes_[id].children.empty()) id = nodes_[id].children.back();\n',
+        '    while (!nodes_[id].children.empty()) {\n'
+        '      id = nodes_[id].children.back();\n'
+        '      if (!nodes_[id].children.empty()) return;\n'
+        '    }\n',
+    ),
+    # The eviction order of cold pages (#375).
+    'pool-leaf-goes-last': (
+        'conformance',
+        POOL,
+        'if (!leaves.empty() && nodes_[leaves.back()].last_use > node.last_use) {',
+        'if (false && !leaves.empty()) {',
+    ),
+    'pool-release-keeps-stamp': (
+        'conformance',
+        POOL,
+        '    ++use_clock_;\n',
+        '',
+    ),
+    'pool-reload-keeps-use': (
+        'conformance',
+        POOL,
+        '    RestartUse(parent);  // Before the pin, which would give the parent alone a new use.\n',
+        '',
+    ),
+    'pool-reload-uses-parent-only': (
+        'conformance',
+        POOL,
+        'for (uint32_t up = node_id; up != kInvalidTreeNode && nodes_[up].last_use < use_clock_; up = nodes_[up].parent) {',
+        'for (uint32_t up = node_id; up == node_id; up = kInvalidTreeNode) {',
+    ),
+    'pool-attach-keeps-use': (
+        'conformance',
+        POOL,
+        '    RestartUse(it->second);\n',
+        '',
+    ),
+    'pool-attach-keeps-expiry': (
+        'conformance',
+        POOL,
+        '    RestartColdAge(it->second);  // A resume can use these pages again.\n',
+        '',
+    ),
+    # Contraction and the scan for stranded pages (#297).
+    'pool-shrink-evicts-cold-tail': (
+        'conformance',
+        SEGMENTS,
+        'for (int32_t pid = seg_begin; pid < seg_end; ++pid) evict_from(pid, allow_spill_cold);',
+        'for (int32_t pid = seg_begin; pid < seg_end; ++pid) evict_from(pid, true);',
+    ),
+    'pool-shrink-expired-last': (
+        'conformance',
+        SEGMENTS,
+        '    while (!evicted && expired_cold_pages_ > 0 && next_expired < seg_begin)',
+        '    if (reason != ShrinkReason::Idle) {\n'
+        '      evicted = EvictOneColdLeaf(clock, /*allow_spill=*/false, EvictOrder::LeastRecentlyUsed).evicted;\n'
+        '    }\n'
+        '    while (!evicted && expired_cold_pages_ > 0 && next_expired < seg_begin)',
+    ),
+    'pool-contraction-unproven-first': (
+        'conformance',
+        SEGMENTS,
+        'EvictOneColdLeaf(clock, /*allow_spill=*/false, EvictOrder::LeastRecentlyUsed)',
+        'EvictOneColdLeaf(clock, /*allow_spill=*/false, EvictOrder::UnprovenFirst)',
+    ),
+    'pool-allocation-by-use': (
+        'conformance',
+        POOL,
+        'EvictOrder order = EvictOrder::UnprovenFirst);',
+        'EvictOrder order = EvictOrder::LeastRecentlyUsed);',
+    ),
+    # The price of a leaf after a partial state on its path (#714).
+    'pool-price-ignores-partial-rows': (
+        'conformance',
+        EVICTION,
+        '        rows = std::min(rows, distance * kKvPageTokens - state.suffix.size());\n',
+        '',
+    ),
+    'pool-price-ignores-partial-pages': (
+        'conformance',
+        EVICTION,
+        '      exclusive = std::min(exclusive, distance);\n',
+        '',
+    ),
+    'pool-price-ignores-suffix': (
+        'conformance',
+        EVICTION,
+        '          std::equal(state.suffix.begin(), state.suffix.end(), nodes_[path[distance - 1]].tokens.begin())) {',
+        '          true) {',
+    ),
+    'pool-price-ignores-page-key': (
+        'conformance',
+        EVICTION,
+        '      if (*state.node != path[distance]) continue;\n',
+        '',
+    ),
+    'seg-price-forgets-tails': (
+        'conformance',
+        CONTROLLER,
+        '        if (entry.last_full_key) {\n',
+        '        if (false && entry.last_full_key) {\n',
+    ),
+    'pool-shrink-forgets-binding': (
+        'conformance',
+        SEGMENTS,
+        'for (size_t at = ends[tail_page]; at < ends[tail_page + 1]; ++at) {',
+        'for (size_t at = ends[tail_page] + 1; at < ends[tail_page + 1]; ++at) {',
+    ),
+    'pool-shrink-forgets-remap': (
+        'conformance',
+        SEGMENTS,
+        '      if (seq->mapping_generation <= generation_before) res.remapped_seq_ids.push_back(seq->request_id);\n',
+        '      (void)generation_before;\n',
+    ),
+    'pool-idle-ignores-room': (
+        'conformance',
+        SEGMENTS,
+        '  return room >= tail.pages_active + tail.pages_cold - tail.pages_expired;',
+        '  return room + 1 > 0;',
+    ),
+    'pool-idle-keeps-tail-with-cold-page': (
+        'conformance',
+        SEGMENTS,
+        '  return room >= tail.pages_active + tail.pages_cold - tail.pages_expired;',
+        '  return tail.pages_cold == tail.pages_expired && room >= tail.pages_active;',
+    ),
+    'pool-cold-move-keeps-node': (
+        'conformance',
+        SEGMENTS,
+        '  nodes_[dst.tree_node].page_id = dst_pid;\n  src = PageDesc{};',
+        '  src = PageDesc{};',
+    ),
+    'pool-cold-move-not-copied': (
+        'conformance',
+        SEGMENTS,
+        '    RelocateColdPage(src_pid, dst_pid);\n'
+        '    res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});',
+        '    RelocateColdPage(src_pid, dst_pid);',
+    ),
+    'pool-stranded-marks-own-page': (
+        'conformance',
+        SEGMENTS,
+        '    for (; id != kInvalidTreeNode && nodes_[id].reach_mark != reach_scan_; id = nodes_[id].parent) {\n'
+        '      nodes_[id].reach_mark = reach_scan_;\n'
+        '    }',
+        '    nodes_[id].reach_mark = reach_scan_;',
+    ),
+    'pool-stranded-forgets-payloads': (
+        'conformance',
+        SEGMENTS,
+        'if (node.gdp_checkpoint && stored(node.gdp_checkpoint->checkpoint_id)) reach(id);',
+        '(void)stored;',
+    ),
+    'pool-stranded-skips-aged': (
+        'conformance',
+        SEGMENTS,
+        'if (page.state != PageState::ColdCached || nodes_[page.tree_node].reach_mark == reach_scan_) continue;',
+        'if (page.state != PageState::ColdCached || page.expired || nodes_[page.tree_node].reach_mark == reach_scan_) continue;',
+    ),
+    'pool-stranded-keeps-use': (
+        'conformance',
+        SEGMENTS,
+        '    node.last_use = 0;\n',
+        '',
+    ),
+    'pool-stranded-keeps-tier': (
+        'conformance',
+        SEGMENTS,
+        '    node.proven = false;\n',
+        '',
+    ),
+    'seg-stranded-scan-with-disk': (
+        'conformance',
+        CONTROLLER,
+        'spill_store_ ? std::nullopt : checkpoints_.OffGridNodes()',
+        'checkpoints_.OffGridNodes()',
+    ),
+    'seg-stranded-forgets-tails': (
+        'conformance',
+        CONTROLLER,
+        'pool_.ExpireStrandedPages(ElapsedSeconds(), *off_grid,',
+        'pool_.ExpireStrandedPages(ElapsedSeconds(), {},',
     ),
     'pool-fork-drop-ref-inc': (
         'conformance',
@@ -296,8 +479,8 @@ MUTANTS = {
     'store-rank-without-incoming': (
         'conformance',
         STORE,
-        '      const auto ranked = Rank(incoming);',
-        '      const auto ranked = Rank();',
+        '      auto ranked = Rank(incoming);',
+        '      auto ranked = Rank();',
     ),
     'store-tail-place-dropped': (
         'conformance',
@@ -425,21 +608,82 @@ MUTANTS = {
         '      while (before != index.end() && !all[before->second].at.tokens) before = index.find(all[before->second].record->before);',
         '      if (before != index.end() && !all[before->second].at.tokens) before = index.end();',
     ),
+    'store-shared-short-header': (
+        'conformance',
+        STORE,
+        'if (entry.TokenCount() >= kKvPageTokens) entry.record.shared_use = ++shared_uses_;',
+        'entry.record.shared_use = ++shared_uses_;',
+    ),
+    'hy4-shared-skip-resume': (
+        'host',
+        'ffi/hy4flash_paged_kv.h',
+        '    checkpoints_.MarkSharedGridPrefix(seq, shared_start, out.matched_tokens);',
+        '',
+    ),
+    'store-shared-other-tenant': (
+        'conformance',
+        STORE,
+        'if (const auto meta = pool_.GetGdpCheckpoint(seq, tokens / kKvPageTokens - 1)) MarkSharedGrid(meta->checkpoint_id);',
+        'for (const auto& [cid, e] : grid_) MarkSharedGrid(cid);',
+    ),
+    'store-shared-not-end': (
+        'conformance',
+        STORE,
+        'continued != 1 || (record && record->shared_use)',
+        'continued != 1',
+    ),
+    'store-shared-no-reserve': (
+        'conformance',
+        STORE,
+        '      ReserveSharedStarts(ranked, budget);',
+        '',
+    ),
+    'store-shared-double-reserve': (
+        'conformance',
+        STORE,
+        'size_t room = budget / 4;',
+        'size_t room = budget / 2;',
+    ),
+    'store-shared-oldest': (
+        'conformance',
+        STORE,
+        'std::ranges::sort(shared, std::greater<>()',
+        'std::ranges::sort(shared, std::less<>()',
+    ),
+    'store-shared-pinned': (
+        'conformance',
+        STORE,
+        'ordinary ? ordinary : reserved;',
+        'ordinary;',
+    ),
+    'store-shared-skip-grid': (
+        'conformance',
+        STORE,
+        'it->second.record.shared_use = ++shared_uses_;',
+        '(void)it;',
+    ),
+    'store-shared-skip-tail': (
+        'conformance',
+        STORE,
+        'entry.record.shared_use = ++shared_uses_;',
+        '(void)entry;',
+    ),
     'store-fork-is-no-end': (
         'conformance',
         STORE,
-        '      if (end.continued == 1) continue;',
-        '      if (end.continued) continue;',
+        '      if (!end.IsEnd()) continue;',
+        '      if (end.continued && !(end.record && end.record->shared_use)) continue;',
     ),
     'store-end-walk-passes-fork': (
         'conformance',
         STORE,
-        'at != kNone && all[at].continued == 1; at = all[at].before)',
+        'at != kNone && !all[at].IsEnd(); at = all[at].before)',
         'at != kNone; at = all[at].before)',
     ),
 }
 
 CONTROLS = ('control-conformance', 'control-host')
+BUSY_RUNS = 3
 
 
 def write_tree(name, root):
@@ -475,6 +719,7 @@ def compile_program(program, root):
 
 def run_program(program, root, traces):
     if program == 'conformance':
+        shutil.rmtree(root / 'scratch', ignore_errors=True)
         (root / 'scratch').mkdir()
         return run(root / program, traces, root / 'scratch')
     return subprocess.run([str(root / program)], timeout=600, check=False, capture_output=True, text=True)
@@ -513,7 +758,11 @@ def main():
         traces = HERE / 'traces.itf.jsonl.gz'
         # Run binaries sequentially so async disk spill tests never contend on I/O under parallel load.
         for name, root in roots.items():
-            result = run_program(programs[name], root, traces)
+            # On a busy machine an admission wait can end too early. Only a failure that comes back is a result.
+            for _ in range(BUSY_RUNS):
+                result = run_program(programs[name], root, traces)
+                if 'kv_pool_busy' not in first_failure(result):
+                    break
             shutil.rmtree(root)
             failed = result.returncode != 0
             if name in CONTROLS and failed:

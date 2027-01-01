@@ -12,7 +12,9 @@ pub(super) struct MoeFit {
     pub dflash: bool,
     pub dflash_tree: bool,
     pub serial: bool,
+    pub kv_min_segments: u64,
     pub pack: MoePack,
+    pub lora: Option<super::uma_fit::lora::LoraFit>,
     pub muse: Option<super::muse_fit::Draft>,
     pub hy4flash: Option<super::memory_fit::hy4flash::Arena>,
 }
@@ -44,6 +46,11 @@ impl MoeFit {
     /// Batch serve can receive a wider route than the launch default. The native reserve covers stock K.
     pub fn stage_bytes(self, qwen4: bool) -> u64 {
         super::stage_fit::batch_extra_bytes(qwen4, self.prefill, self.top_k, self.pack)
+    }
+
+    /// The QSA block scores of a context above 256K.
+    pub fn score_growth_bytes(self, ctx: i64) -> u64 {
+        super::stage_fit::score_growth_bytes(self.prefill, ctx)
     }
 
     // UploadDFlashWeights retains the 81 BF16 tensors until the device arena has a copy.

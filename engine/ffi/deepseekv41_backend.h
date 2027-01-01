@@ -8,7 +8,6 @@
 #include <bit>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -25,6 +24,7 @@
 #include "../model/deepseekv41/arena_plan.h"
 #include "../model/deepseekv41/config.h"
 #include "../model/deepseekv41/cpu_ref.h"
+#include "../model/deepseekv41/draft_overlay.h"
 #include "../model/deepseekv41/dspark.h"
 #include "../model/deepseekv41/geometry.h"
 #include "../model/deepseekv41/prefix_snapshot.h"
@@ -34,11 +34,13 @@
 #include "../runtime/constraint_vocab.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
+#include "../runtime/checkpoint_digest.h"
 #include "../runtime/sha256.h"
 #include "../serve/batch_conversation_cache.h"
 #include "../serve/logprobs.h"
 #include "backend.h"
 #include "deepseekv41_paged_kv.h"
+#include "deepseekv41_sampling.h"
 #include "plugin_batch_serve.h"
 
 namespace crucible::ffi::deepseekv41 {
@@ -108,7 +110,8 @@ inline std::string Dsv41FindTokenizerJson(const std::string& checkpoint) {
   const std::filesystem::path root(checkpoint);
   for (const auto& candidate : {root / "tokenizer.json", root / "tokenizer-compat" / "tokenizer.json"}) {
     std::error_code ec;
-    if (std::filesystem::is_regular_file(candidate, ec)) return candidate.string();
+    const auto st = std::filesystem::symlink_status(candidate, ec);
+    if (st.type() != std::filesystem::file_type::not_found) return candidate.string();
   }
   return {};
 }
@@ -117,17 +120,11 @@ inline std::string Dsv41FindTokenizerJson(const std::string& checkpoint) {
 inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int& think_end_out, int& dsml_out) {
   think_end_out = -1;
   dsml_out = -1;
-  if (tok_path.empty()) return;
-  static constexpr uint64_t kMaxTokenizerBytes = uint64_t{64} << 20;
-  std::error_code ec;
-  const uint64_t fsize = std::filesystem::file_size(tok_path, ec);
-  if (ec || fsize == 0 || fsize > kMaxTokenizerBytes) return;
-  std::ifstream in(tok_path, std::ios::binary);
-  if (!in) return;
-  std::string text(static_cast<size_t>(fsize), '\0');
-  in.read(text.data(), static_cast<std::streamsize>(text.size()));
-  text.resize(static_cast<size_t>(in.gcount()));
-  if (text.empty()) return;
+  if (tok_path.empty() || tok_path.find('\0') != std::string::npos) return;
+  static constexpr size_t kMaxTokenizerBytes = size_t{64} << 20;
+  const auto loaded = st::ReadRegularFileBounded(tok_path, kMaxTokenizerBytes);
+  if (!loaded || loaded->empty()) return;
+  const std::string& text = *loaded;
   static constexpr std::string_view kThinkEnd = "</think>";
   static constexpr std::string_view kDsml = "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c";
   int vocab_think_end = -1;
@@ -279,47 +276,6 @@ inline std::shared_ptr<crucible::Constraint> OpenDsv41Constraint(
   return grammar;
 }
 
-struct Dsv41Sampler {
-  sampling::Options base;
-  sampling::PhaseState state;
-  sampling::PenaltyHistory history;
-
-  Dsv41Sampler() = default;
-  Dsv41Sampler(const OpenRequest& req, const sampling::Options& options, int vocab)
-      : base(options), state(req.phases.InitialState()),
-        history(sampling::RequestPenalties(req.ids, base, req.phases, vocab)) {}
-
-  sampling::Phase Phase() const noexcept { return state.phase; }
-
-  int Draw(const OpenRequest& req, std::span<float> logits, uint64_t emitted,
-           crucible::Constraint* grammar = nullptr, std::vector<crucible::TokenLogprob>* out_logprobs = nullptr) const {
-    // Score raw model logits BEFORE applying penalties, matching batch_session.h.
-    if (out_logprobs && req.top_logprobs > 0 && emitted == 0) {
-      *out_logprobs = crucible::TopLogprobs(logits, req.top_logprobs);
-    }
-    const auto& opt = req.phases.Active(base, state.phase);
-    if (!grammar) {
-      if (opt.Penalized()) history.Apply(logits, opt);
-      return sampling::FromLogits(logits, opt).KeyedSample(opt.seed, req.ids.size() + emitted);
-    }
-    if (opt.Penalized()) {
-      return crucible::ChoosePenalized(*grammar, logits, opt, history, req.ids.size() + emitted);
-    }
-    if (opt.temperature > 0) {
-      return crucible::ChooseKeyed(*grammar, logits, opt, opt.seed, req.ids.size() + emitted);
-    }
-    const int greedy = GreedyHostToken(logits);
-    return crucible::ChooseGreedy(*grammar, greedy, [&]() {
-      return std::vector<float>(logits.begin(), logits.end());
-    });
-  }
-
-  void Commit(const sampling::Phases& phases, int token) {
-    if (history.Active()) history.Add(token);
-    state = phases.Step(state, token);
-  }
-};
-
 // ---------------------------------------------------------------------------
 // Shared prefix-cache policy, eligibility, charge, and capture helpers
 // (used identically by DeepseekV41HostSession and DeepseekV41GpuSession)
@@ -359,21 +315,22 @@ inline uint64_t HashDsv41EngramTokenMap(std::span<const int> token_map) {
 // tokenizer. The Engram rows, and so every KV row above them, depend on the token map that the server builds from
 // tokenizer.json. The map itself is not known yet when the session opens the folder, so the key holds the file's hash.
 // The map also enters the policy tenant of each page (Dsv41PolicyTenant).
-inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers, bool dspark) {
+inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers, bool dspark,
+                                      std::string_view draft_overlay_sha256 = {}) {
   const std::string tokenizer = Dsv41FindTokenizerJson(checkpoint);
   std::string sha = "none";
   if (!tokenizer.empty()) {
-    std::ifstream in(tokenizer, std::ios::binary);
+    static constexpr size_t kMaxTokenizerBytes = size_t{64} << 20;
+    const auto text = st::ReadRegularFileBounded(tokenizer, kMaxTokenizerBytes);
+    if (!text) throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
     crucible::Sha256 hash;
-    std::vector<char> buf(size_t{1} << 20);
-    while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
-      hash.Update(reinterpret_cast<const uint8_t*>(buf.data()), size_t(in.gcount()));
-    }
-    if (!in.eof() || in.bad()) throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
+    if (!text->empty()) hash.Update(reinterpret_cast<const uint8_t*>(text->data()), text->size());
     sha = hash.HexDigest();
   }
-  return "deepseekv41-kv-v3|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" + (dspark ? "1" : "0") +
-         "|tokenizer_sha256=" + sha;
+  std::string key = "deepseekv41-kv-v3|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" +
+                    (dspark ? "1" : "0") + "|tokenizer_sha256=" + sha;
+  if (dspark && !draft_overlay_sha256.empty()) key += "|draft_overlay_sha256=" + std::string(draft_overlay_sha256);
+  return key;
 }
 
 // Refuses a request on a checkpoint with Engram layers before the server installs the token map: the forward would
@@ -385,22 +342,25 @@ inline void CheckDsv41EngramReady(const crucible::deepseekv41::EngramHashState& 
 }
 
 inline crucible::StateTenant Dsv41PolicyTenant(const crucible::StateTenant& tenant,
-                                               const crucible::sampling::Phases& phases, uint64_t engram_map_gen) {
-  const crucible::StateTenant base = crucible::PhaseTenant(tenant, phases);
-  if (engram_map_gen == 0) return base;
-  const std::string tag = "dsv41-engram-map-v1:" + std::to_string(engram_map_gen);
-  crucible::Sha256 sha;
-  sha.Update(reinterpret_cast<const uint8_t*>(tag.data()), tag.size());
-  sha.Update(base.data(), base.size());
-  return sha.Digest();
+                                               const crucible::sampling::Phases& phases, uint64_t engram_map_gen,
+                                               std::string_view draft_overlay_sha256 = {}) {
+  crucible::StateTenant out = crucible::PhaseTenant(tenant, phases);
+  const auto fold = [&](std::string_view tag) {
+    crucible::Sha256 sha;
+    sha.Update(reinterpret_cast<const uint8_t*>(tag.data()), tag.size());
+    sha.Update(out.data(), out.size());
+    out = sha.Digest();
+  };
+  if (engram_map_gen != 0) fold("dsv41-engram-map-v1:" + std::to_string(engram_map_gen));
+  if (!draft_overlay_sha256.empty()) fold("dsv41-draft-overlay-v1:" + std::string(draft_overlay_sha256));
+  return out;
 }
 
 inline crucible::ConversationPolicy Dsv41ConversationPolicy(const OpenRequest& req, bool exact_mode,
-                                                            uint64_t engram_map_gen) {
-  crucible::ConversationPolicy p;
-  p.prefill_rows = 1;
-  p.dense = exact_mode;
-  p.tenant = Dsv41PolicyTenant(req.tenant, req.phases, engram_map_gen);
+                                                            uint64_t engram_map_gen,
+                                                            std::string_view draft_overlay_sha256 = {}) {
+  crucible::ConversationPolicy p{}; p.prefill_rows = 1; p.dense = exact_mode;
+  p.tenant = Dsv41PolicyTenant(req.tenant, req.phases, engram_map_gen, draft_overlay_sha256);
   return p;
 }
 
@@ -733,6 +693,15 @@ class DeepseekV41Session : public SessionBackend {
   LogitsTap logits_tap_;
   float draft_confidence_ = crucible::deepseekv41::kDsv41DraftConfidence;
 
+  // Publish after verification: CommitTarget runs before the accepted length is known.
+  static void RecordDraftPass(auto& sl, Events& events, int64_t proposed, int64_t accepted) {
+    sl.has_draft = true;
+    sl.draft_proposed += proposed;
+    sl.draft_accepted += accepted;
+    ++sl.draft_steps;
+    if (!events.empty()) CopyDraftCounts(events.back(), sl);
+  }
+
   // Verify commits each target token through the first mismatch. Drafts and discarded rows never change the phase.
   template <class Slot>
   static Event CommitTarget(Slot& sl, int token) {
@@ -799,7 +768,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
                          std::shared_ptr<const crucible::deepseekv41::DeepseekV41CpuModel> model,
                          std::shared_ptr<const crucible::deepseekv41::DeepseekV41DsparkCpuModel> dspark, int default_ctx,
                          const SessionConfig& sc, int prefill_rows,
-                         std::shared_ptr<Dsv41ConstraintBundle> constraints = nullptr)
+                         std::shared_ptr<Dsv41ConstraintBundle> constraints = nullptr, std::string vision_pack = "host")
       : cfg_(cfg),
         model_(std::move(model)),
         dspark_(std::move(dspark)),
@@ -807,7 +776,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
         session_cfg_(sc),
         prefill_rows_(std::max(1, prefill_rows)),
         slot_resume_(sc.slot_resume),
-        cache_(MakeDsv41HostCache(sc)) {
+        cache_(MakeDsv41HostCache(sc)), vision_pack_(std::move(vision_pack)) {
     if (sc.slots <= 0 || sc.slots > kDsv41MaxServeStreams) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 session: invalid slot count");
     }
@@ -919,7 +888,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     if (model_ && !slots_.empty()) CheckDsv41EngramReady(slots_.front().cpu_state.engram_hash);
     const bool exact_mode = crucible::NumericsExact();
     const bool needs_mtp = (dspark_ != nullptr && request.spec > 0);
-    const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_);
+    const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_, dspark_ ? dspark_->Weights().draft_overlay_sha256 : std::string_view{});
     const bool reuse = (model_ != nullptr && cache_ && cache_->Budget() > 0 && request.cache_control == "auto" &&
                         request.ids.size() > 1);
     std::vector<int> req_cache_key = crucible::deepseekv41::BuildDsv41CacheKey(request.ids, images, cfg_.vision);
@@ -1457,10 +1426,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       sl.cache_key.insert(sl.cache_key.end(), bslots[b].input_ids.begin(), bslots[b].input_ids.begin() + keep_steps);
       sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
       sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-      sl.has_draft = true;
-      sl.draft_proposed += static_cast<int64_t>(drafts_per_slot[b].size());
-      sl.draft_accepted += slot_accepted[b];
-      ++sl.draft_steps;
+      RecordDraftPass(sl, slot_events[b], static_cast<int64_t>(drafts_per_slot[b].size()), slot_accepted[b]);
       sl.decode_s += step_dt;
       out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
                  std::make_move_iterator(slot_events[b].end()));
@@ -1582,10 +1548,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     sl.cache_key.insert(sl.cache_key.end(), verify_ids.begin(), verify_ids.begin() + keep_steps);
     sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
     sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-    sl.has_draft = true;
-    sl.draft_proposed += k_draft;
-    sl.draft_accepted += accepted;
-    ++sl.draft_steps;
+    RecordDraftPass(sl, out, k_draft, accepted);
     sl.decode_s += (SteadyNowSeconds() - t0);
     if (finished) {
       FinalizeCompletedSlot(sl);
@@ -1626,35 +1589,11 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
 
  private:
   void EnsureChunkImagesEncoded(Slot& sl, size_t sub_off, size_t sub_end) {
-    for (size_t i = 0; i < sl.images.size(); ++i) {
-      const auto& img = sl.images[i];
-      const size_t img_s = static_cast<size_t>(img.offset);
-      const size_t img_e = static_cast<size_t>(img.End(cfg_.vision));
-      if (img_s < sub_end && img_e > sub_off && sl.encoded_image_flags[i] == 0u) {
-        const std::vector<uint8_t> rgb =
-            (i < sl.staged_images.size())
-                ? crucible::deepseekv41::ConsumeDsv41StagedImage(sl.staged_images[i], img)
-                : crucible::deepseekv41::ReadDsv41ImagePixels(img);
-        crucible::deepseekv41::Dsv41EncodedImageSpan span;
-        span.offset = img.offset;
-        span.end = img.End(cfg_.vision);
-        span.embeds = crucible::deepseekv41::BuildDsv41ImageSpanEmbedsHost(model_->Weights().vision, rgb.data(),
-                                                                          img.height, img.width, /*round_bf16=*/true);
-        sl.encoded_spans[i] = std::move(span);
-        sl.encoded_image_flags[i] = 1u;
-        ++vision_images_encoded_;
-      }
-    }
-  }
-
-  void ReleaseConsumedImageSpans(Slot& sl, size_t cursor_end) noexcept {
-    for (size_t i = 0; i < sl.encoded_spans.size(); ++i) {
-      if (sl.encoded_image_flags[i] == 1u && static_cast<size_t>(sl.encoded_spans[i].end) <= cursor_end) {
-        sl.encoded_spans[i].embeds.clear();
-        sl.encoded_spans[i].embeds.shrink_to_fit();
-        sl.encoded_image_flags[i] = 2u;
-      }
-    }
+    crucible::deepseekv41::EncodeDsv41ChunkImages(sl, cfg_, sub_off, sub_end, vision_tokens_, vision_pack_,
+                                                 sl.exact_mode, vision_images_encoded_, [&](const auto& img, const uint8_t* rgb) {
+      return crucible::deepseekv41::BuildDsv41ImageSpanEmbedsHost(model_->Weights().vision, rgb, img.height,
+                                                                  img.width, /*round_bf16=*/true);
+    });
   }
 
   void FinalizeCompletedSlot(Slot& sl) {
@@ -1800,10 +1739,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     ev.cache_bytes = cache_ ? cache_->Bytes() : 0u;
     ev.restore_seconds = sl.restore_s;
     ev.capture_seconds = sl.capture_s;
-    ev.has_draft = sl.has_draft;
-    ev.draft_proposed = sl.draft_proposed;
-    ev.draft_accepted = sl.draft_accepted;
-    ev.draft_steps = sl.draft_steps;
+    CopyDraftCounts(ev, sl);
     if (sl.grammar) ev.constraint_counts = sl.grammar->counts;
     return ev;
   }
@@ -1822,6 +1758,8 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
   uint64_t engram_map_gen_ = 0;
   uint64_t next_gen_ = 0;
   uint64_t slot_tick_ = 0;
+  VisionTokenCache vision_tokens_;
+  std::string vision_pack_;
   uint64_t vision_images_encoded_ = 0;
   std::vector<float> last_completed_logits_;
 };
@@ -1831,15 +1769,12 @@ class DeepseekV41HostEngine final : public EngineBackend {
   explicit DeepseekV41HostEngine(const LoadConfig& config, bool enable_vision = false)
       : cfg_(LoadValidatedConfig(config.checkpoint)) {
     const int req_ctx = config.context > 0 ? config.context : std::min(262144, cfg_.geom.max_position_embeddings);
-    if (req_ctx <= 0 || req_ctx > cfg_.geom.max_position_embeddings) {
+    if (req_ctx <= 0 || req_ctx > cfg_.geom.max_position_embeddings)
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 engine: context exceeds max_position_embeddings");
-    }
-    if (enable_vision && (!cfg_.has_vision || !cfg_.vision.IsValid())) {
+    if (enable_vision && (!cfg_.has_vision || !cfg_.vision.IsValid()))
       throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 engine: --vision 1 requested but checkpoint has no vision_config");
-    }
-    if (config.dsv41_expert_cache_mib != 0) {
+    if (config.dsv41_expert_cache_mib != 0)
       throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 expert streaming needs the GPU engine");
-    }
     info_.vocab = cfg_.geom.vocab_size;
     info_.context = req_ctx;
     info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows
@@ -1849,7 +1784,15 @@ class DeepseekV41HostEngine final : public EngineBackend {
     info_.hidden = cfg_.geom.hidden_size;
     info_.fake = false;
 
-    // Load weights into host reference model when small synthetic sharded weights exist alongside config.json.
+    // Validate optional DSpark draft overlay fail-closed on every host engine load (even config-only dirs).
+    crucible::deepseekv41::Dsv41DraftOverlay overlay;
+    if (!config.draft_overlay.empty() || !config.draft_overlay_sha256.empty()) {
+      try {
+        overlay = crucible::deepseekv41::Dsv41DraftOverlay(cfg_, config.mtp_window != 0,
+                                                           config.draft_overlay, config.draft_overlay_sha256);
+      } catch (const std::invalid_argument& e) { throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what()); }
+      catch (const std::exception& e) { throw Failure(CRUCIBLE_E_CONFIG, e.what()); }
+    }
     const std::filesystem::path root(config.checkpoint);
     const bool has_weights = std::filesystem::exists(root / "model.safetensors.index.json");
     if (has_weights && cfg_.geom.num_hidden_layers <= kDsv41MaxHostSimLayers &&
@@ -1858,18 +1801,16 @@ class DeepseekV41HostEngine final : public EngineBackend {
         auto weights = crucible::deepseekv41::LoadDeepseekV41HostCheckpoint(config.checkpoint, enable_vision);
         model_ = std::make_shared<crucible::deepseekv41::DeepseekV41CpuModel>(std::move(weights), req_ctx);
         if (config.mtp_window != 0 && cfg_.geom.num_nextn_predict_layers > 0) {
-          auto dspark_w = crucible::deepseekv41::LoadHostDsparkWeightsFromDir(config.checkpoint, cfg_);
+          auto dspark_w = overlay.Loaded()
+                              ? crucible::deepseekv41::LoadHostDsparkWeightsFromOverlay(overlay, cfg_)
+                              : crucible::deepseekv41::LoadHostDsparkWeightsFromDir(config.checkpoint, cfg_);
           if (dspark_w.loaded) {
-            dspark_ = std::make_shared<crucible::deepseekv41::DeepseekV41DsparkCpuModel>(
-                *model_, std::move(dspark_w));
+            dspark_ = std::make_shared<crucible::deepseekv41::DeepseekV41DsparkCpuModel>(*model_, std::move(dspark_w));
           }
         }
-      } catch (const Failure&) {
-        throw;
-      } catch (const std::exception& e) {
-        throw Failure(CRUCIBLE_E_CONFIG, e.what());
-      }
+      } catch (const Failure&) { throw; } catch (const std::exception& e) { throw Failure(CRUCIBLE_E_CONFIG, e.what()); }
     }
+    if (enable_vision && model_) vision_pack_ = CheckpointSha256(config.checkpoint);
     constraints_ = MakeDsv41ConstraintBundle(config.checkpoint, cfg_);
   }
 
@@ -1885,7 +1826,7 @@ class DeepseekV41HostEngine final : public EngineBackend {
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     return std::make_unique<DeepseekV41HostSession>(cfg_, model_, dspark_, info_.context, config, info_.prefill_rows,
-                                                    constraints_);
+                                                    constraints_, vision_pack_);
   }
 
  private:
@@ -1893,6 +1834,7 @@ class DeepseekV41HostEngine final : public EngineBackend {
   std::shared_ptr<const crucible::deepseekv41::DeepseekV41CpuModel> model_;
   std::shared_ptr<const crucible::deepseekv41::DeepseekV41DsparkCpuModel> dspark_;
   std::shared_ptr<Dsv41ConstraintBundle> constraints_;
+  std::string vision_pack_;
   EngineInfo info_;
 };
 
@@ -2005,12 +1947,15 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
       lc.dsv41_expert_trace = true;
     } else if (args.Is("--dsv41-expert-fingerprint")) {
       auto& digest = lc.dsv41_expert_fingerprint = std::string(args.Value());
-      if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos) {
+      if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos)
         args.Refuse("--dsv41-expert-fingerprint must be 64 lowercase hex characters");
-      }
-    } else {
-      return false;
-    }
+    } else if (args.Is("--draft-overlay")) {
+      lc.draft_overlay = std::string(args.Value());
+      if (lc.draft_overlay.empty()) args.Refuse("empty --draft-overlay path");
+    } else if (args.Is("--draft-overlay-sha256")) {
+      try { lc.draft_overlay_sha256 = crucible::deepseekv41::NormalizeDsv41OverlaySha256(args.Value()); }
+      catch (const std::exception& e) { args.Refuse(e.what()); }
+    } else { return false; }
     return true;
   }
 
@@ -2018,19 +1963,19 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
     const auto& [lc, sc] = std::tie(start.load, start.session);
     const auto refuse = [](const char* text) { RefuseServeStart(kCaps.family, text); };
     if (lc.dsv41_expert_cache_mib == 0 &&
-        (!lc.dsv41_expert_store.empty() || lc.dsv41_expert_trace || !lc.dsv41_expert_fingerprint.empty())) {
+        (!lc.dsv41_expert_store.empty() || lc.dsv41_expert_trace || !lc.dsv41_expert_fingerprint.empty()))
       refuse("--dsv41-expert-store/--dsv41-expert-trace/--dsv41-expert-fingerprint need --dsv41-expert-cache > 0");
-    }
+    if (!lc.draft_overlay_sha256.empty() && lc.draft_overlay.empty())
+      refuse("--draft-overlay-sha256 requires --draft-overlay");
+    if (!lc.draft_overlay.empty() && lc.mtp_window == 0)
+      refuse("--draft-overlay cannot be combined with --mtp-window 0 or --no-mtp");
     CheckPagedServeStart(kCaps.family, sc);
-    if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
+    if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0)
       refuse("cannot specify both --kv-pool-pages and --kv-pages-per-segment");
-    }
-    if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0)) {
+    if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0))
       refuse("--kv-min-segments/--kv-max-segments cannot be combined with --kv-pool-pages");
-    }
-    if (sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
+    if (sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments)
       refuse("--kv-min-segments cannot exceed --kv-max-segments");
-    }
   }
 
   static PluginServeStart ParseFlags(const ServeConfig& config, int max_context) {
@@ -2049,21 +1994,15 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
       if (ParseCommonServeFlag(args, limits, start) || ParsePagedServeFlag(args, start) ||
           ParsePoolFlag(args, start.session) || ParseExpertFlag(args, lc)) {
         if (args.Is("--state-dir") && start.session.state_dir.empty()) args.Refuse("--state-dir cannot be empty");
-      } else if (args.Is("--fit")) {
-        (void)args.Value();
-      } else if (args.Is("--no-mtp")) {
-        no_mtp = true;
-      } else if (!args.Is("--batch")) {
-        args.Refuse("unsupported flag " + args.Flag());
-      }
+      } else if (args.Is("--fit")) { (void)args.Value(); }
+      else if (args.Is("--no-mtp")) { no_mtp = true; }
+      else if (!args.Is("--batch")) { args.Refuse("unsupported flag " + args.Flag()); }
     }
+    if (no_mtp) lc.mtp_window = 0;
     CheckPoolFlags(start);
     CheckShortStreams(kCaps.family, start, "< --streams");
     CheckShortContext(kCaps.family, start, lc.context, "in 1..ctx-1");
-    if (lc.prefill_rows <= 0) {
-      lc.prefill_rows = std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, lc.context);
-    }
-    if (no_mtp) lc.mtp_window = 0;
+    if (lc.prefill_rows <= 0) lc.prefill_rows = std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, lc.context);
     start.session.slots = start.streams;
     return start;
   }

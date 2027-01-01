@@ -4,10 +4,12 @@
 // maps FatalError to a status and poisons the session after a device failure.
 // No HIP include: the CPU fake backend and the C++ tests use this header too.
 #pragma once
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -36,6 +38,7 @@ class FatalError : public std::runtime_error {
 
 namespace fatal_detail {
 inline thread_local FatalMode mode = FatalMode::kExit;
+inline thread_local std::shared_ptr<std::atomic_ulong> background;
 inline thread_local unsigned long recorded = 0;  // device failures that did not throw (kRecord, or during unwinding)
 }  // namespace fatal_detail
 
@@ -51,8 +54,34 @@ class FatalScope {
   FatalMode saved_;
 };
 
-inline FatalMode CurrentFatalMode() { return fatal_detail::mode; }
-inline unsigned long RecordedDeviceFailures() { return fatal_detail::recorded; }
+inline FatalMode CurrentFatalMode() noexcept { return fatal_detail::mode; }
+inline unsigned long RecordedDeviceFailures() noexcept {
+  const auto& background = fatal_detail::background;
+  return fatal_detail::recorded + (background ? background->load(std::memory_order_relaxed) : 0);
+}
+
+// Bind an asynchronous release to its owner at setup. The worker can outlive the owner's last
+// explicit drain, so it needs a counter that stays valid even if the owner thread ends.
+inline std::shared_ptr<std::atomic_ulong> BackgroundDeviceFailures() {
+  auto& count = fatal_detail::background;
+  if (!count) count = std::make_shared<std::atomic_ulong>(0);
+  return count;
+}
+
+// Transfer a helper's failures to the thread that returns the C ABI status.
+inline void RecordDeviceFailures(unsigned long count) noexcept { fatal_detail::recorded += count; }
+
+// Like HipFailed, retain the count if formatting the device error runs out of memory.
+[[noreturn]] [[gnu::cold]] inline void ThrowHipError(const char* context, const char* operation, const char* error) {
+  // The CLI serve guard maps ordinary errors to status 2 and rethrows C ABI errors.
+  const auto message = [&] { return std::string(context) + ": " + operation + ": " + error; };
+  if (CurrentFatalMode() == FatalMode::kExit) throw std::runtime_error(message());
+  ++fatal_detail::recorded;
+  std::fprintf(stderr, "%s: %s: %s\n", context, operation, error);
+  FatalError failure(FatalKind::kDevice, 1, message());
+  --fatal_detail::recorded;
+  throw failure;
+}
 
 // Prints message and a newline, then exits with exit_code or throws. A throw during stack unwinding would end the
 // process (std::terminate), so then it exits as before.
@@ -88,29 +117,32 @@ inline unsigned long RecordedDeviceFailures() { return fatal_detail::recorded; }
   return text;
 }
 
-// A failed HIP call (HIP_OK). kExit: print and exit(1), as before. kThrow: throw FatalError(kDevice), or record the
-// failure and return when the stack already unwinds from an earlier error (a destructor's hipFree). kRecord: record
-// and return. A return lets cleanup go on; the caller's state is uncertain after it, so the C layer poisons it.
+// A failed HIP call (HIP_OK). kExit: print and exit(1), as before. kThrow: increment recorded before any heap
+// allocation so OOM during message formatting still signals a device failure, then decrement once FatalError(kDevice)
+// is built to throw; during unwinding or in kRecord, keep the count incremented and return so cleanup completes.
 [[gnu::cold]] [[gnu::noinline]] inline void HipFailed(const char* error_text, const char* file, int line,
                                                     const char* expression) {
-  std::fprintf(stderr, "HIP error %s at %s:%d: %s\n", error_text, file, line, expression);
   const FatalMode mode = fatal_detail::mode;
+  if (mode != FatalMode::kExit) ++fatal_detail::recorded;
+  std::fprintf(stderr, "HIP error %s at %s:%d: %s\n", error_text, file, line, expression);
   if (mode == FatalMode::kExit) std::exit(1);
-  if (mode == FatalMode::kThrow && std::uncaught_exceptions() == 0)
-    throw FatalError(FatalKind::kDevice, 1,
-                     "HIP error " + std::string(error_text) + " at " + file + ":" + std::to_string(line) + ": " +
-                         expression);
-  ++fatal_detail::recorded;
+  if (mode == FatalMode::kThrow && std::uncaught_exceptions() == 0) {
+    FatalError err(FatalKind::kDevice, 1,
+                   "HIP error " + std::string(error_text) + " at " + file + ":" + std::to_string(line) + ": " +
+                       expression);
+    --fatal_detail::recorded;
+    throw err;
+  }
 }
 
 // A failed HIP call in a destructor or other cleanup (HIP_OK_CLEANUP). A destructor is noexcept, so a throw from one at
 // a normal scope exit ends the process (std::terminate): this never throws. kExit: print and exit(1), as HIP_OK.
-// kThrow and kRecord: print and count; the C layer then returns CRUCIBLE_E_DEVICE and poisons the engine.
+// kThrow and kRecord: count before printing; the C layer then returns CRUCIBLE_E_DEVICE and poisons the engine.
 [[gnu::cold]] [[gnu::noinline]] inline void HipCleanupFailed(const char* error_text, const char* file, int line,
                                                            const char* expression) noexcept {
+  if (fatal_detail::mode != FatalMode::kExit) ++fatal_detail::recorded;
   std::fprintf(stderr, "HIP error %s at %s:%d: %s\n", error_text, file, line, expression);
   if (fatal_detail::mode == FatalMode::kExit) std::exit(1);
-  ++fatal_detail::recorded;
 }
 
 }  // namespace crucible

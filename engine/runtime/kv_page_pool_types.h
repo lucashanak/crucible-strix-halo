@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +28,14 @@
 #endif
 
 namespace crucible {
+
+enum class PrefixUse { Prompt, Replay };
+
+// The scheduler sends the original penalty boundary on resumes and continuations, even
+// with neutral penalties. Equality means prefill paused before the first output token.
+inline PrefixUse ClassifyPrefix(int penalty_prompt, size_t tokens) {
+  return penalty_prompt >= 0 && size_t(penalty_prompt) <= tokens ? PrefixUse::Replay : PrefixUse::Prompt;
+}
 
 inline constexpr uint32_t kKvPageTokens = 64;
 inline constexpr uint32_t kKvPageShift = 6;
@@ -211,8 +220,11 @@ inline BlockDigest ComputePrefixBlockHash(const StateTenant& tenant, const Block
   sha.Update(tenant.data(), tenant.size());
   sha.Update(parent_hash.data(), parent_hash.size());
   HashLittleEndian32(sha, static_cast<uint32_t>(tokens.size()));
-  for (int32_t tok : tokens) {
-    HashLittleEndian32(sha, static_cast<uint32_t>(tok));
+  if constexpr (std::endian::native == std::endian::little) {
+    // The tokens already have the hashed byte order, so whole SHA blocks go in without a copy of each token.
+    sha.Update(reinterpret_cast<const uint8_t*>(tokens.data()), tokens.size_bytes());
+  } else {
+    for (int32_t tok : tokens) HashLittleEndian32(sha, static_cast<uint32_t>(tok));
   }
   sha.Update(image_digest.data(), image_digest.size());
   return sha.Digest();

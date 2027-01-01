@@ -46,6 +46,7 @@ struct TargetKvSlot {
   bool is_sliding = false;
   int capacity = 0;
   KvFormat format = KvFormat::kF32;
+  KvPages pages;  // Paged full visits use the table instead of k and v.
   uint8_t* k = nullptr;  // [capacity, kv_dim]
   uint8_t* v = nullptr;  // [capacity, kv_dim]
 
@@ -78,6 +79,8 @@ struct Inkling2DeviceState {
   KvFormat kv_format;
 
   DeviceArena kv_arena;
+  DeviceArena page_table_arena;
+  uint8_t** page_table = nullptr;
   DeviceArena conv_arena;
   size_t kv_pool_bytes = 0;
   size_t conv_pool_bytes = 0;
@@ -85,9 +88,12 @@ struct Inkling2DeviceState {
   std::vector<TargetKvSlot> kv;
   std::vector<DeviceConvSlot> conv;
 
-  Inkling2DeviceState(const Inkling2Geometry& g, int max_context, KvFormat format = KvFormat::kF32)
+  Inkling2DeviceState(const Inkling2Geometry& g, int max_context, KvFormat format = KvFormat::kF32,
+                      bool paged = false)
       : geom(g), max_ctx(max_context), pos(0), kv_format(format) {
-    const Inkling2StateBytesPlan plan = PlanInkling2StateBytes(g, max_context, format);
+    const Inkling2StateBytesPlan plan = PlanInkling2StateBytes(g, max_context, format, paged);
+    page_table_arena = DeviceArena(plan.page_table_bytes);
+    page_table = reinterpret_cast<uint8_t**>(page_table_arena.base);
     kv_pool_bytes = plan.kv_pool_bytes;
     conv_pool_bytes = plan.conv_pool_bytes;
 
@@ -108,17 +114,22 @@ struct Inkling2DeviceState {
     std::vector<size_t> ck_off(apps_u), cv_off(apps_u), ca_off(apps_u), cm_off(apps_u);
     size_t kv_elems = 0;
     size_t conv_elems = 0;
+    int full_visit = 0;
     for (const AppStep& s : sched) {
       const size_t slot = size_t(s.cache_slot);
       const int cap = s.is_full ? max_context : std::min(max_context, g.sliding_window);
-      const size_t slot_kv = CheckedMulBytes(size_t(cap), kv_dim);
       kv[slot].is_sliding = !s.is_full;
       kv[slot].capacity = cap;
       kv[slot].format = format;
-      kv_k_off[slot] = kv_elems;
-      kv_elems = CheckedAddBytes(kv_elems, slot_kv);
-      kv_v_off[slot] = kv_elems;
-      kv_elems = CheckedAddBytes(kv_elems, slot_kv);
+      if (paged && s.is_full) {
+        kv[slot].pages = {page_table, full_visit++};
+      } else {
+        const size_t slot_kv = CheckedMulBytes(size_t(cap), kv_dim);
+        kv_k_off[slot] = kv_elems;
+        kv_elems = CheckedAddBytes(kv_elems, slot_kv);
+        kv_v_off[slot] = kv_elems;
+        kv_elems = CheckedAddBytes(kv_elems, slot_kv);
+      }
 
       const size_t hist_kv = CheckedMulBytes(size_t(hist), kv_dim);
       const size_t hist_d = CheckedMulBytes(size_t(hist), d);
@@ -140,8 +151,10 @@ struct Inkling2DeviceState {
     float* conv_base = reinterpret_cast<float*>(conv_arena.base);
 
     for (int s = 0; s < apps; ++s) {
-      kv[size_t(s)].k = kv_base ? (kv_base + kv_k_off[size_t(s)] * kv_bytes) : nullptr;
-      kv[size_t(s)].v = kv_base ? (kv_base + kv_v_off[size_t(s)] * kv_bytes) : nullptr;
+      if (!kv[size_t(s)].pages.table) {
+        kv[size_t(s)].k = kv_base + kv_k_off[size_t(s)] * kv_bytes;
+        kv[size_t(s)].v = kv_base + kv_v_off[size_t(s)] * kv_bytes;
+      }
       conv[size_t(s)].k = conv_base ? (conv_base + ck_off[size_t(s)]) : nullptr;
       conv[size_t(s)].v = conv_base ? (conv_base + cv_off[size_t(s)]) : nullptr;
       conv[size_t(s)].attn = conv_base ? (conv_base + ca_off[size_t(s)]) : nullptr;
@@ -254,10 +267,9 @@ struct Inkling2DeviceWorkspace {
   int* tokens = nullptr;        // [R]
   float* h_cur = nullptr;       // [R, D]
   float* h_next = nullptr;      // [R, D]
-  float* pre_h = nullptr;       // [R, D]
+  unsigned* router_arrived = nullptr;
   float* prev_h = nullptr;      // [R, D]
   float* blocks = nullptr;      // [MaxBlockStates, R, D]
-  float* pre_blocks = nullptr;  // [PreLoopBlocks, R, D]
   float* prev_blocks = nullptr; // [PrevPassBlocks, R, D]
   float* prep_scratch = nullptr;
   float* msg_mlp = nullptr;     // [R, D]
@@ -335,10 +347,13 @@ struct Inkling2DeviceWorkspace {
     tokens = reinterpret_cast<int*>(alloc(CheckedMulBytes(r, sizeof(int))));
     h_cur = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     h_next = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
-    pre_h = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    // Keep the pool layout shared with the Rust fit model. The former loop snapshot
+    // is now scratch in the graph-keyed pool, not a separately allocated counter.
+    router_arrived = reinterpret_cast<unsigned*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    HIP_OK(hipMemset(router_arrived, 0, sizeof(unsigned)));
     prev_h = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     blocks = reinterpret_cast<float*>(alloc(CheckedMul4(max_blocks, r, d, sizeof(float))));
-    pre_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(pre_b, r, d, sizeof(float))));
+    alloc(CheckedMul4(pre_b, r, d, sizeof(float)));  // Reserved prefix space in the same layout.
     prev_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(prev_b, r, d, sizeof(float))));
     msg_mlp = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
 

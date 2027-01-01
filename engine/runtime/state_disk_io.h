@@ -23,40 +23,61 @@ void StateDisk<Snapshot>::WriterLoop() {
       jobs_.pop_front();
       writing_ = true;
       writing_bytes_ = job.held;
-      writing_meta_ = job.meta;
+      Contain([&] { writing_meta_ = job.meta; });  // without it a turn does not wait for this write (Pending)
       writing_at_ = job.queued_at;
     }
-    if (options_.before_write) options_.before_write();
-    if (options_.write_delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(options_.write_delay_ms));
-    std::string result;
-    try { result = Write(job); }
-    catch (const std::bad_alloc&) { result = "result=refused reason=memory"; }
-    catch (const SnapshotLost&) { result = "result=refused reason=lost"; }  // the slot rows changed
-    Unlink();  // the blocks that a refused write unpinned
-    std::string line = "state_disk spill tokens=" + std::to_string(job.meta.key.size()) + " bytes=" +
-                       std::to_string(job.meta.payload) + " " + result;
-    // the snapshot memory leaves before the queue count falls, so a save never counts a state as free while
-    // the writer still pins it. `writing_` stays true until the end, so Drain still waits.
-    job.keep.reset();
-    {
-      std::lock_guard lock(mutex_);
-      queued_bytes_ -= job.held;
-      writing_bytes_ = 0;
-      writing_meta_.reset();
-      queued_file_bytes_ -= FileEstimate(job.meta);
-      queued_names_.erase(job.meta.name);
-      ++(result.starts_with("ms=") ? stats_.written : stats_.refused);
-      if (job.lazy && result.starts_with("ms=")) ++stats_.lazy_written, lazy_names_.insert(job.meta.name);
-      line += " day_written=" + std::to_string(day_written_) + " total_written=" + std::to_string(stats_.written_bytes);
-    }
-    if (job.lazy) line += " lazy=" + std::to_string(job.lazy);
-    Log(line);
+    FinishWrite(job, RunWrite(job));
     {
       std::lock_guard lock(mutex_);
       writing_ = false;
     }
     idle_.notify_all();
   }
+}
+
+// Write, with every exception as a refusal of this job alone: "lost" when the slot rows changed, "memory", an I/O error, or
+// "fault". The writer goes on with the next job. The refusal takes no heap memory; FinishWrite makes its text for the log.
+template<class Snapshot>
+typename StateDisk<Snapshot>::WriteEnd StateDisk<Snapshot>::RunWrite(const Job& job) noexcept {
+  bool committed = false;
+  try {
+    if (options_.before_write) options_.before_write();
+    if (options_.write_delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(options_.write_delay_ms));
+    std::string result = Write(job, committed);
+    return {committed, std::move(result), {}};
+  } catch (...) {
+    return {committed, {}, committed ? std::string() : StateFaultReason()};
+  }
+}
+
+// The job leaves the counts of the queue first: a log line that fails does not keep its bytes there.
+template<class Snapshot>
+void StateDisk<Snapshot>::FinishWrite(Job& job, const WriteEnd& end) noexcept {
+  Contain([&] { Unlink(); });  // the blocks that a refused write unpinned
+  // the snapshot memory leaves before the queue count falls, so a save never counts a state as free while
+  // the writer still pins it. `writing_` stays true until the end, so Drain still waits.
+  job.keep.reset();
+  const bool written = end.written;
+  uint64_t day_written, total_written;
+  {
+    std::lock_guard lock(mutex_);
+    queued_bytes_ -= job.held;
+    writing_bytes_ = 0;
+    writing_meta_.reset();
+    queued_file_bytes_ -= FileEstimate(job.meta);
+    queued_names_.erase(job.meta.name);
+    ++(written ? stats_.written : stats_.refused);
+    if (job.lazy && written) Contain([&] { ++stats_.lazy_written, lazy_names_.insert(job.meta.name); });
+    day_written = day_written_, total_written = stats_.written_bytes;
+  }
+  Contain([&] {
+    const std::string body = !end.result.empty() ? end.result
+                             : end.written       ? std::string("result=written")
+                                                 : "result=refused reason=" + end.fault;
+    Log("state_disk spill tokens=" + std::to_string(job.meta.key.size()) + " bytes=" + std::to_string(job.meta.payload) +
+        " " + body + " day_written=" + std::to_string(day_written) + " total_written=" + std::to_string(total_written) +
+        (job.lazy ? " lazy=" + std::to_string(job.lazy) : std::string()));
+  });
 }
 
 // The exact size of a block file of `bytes` (its header holds one checksum per chunk).
@@ -67,52 +88,45 @@ uint64_t StateDisk<Snapshot>::BlockFileBytes(const StateTenant& tenant, const St
   return BuildBlockHeader(header).size() + StateRoundUp(bytes);
 }
 
-// Writes one new block file (write path step 6). The SHA-256 of the bytes that go to the file, in order, must be the
-// digest of the hash step. The ledger counts the file at its rename.
+// Writes one new block file (write path step 6). The header holds the checksums that the hash step took with the digest.
+// The host chunks of an eager snapshot stay as they are until the job ends, so the gather reads the hashed bytes. A stray
+// write to host memory in between shows at the read, which refuses the block (checksum). Device rows can change: each
+// chunk of a lazy snapshot must have the checksum of the hash step here, so other bytes never get the name of the old
+// ones. The ledger counts the file at its rename.
 template<class Snapshot>
 std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const StateTenant& tenant,
                                             const StateBlockEntry& entry, const std::string& name, StateBounce& bounce,
-                                            std::vector<std::filesystem::path>& written, std::mutex& written_mutex) {
+                                            NewFiles& written) {
   constexpr size_t kChunk = SnapshotChunkPool::kChunkBytes;
   std::vector<StreamRange> ranges = entry.ranges;
   if (options_.write_ranges) options_.write_ranges(ranges);
+  const size_t chunks = StateChunks(entry.bytes);
+  const bool check = LazyHeld(snapshot) || options_.write_ranges || entry.sums.size() != chunks;
   BlockHeader header{options_.identity, tenant, entry.digest, entry.bytes, 0,
-                     std::vector<uint64_t>(StateChunks(entry.bytes))};
+                     check ? std::vector<uint64_t>(chunks) : entry.sums};
   const uint64_t header_bytes = header.header_bytes = BuildBlockHeader(header).size();
-  const auto temp = dir_ / (name + ".tmp." + std::to_string(::getpid()));
-  const int fd = StateOpen(temp, O_WRONLY | O_CREAT | O_EXCL);
-  if (fd < 0) return StateIoReason(errno);
-  Sha256 hash;
+  StateTempFile file(dir_fd_.Get(), name + ".tmp." + std::to_string(::getpid()));
+  if (file.Error()) return StateIoReason(file.Error());
   std::string failed;
-  for (size_t index = 0; index < header.sums.size() && failed.empty(); ++index) {
+  for (size_t index = 0; index < chunks && failed.empty(); ++index) {
     if (options_.before_chunk) options_.before_chunk();
     if (stopping_) { failed = "stopped"; break; }
     const size_t length = std::min<uint64_t>(kChunk, entry.bytes - index * kChunk), padded = StateRoundUp(length);
     uint8_t* source = bounce.Get();
-    try { GatherRanges(snapshot.bytes, ranges, index * kChunk, length, source); }
-    catch (const SnapshotLost&) { failed = "lost"; break; }  // the temp file goes below
+    GatherRanges(snapshot.bytes, ranges, index * kChunk, length, source);
     std::memset(source + length, 0, padded - length);
-    hash.Update(source, length);
-    header.sums[index] = StateChecksum(source, length);
+    if (check) header.sums[index] = StateChecksum(source, length);
     int error = options_.io_fault ? options_.io_fault(source) : 0;
-    if (!error) error = StateWriteAll(fd, source, padded, header_bytes + index * kChunk);
+    if (!error) error = StateWriteAll(file.Get(), source, padded, header_bytes + index * kChunk);
     if (error) failed = StateIoReason(error);
   }
-  if (failed.empty() && hash.Digest() != entry.digest) failed = "digest";
-  if (failed.empty())
-    if (const int error = WriteAligned(fd, BuildBlockHeader(header))) failed = StateIoReason(error);
-  if (failed.empty() && ::fsync(fd) != 0) failed = StateIoReason(errno);
-  ::close(fd);
-  if (failed.empty() && ::rename(temp.c_str(), (dir_ / name).c_str()) != 0) failed = StateIoReason(errno);
-  if (!failed.empty()) {
-    std::error_code error;
-    std::filesystem::remove(temp, error);
-    return failed;
-  }
-  {
-    std::lock_guard lock(written_mutex);
-    written.push_back(dir_ / name);
-  }
+  if (!failed.empty()) return failed;
+  if (header.sums != entry.sums) return "digest";
+  if (const int error = WriteAligned(file.Get(), BuildBlockHeader(header))) return StateIoReason(error);
+  // Reserve tracking slot before rename so marking it published cannot throw after the file has its name.
+  const size_t slot = written.Prepare(name);
+  if (const int error = file.Publish(name)) return StateIoReason(error);
+  written.MarkPublished(slot);
   Charge(header.FileBytes());
   return "";
 }
@@ -122,17 +136,16 @@ std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const Stat
 template<class Snapshot>
 std::string StateDisk<Snapshot>::WriteStateFile(const Snapshot& snapshot, const StateMeta& meta,
                                                 const std::vector<StateBlockEntry>& entries,
-                                                std::span<const StreamRange> rest, bool stoppable) {
+                                                std::span<const StreamRange> rest, bool stoppable, NewFiles& written) {
   constexpr size_t kChunk = SnapshotChunkPool::kChunkBytes;
   const uint64_t rest_bytes = RangeBytes(rest);
   const size_t chunks = StateChunks(rest_bytes);
   std::vector<uint64_t> sums(chunks);
   const uint64_t header_bytes = BuildStateHeader(options_.identity, meta, snapshot, options_.block_rows, entries, rest,
                                                  sums).size();
-  const auto temp = dir_ / (meta.name + ".tmp." + std::to_string(::getpid()));
-  const int fd = StateOpen(temp, O_WRONLY | O_CREAT | O_EXCL);
-  if (fd < 0) return StateIoReason(errno);
-  std::string failed = StateParallel(chunks, options_.io_threads, [&](size_t index, StateBounce& bounce) -> std::string {
+  StateTempFile file(dir_fd_.Get(), meta.name + ".tmp." + std::to_string(::getpid()));
+  if (file.Error()) return StateIoReason(file.Error());
+  const std::string failed = StateParallel(chunks, options_.io_threads, [&](size_t index, StateBounce& bounce) -> std::string {
     if (options_.before_chunk) options_.before_chunk();
     if (stoppable && stopping_) return "stopped";
     const size_t length = std::min<uint64_t>(kChunk, rest_bytes - index * kChunk), padded = StateRoundUp(length);
@@ -143,26 +156,24 @@ std::string StateDisk<Snapshot>::WriteStateFile(const Snapshot& snapshot, const 
     std::memset(source + length, 0, padded - length);
     sums[index] = StateChecksum(source, length);
     int error = options_.io_fault ? options_.io_fault(source) : 0;
-    if (!error) error = StateWriteAll(fd, source, padded, header_bytes + index * kChunk);
+    if (!error) error = StateWriteAll(file.Get(), source, padded, header_bytes + index * kChunk);
     return error ? StateIoReason(error) : "";
   });
-  if (failed.empty()) {
-    const auto header = BuildStateHeader(options_.identity, meta, snapshot, options_.block_rows, entries, rest, sums);
-    if (const int error = WriteAligned(fd, header)) failed = StateIoReason(error);
+  if (!failed.empty()) return failed;
+  const auto header = BuildStateHeader(options_.identity, meta, snapshot, options_.block_rows, entries, rest, sums);
+  const size_t slot = written.Prepare(meta.name);
+  int error = WriteAligned(file.Get(), header);
+  if (!error) {
+    error = file.Publish(meta.name);
+    if (!error) written.MarkPublished(slot);
   }
-  if (failed.empty() && ::fsync(fd) != 0) failed = StateIoReason(errno);
-  ::close(fd);
-  if (failed.empty() && ::rename(temp.c_str(), (dir_ / meta.name).c_str()) != 0) failed = StateIoReason(errno);
-  if (!failed.empty()) {
-    std::error_code error;
-    std::filesystem::remove(temp, error);
-  }
-  return failed;
+  return error ? StateIoReason(error) : "";
 }
 
+// The folder that the files are in, by its own fd: a link or another folder at its path now is not the one to sync.
 template<class Snapshot>
 void StateDisk<Snapshot>::SyncDirectory() const {
-  if (const int dir = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) { ::fsync(dir); ::close(dir); }
+  ::fsync(dir_fd_.Get());
 }
 
 // A derived spill (SpillDerived): the digests of its trunk blocks [0, derive.blocks) from the base state on disk. The
@@ -217,29 +228,37 @@ bool StateDisk<Snapshot>::ThermalPaused(int& hot_temp_c) {
 template<class Snapshot>
 std::string StateDisk<Snapshot>::PrepareWriteBlocks(const Job& job, double start, StateMeta& meta,
                                                     std::vector<StateBlockEntry>& entries, std::vector<bool>& derived,
-                                                    std::vector<size_t>& fresh, std::vector<std::string>& held,
-                                                    uint64_t& write_bytes, double& hash_ms) {
+                                                    std::vector<size_t>& fresh, std::vector<uint64_t>& fresh_file_bytes,
+                                                    std::vector<std::string>& held, uint64_t& write_bytes,
+                                                    double& hash_ms) {
   const Snapshot& snapshot = *job.snapshot;
   const BlockPlan& plan = job.plan;
   std::vector<StateDigest> digests(plan.blocks.size());
+  std::vector<std::vector<uint64_t>> sums(plan.blocks.size());
   derived.assign(plan.blocks.size(), false);
   if (!job.derive.base.empty() && !DeriveDigests(job, digests, derived)) return "result=refused reason=base";
   const std::string unhashed = StateParallel(plan.blocks.size(), options_.io_threads, [&](size_t index, StateBounce&) -> std::string {
-    if (!derived[index]) digests[index] = DigestRanges(snapshot.bytes, plan.blocks[index].ranges);
+    if (!derived[index])
+      digests[index] = DigestAndChecksumRanges(snapshot.bytes, plan.blocks[index].ranges, SnapshotChunkPool::kChunkBytes, sums[index]);
     return "";
   });
   if (!unhashed.empty()) return "result=refused reason=" + unhashed;  // memory, or lost
   hash_ms = (StateNow() - start) * 1e3;
+  entries.reserve(plan.blocks.size());
   meta.blocks.clear();
+  meta.blocks.reserve(plan.blocks.size());
   meta.digests = digests;
   for (size_t i = 0; i < plan.blocks.size(); ++i) {
-    entries.push_back({digests[i], RangeBytes(plan.blocks[i].ranges), plan.blocks[i].ranges});
+    entries.push_back({digests[i], RangeBytes(plan.blocks[i].ranges), plan.blocks[i].ranges, std::move(sums[i])});
     meta.blocks.push_back(BlockName(meta.policy.tenant, digests[i], entries.back().bytes));
   }
   meta.file_bytes = BuildStateHeader(options_.identity, meta, snapshot, options_.block_rows, entries, plan.rest,
                                      std::vector<uint64_t>(StateChunks(RangeBytes(plan.rest)))).size() +
                     StateRoundUp(RangeBytes(plan.rest));
   write_bytes = meta.file_bytes;
+  fresh.reserve(entries.size());
+  fresh_file_bytes.reserve(entries.size());
+  held.reserve(entries.size());
   std::lock_guard lock(mutex_);
   std::set<std::string> seen;
   for (size_t i = 0; i < entries.size(); ++i) {
@@ -247,13 +266,16 @@ std::string StateDisk<Snapshot>::PrepareWriteBlocks(const Job& job, double start
     const auto found = blocks_.find(meta.blocks[i]);
     if (found == blocks_.end() && derived[i]) return "result=refused reason=base";  // the base left meanwhile
     if (found == blocks_.end()) {
+      const uint64_t block_bytes = BlockFileBytes(meta.policy.tenant, entries[i].digest, entries[i].bytes);
       fresh.push_back(i);
-      write_bytes += BlockFileBytes(meta.policy.tenant, entries[i].digest, entries[i].bytes);
+      fresh_file_bytes.push_back(block_bytes);
+      write_bytes += block_bytes;
     } else if (found->second.bad) {
       return "result=refused reason=damaged";
     } else {
-      ++found->second.pins;
+      // Push into `held` (copies the string) BEFORE incrementing pins so std::bad_alloc never leaks a pin.
       held.push_back(meta.blocks[i]);
+      ++found->second.pins;
     }
   }
   return {};
@@ -265,8 +287,7 @@ template<class Snapshot>
 std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t write_bytes, StateFd& admission) {
   // Serialize admission through the last charge across identities. The ledger's
   // own lock protects individual updates, not the interval between them.
-  admission = StateFd(::open(options_.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-  if (!admission.Valid()) return "result=refused reason=" + StateIoReason(errno);
+  admission = OpenAgain(root_fd_);
   while (::flock(admission.Get(), LOCK_EX | LOCK_NB) != 0) {
     if (errno == EINTR) continue;
     if (errno != EWOULDBLOCK) return "result=refused reason=" + StateIoReason(errno);
@@ -275,11 +296,11 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
     std::unique_lock lock(mutex_);
     if (work_.wait_for(lock, retry, [this] { return stop_; })) return "result=refused reason=stopped";
   }
-  const uint64_t shared = LedgerAdd(0);
+  const auto shared = LedgerUpdate(0);
   {
     std::lock_guard lock(mutex_);
     RollDay();
-    day_written_ = std::max(day_written_, shared);
+    if (shared.ok && shared.day == day_) day_written_ = std::max(day_written_, StateBytesAdd(shared.total, day_owed_));
     if (ExceedsDailyLimit(day_written_, 0, write_bytes, options_.write_per_day)) {
       ++stats_.refused_daily;
       return "result=refused reason=daily";
@@ -291,52 +312,122 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
   TrimOthers(write_bytes, false);
   // The space of files that eviction would free counts toward the free space (files of earlier evictions leave first).
   Unlink();
-  if (options_.free_space() + EvictableBytes(write_bytes, meta) < write_bytes + options_.free_reserve)
+  if (StateBytesAdd(options_.free_space(), EvictableBytes(write_bytes, meta)) <
+      StateBytesAdd(write_bytes, options_.free_reserve))
     return "result=refused reason=full";
   if (stopping_) return "result=refused reason=stopped";
+  // Prints the evictions of step 5 in their order, after the lock and before the next line of this thread. The device
+  // worker takes the same lock, and a line can take as long as the eviction.
+  struct PrintEvictions {
+    const StateDisk& disk;
+    std::vector<StateEviction> evicted{};
+    ~PrintEvictions() {
+      for (const auto& gone : evicted) Contain([&] { disk.LogEviction(gone); });
+    }
+  };
   {
+    PrintEvictions print{*this};  // before the lock, so it ends after it
     // Step 5. Pinned and bad blocks cannot leave, so the room must be there without them.
     std::lock_guard lock(mutex_);
-    if (bytes_ + siblings_->Bytes() + write_bytes > options_.budget &&
-        bytes_ + siblings_->Bytes() - Evictable(meta) + write_bytes > options_.budget)
+    const uint64_t others = siblings_->Bytes();
+    if (StateBytesOver(options_.budget, bytes_, others, write_bytes) &&
+        StateBytesOver(options_.budget, bytes_ - std::min(bytes_, Evictable(meta)), others, write_bytes))
       return "result=refused reason=budget";
-    if (!MakeRoom(write_bytes, &meta)) return "result=refused reason=budget";
+    if (!MakeRoom(write_bytes, &meta, &print.evicted)) return "result=refused reason=budget";
   }
   Unlink();
   return {};
 }
 
 // Write step 8: verify held blocks survived, register newly written blocks and the state file in the index, and prune.
-// Returns false if a held block was marked damaged meanwhile.
+// Returns false if a held block was marked damaged meanwhile: then the new files stay in `written`, which removes them.
+// All host allocations (blocks_ nodes, index_ node, and Prune victim buffers) complete BEFORE written.Keep() or any
+// mutation to blocks_, index_, bytes_, pins, or stats_, giving strong exception safety under std::bad_alloc.
 template<class Snapshot>
 bool StateDisk<Snapshot>::CommitWriteIndex(StateMeta& meta, const std::vector<StateBlockEntry>& entries,
-                                           const std::vector<size_t>& fresh, std::vector<std::string>& held,
-                                           size_t& pruned) {
+                                           const std::vector<size_t>& fresh,
+                                           const std::vector<uint64_t>& fresh_file_bytes,
+                                           std::vector<std::string>& held, size_t& pruned, NewFiles& written) {
   std::lock_guard lock(mutex_);
   for (const auto& name : held)
     if (const auto found = blocks_.find(name); found == blocks_.end() || found->second.bad) return false;
-  for (const size_t i : fresh) {
-    auto& block = blocks_[meta.blocks[i]];
-    block.payload = entries[i].bytes;
-    block.file_bytes = BlockFileBytes(meta.policy.tenant, entries[i].digest, entries[i].bytes);
-    bytes_ += block.file_bytes;
+
+  // Phase 1: perform every fallible host allocation before mutating any index state or calling written.Keep().
+  std::map<std::string, BlockMeta> new_blocks;
+  for (size_t k = 0; k < fresh.size(); ++k) {
+    const size_t i = fresh[k];
+    if (blocks_.contains(meta.blocks[i])) continue;
+    new_blocks.emplace(meta.blocks[i], BlockMeta{entries[i].bytes, fresh_file_bytes[k], 0, 0, false});
   }
-  for (const auto& name : meta.blocks) ++blocks_.at(name).refs;
+  std::map<std::string, StateMeta> new_entry;
+  new_entry.emplace(meta.name, meta);
+  StateMeta& committed = new_entry.begin()->second;
+
+  // Pre-compute Prune candidates, ladder rungs, and victim iterators without mutating any existing StateMeta::rung.
+  using IndexIt = typename std::map<std::string, StateMeta>::iterator;
+  std::vector<IndexIt> older_its;
+  const StateMeta* const below = BelowLocked(committed);
+  for (auto it = index_.begin(); it != index_.end(); ++it) {
+    if (Links::OnChain(below, it->second) && !it->second.shared && !staged_.contains(it->first)) {
+      older_its.push_back(it);
+    }
+  }
+  std::vector<bool> rung(older_its.size(), false);
+  if (options_.ladder && !older_its.empty()) {
+    std::map<std::pair<size_t, size_t>, size_t> longest;
+    for (size_t i = 0; i < older_its.size(); ++i) {
+      const size_t rows = older_its[i]->second.key.size();
+      const auto [at, is_new] = longest.try_emplace(LadderBucket(rows, committed.key.size() - rows), i);
+      if (!is_new && rows > older_its[at->second]->second.key.size()) at->second = i;
+    }
+    for (const auto& [bucket, i] : longest) rung[i] = true;
+  }
+  std::vector<IndexIt> prune_victims;
+  if (older_its.size() > options_.keep_superseded) {
+    std::vector<size_t> order(older_its.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return older_its[a]->second.used > older_its[b]->second.used; });
+    prune_victims.reserve(older_its.size() - options_.keep_superseded);
+    for (size_t i = options_.keep_superseded; i < order.size(); ++i)
+      if (!rung[order[i]]) prune_victims.push_back(older_its[order[i]]);
+  }
+
+  // Phase 2 (point of no return): every allocation succeeded above. Nothing below allocates or throws.
+  written.Keep();
+  while (!new_blocks.empty()) {
+    auto node = new_blocks.extract(new_blocks.begin());
+    const uint64_t fb = node.mapped().file_bytes;
+    if (blocks_.insert(std::move(node)).inserted) bytes_ += fb;
+  }
+  for (const auto& name : committed.blocks)
+    if (const auto found = blocks_.find(name); found != blocks_.end()) ++found->second.refs;
   stats_.blocks_written += fresh.size();
   stats_.blocks_shared += held.size();
   Unpin(held);
   held.clear();
-  if (const auto old = index_.find(meta.name); old != index_.end()) Forget(old);
-  meta.used = ++tick_;
-  bytes_ += meta.file_bytes;
-  Insert(meta);
-  pruned = Prune(meta);
+  if (const auto old = index_.find(committed.name); old != index_.end()) Forget(old);
+  committed.used = ++tick_;
+  committed.revision = ++revision_;
+  bytes_ += committed.file_bytes;
+  index_.insert(new_entry.extract(new_entry.begin()));
+  LinkLocked(committed);
+  if (options_.ladder) {
+    for (size_t i = 0; i < older_its.size(); ++i) older_its[i]->second.rung = rung[i];
+  }
+  for (const IndexIt it : prune_victims) {
+    Doom(it->first);
+    Forget(it);
+  }
+  stats_.pruned += prune_victims.size();
+  pruned = prune_victims.size();
   return true;
 }
 
 // Returns "ms=<T> result=written ..." or "result=refused reason=<why>".
+// Sets `committed = true` as soon as CommitWriteIndex commits the state to the index.
 template<class Snapshot>
-std::string StateDisk<Snapshot>::Write(const Job& job) {
+std::string StateDisk<Snapshot>::Write(const Job& job, bool& committed) {
   int hot_temp_c = 0;
   if (ThermalPaused(hot_temp_c)) {
     {
@@ -352,8 +443,9 @@ std::string StateDisk<Snapshot>::Write(const Job& job) {
   StateMeta meta = job.meta;
   std::vector<StateBlockEntry> entries;
   std::vector<bool> derived;
-  std::vector<size_t> fresh;      // entries of the new blocks, one for each name
-  std::vector<std::string> held;  // blocks on disk that this write pinned
+  std::vector<size_t> fresh;             // entries of the new blocks, one for each name
+  std::vector<uint64_t> fresh_file_bytes;  // exact file bytes of each entry in `fresh`
+  std::vector<std::string> held;         // blocks on disk that this write pinned
   struct Release {
     StateDisk& disk;
     std::vector<std::string>& held;
@@ -361,37 +453,33 @@ std::string StateDisk<Snapshot>::Write(const Job& job) {
   } release{*this, held};
   uint64_t write_bytes = 0;
   double hash_ms = 0;
-  if (std::string err = PrepareWriteBlocks(job, start, meta, entries, derived, fresh, held, write_bytes, hash_ms);
+  if (std::string err =
+          PrepareWriteBlocks(job, start, meta, entries, derived, fresh, fresh_file_bytes, held, write_bytes, hash_ms);
       !err.empty())
     return err;
   StateFd admission;
   if (std::string err = AdmitWriteSpace(meta, write_bytes, admission); !err.empty()) return err;
   // Step 6: the new blocks, one thread for each block. They are durable before the state file names them.
-  std::vector<std::filesystem::path> written;
-  std::mutex written_mutex;
-  const auto discard = [&](const std::string& reason) {
-    std::error_code error;
-    for (const auto& path : written) std::filesystem::remove(path, error);
-    return "result=refused reason=" + reason;
-  };
+  NewFiles written(*this);
+  written.ReserveCapacity(fresh.size() + 1);
   std::string failed = StateParallel(fresh.size(), options_.io_threads, [&](size_t index, StateBounce& bounce) {
     const size_t entry = fresh[index];
-    return WriteBlock(snapshot, meta.policy.tenant, entries[entry], meta.blocks[entry], bounce, written, written_mutex);
+    return WriteBlock(snapshot, meta.policy.tenant, entries[entry], meta.blocks[entry], bounce, written);
   });
-  if (!failed.empty()) return discard(failed);
+  if (!failed.empty()) return "result=refused reason=" + failed;
   if (!fresh.empty()) SyncDirectory();
   if (options_.after_blocks) options_.after_blocks();
-  // Step 7: the state file. Its rename is the commit point of the spill.
-  failed = WriteStateFile(snapshot, meta, entries, plan.rest, fresh.empty());
-  if (!failed.empty()) return discard(failed);
+  // Step 7: the state file. Its rename is the commit point on disk; `written` reserves its slot before rename.
+  failed = WriteStateFile(snapshot, meta, entries, plan.rest, fresh.empty(), written);
+  if (!failed.empty()) return "result=refused reason=" + failed;
   SyncDirectory();
+  // Charge the state file's SSD wear before index commit so an OOM in LedgerUpdate rolls back cleanly via `written`.
+  Charge(meta.file_bytes);
   // Step 8: a read can have found a listed block damaged meanwhile.
   size_t pruned = 0;
-  if (!CommitWriteIndex(meta, entries, fresh, held, pruned)) {
-    written.push_back(dir_ / meta.name);
-    return discard("damaged");
-  }
-  Charge(meta.file_bytes);
+  if (!CommitWriteIndex(meta, entries, fresh, fresh_file_bytes, held, pruned, written))
+    return "result=refused reason=damaged";
+  committed = true;
   Unlink();
   char text[224];
   std::snprintf(text, sizeof text, "ms=%.1f result=written plan=%s blocks=%zu new_blocks=%zu shared=%zu written=%llu "
@@ -407,70 +495,110 @@ template<class Snapshot>
 void StateDisk<Snapshot>::ReaderLoop() {
   for (;;) {
     std::string name;
-    StateMeta meta;
-    int fd = -1, open_error = 0;
     {
       std::unique_lock lock(mutex_);
       work_.wait(lock, [this] { return stop_ || !reads_.empty(); });
       if (stop_) return;
-      name = reads_.front();
+      name = std::move(reads_.front());
       reads_.pop_front();
-      const auto found = staged_.find(name);
-      if (found == staged_.end()) continue;
-      meta = found->second.meta;
-      // The read holds the state file from here: an eviction during the read renames it, and the read goes on.
-      const auto indexed = index_.find(name);
-      if (indexed == index_.end() || indexed->second.revision != meta.revision) {
-        open_error = ENOENT;
-      } else {
-        fd = StateOpen(dir_ / name, O_RDONLY);
-        if (fd < 0) open_error = errno;
-      }
     }
-    const Fd file(fd);
-    if (options_.before_read) options_.before_read();
-    const double start = StateNow();
-    std::string reason, bad;
-    size_t files = 0;
-    std::shared_ptr<Snapshot> snapshot;
-    // A missing file is gone (the state leaves); any other open error (EMFILE, EIO) keeps the state.
-    if (fd < 0) reason = open_error == ENOENT ? "header" : "io errno=" + std::to_string(open_error);
-    else try { snapshot = Read(meta, fd, reason, bad, files); } catch (const std::bad_alloc&) { reason = "memory"; }
-    char text[256];
-    std::snprintf(text, sizeof text, "state_disk read tokens=%zu bytes=%llu files=%zu ms=%.1f result=%s%s%s",
-                  meta.key.size(), static_cast<unsigned long long>(meta.payload), files, (StateNow() - start) * 1e3,
-                  snapshot ? "ok" : "failed", snapshot ? "" : " reason=", snapshot ? "" : reason.c_str());
-    {
-      std::lock_guard lock(mutex_);
-      ++(snapshot ? stats_.reads : stats_.failed);
-      RollDay();
-      if (snapshot) stats_.read_bytes += meta.payload, day_read_ += meta.payload;
-      if (snapshot) std::snprintf(text + std::strlen(text), sizeof text - std::strlen(text), " day_read=%llu",
-                                  static_cast<unsigned long long>(day_read_));
-      if (snapshot && lazy_names_.contains(name)) {
-        ++stats_.lazy_read;
-        std::snprintf(text + std::strlen(text), sizeof text - std::strlen(text), " lazy=1");
-      }
-      const auto found = staged_.find(name);
-      if (found != staged_.end() && found->second.pinned) {
-        Unpin(found->second.meta.blocks);
-        found->second.pinned = false;
-      }
-      // A damaged block leaves with every state that lists it; a damaged or foreign state file leaves alone; a read
-      // that only lacked memory or met an I/O error keeps the files.
-      if (!bad.empty()) MarkBad(bad);
-      else if (!snapshot && reason != "memory" && !reason.starts_with("io")) {
-        // Eviction and a new spill can both finish while Read checks the old descriptor.
-        const auto current = index_.find(name);
-        if (current != index_.end() && current->second.revision == meta.revision) Remove(name);
-      }
-      if (found != staged_.end()) {
-        FinishStagedRead(found->second, std::move(snapshot), reason);
-      }
+    try {
+      RunRead(name);
+    } catch (...) {
+      FailRead(name, StateFaultReason());
     }
-    Unlink();
-    Log(text);
   }
+}
+
+// One read, from the open of the state file to its log line. An exception of the read itself fails this read alone.
+template<class Snapshot>
+void StateDisk<Snapshot>::RunRead(const std::string& name) {
+  StateMeta meta;
+  StateFd file;
+  int open_error = 0;
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = staged_.find(name);
+    if (found == staged_.end()) return;
+    meta = found->second.meta;
+    // The read holds the state file from here: an eviction during the read renames it, and the read goes on.
+    const auto indexed = index_.find(name);
+    if (indexed == index_.end() || indexed->second.revision != meta.revision) {
+      open_error = ENOENT;
+    } else {
+      file = StateOpen(dir_fd_.Get(), name, O_RDONLY);
+      if (!file.Valid()) open_error = errno;
+    }
+  }
+  double start = StateNow();
+  std::string reason, bad;
+  size_t files = 0;
+  std::shared_ptr<Snapshot> snapshot;
+  try {
+    if (options_.before_read) options_.before_read();
+    start = StateNow();
+    // No file of the tier at the name (the state leaves); any other open error (EMFILE, EIO) keeps the state.
+    if (!file.Valid()) reason = StateFileGone(open_error) ? "header" : StateIoReason(open_error);
+    else snapshot = Read(meta, file.Get(), reason, bad, files);
+  } catch (...) {
+    reason = StateFaultReason();  // it says nothing about the files, so they stay
+    bad.clear();
+  }
+  char text[256];
+  std::snprintf(text, sizeof text, "state_disk read tokens=%zu bytes=%llu files=%zu ms=%.1f result=%s%s%s",
+                meta.key.size(), static_cast<unsigned long long>(meta.payload), files, (StateNow() - start) * 1e3,
+                snapshot ? "ok" : "failed", snapshot ? "" : " reason=", snapshot ? "" : reason.c_str());
+  const auto more = FinishRead(name, meta, std::move(snapshot), reason, bad);
+  Unlink();
+  Contain([&] { Log(std::string(text) + more.data()); });
+}
+
+// Puts the end of a read in the index, the counts and the staged entry. Returns the last words of its log line, in no heap
+// memory: a good read that counts already must not fail here.
+template<class Snapshot>
+std::array<char, 64> StateDisk<Snapshot>::FinishRead(const std::string& name, const StateMeta& meta,
+                                                     std::shared_ptr<Snapshot> snapshot, const std::string& reason,
+                                                     const std::string& bad) {
+  std::array<char, 64> more{};
+  std::lock_guard lock(mutex_);
+  ++(snapshot ? stats_.reads : stats_.failed);
+  RollDay();
+  if (snapshot) {
+    stats_.read_bytes += meta.payload, day_read_ += meta.payload;
+    const bool lazy = lazy_names_.contains(name);
+    if (lazy) ++stats_.lazy_read;
+    std::snprintf(more.data(), more.size(), " day_read=%llu%s", static_cast<unsigned long long>(day_read_),
+                  lazy ? " lazy=1" : "");
+  }
+  const auto found = staged_.find(name);
+  if (found != staged_.end() && found->second.pinned) {
+    Unpin(found->second.meta.blocks);
+    found->second.pinned = false;
+  }
+  // A damaged block leaves with every state that lists it; a damaged or foreign state file leaves alone; a read
+  // that only lacked memory, met an I/O error or ended with an exception keeps the files.
+  if (!bad.empty()) MarkBad(bad);
+  else if (reason == "header" || reason == "checksum") {
+    // Eviction and a new spill can both finish while Read checks the old descriptor.
+    const auto current = index_.find(name);
+    if (current != index_.end() && current->second.revision == meta.revision) Remove(name);
+  }
+  if (found != staged_.end()) FinishStagedRead(found->second, std::move(snapshot), reason);
+  return more;
+}
+
+// The end of a read that an exception stopped outside of the read itself (no memory for the copy of its key, for example):
+// the turn that waits for it sees a failed read. Unstage gives the pins back.
+template<class Snapshot>
+void StateDisk<Snapshot>::FailRead(const std::string& name, const std::string& reason) {
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = staged_.find(name);
+    if (found == staged_.end() || found->second.state != StageState::Reading) return;
+    ++stats_.failed;
+    FinishStagedRead(found->second, nullptr, reason);
+  }
+  Contain([&] { Log("state_disk read result=failed reason=" + reason); });
 }
 
 // Reads and checks one state and its blocks. The state header must name this identity and the same tenant, key,
@@ -528,14 +656,17 @@ std::shared_ptr<Snapshot> StateDisk<Snapshot>::Read(const StateMeta& meta, int f
     if (const auto found = staged_.find(meta.name); found != staged_.end()) found->second.allocated = true;
   }
   // The block files: each once, with its header checked.
-  std::map<std::string, std::pair<Fd, BlockHeader>> blocks;
+  std::map<std::string, std::pair<StateFd, BlockHeader>> blocks;
   for (const auto& name : meta.blocks) {
     if (blocks.contains(name)) continue;
-    Fd block(StateOpen(dir_ / name, O_RDONLY));
-    if (block.fd < 0 && errno != ENOENT) { reason = "io errno=" + std::to_string(errno); return nullptr; }
+    StateFd block = StateOpen(dir_fd_.Get(), name, O_RDONLY);
+    if (const int error = block.Valid() ? 0 : errno; error && !StateFileGone(error)) {
+      reason = StateIoReason(error);
+      return nullptr;
+    }
     try {
-      if (block.fd < 0) throw std::runtime_error("missing block");
-      auto block_header = OpenBlock(name, block.fd);
+      if (!block.Valid()) throw std::runtime_error("missing block");
+      auto block_header = OpenBlock(name, block.Get());
       blocks.emplace(name, std::make_pair(std::move(block), std::move(block_header)));
     } catch (const std::bad_alloc&) { throw; } catch (const std::exception&) {
       reason = "block";
@@ -554,7 +685,7 @@ std::shared_ptr<Snapshot> StateDisk<Snapshot>::Read(const StateMeta& meta, int f
   add(fd, header.header_bytes, header.sums, RangeBytes(header.rest), header.rest, nullptr);
   for (size_t i = 0; i < meta.blocks.size(); ++i) {
     const auto& [block, block_header] = blocks.at(meta.blocks[i]);
-    add(block.fd, block_header.header_bytes, block_header.sums, block_header.payload, header.blocks[i].ranges,
+    add(block.Get(), block_header.header_bytes, block_header.sums, block_header.payload, header.blocks[i].ranges,
         &meta.blocks[i]);
   }
   std::mutex bad_mutex;

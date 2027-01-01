@@ -1,12 +1,20 @@
 //! The Qwen4 segment tokenizer (server/qwen4_format.py Qwen4SegmentTokenizer): a data segment (allow_special false)
 //! is plain BPE, so client text never becomes a control token; a control segment keeps the exact control IDs.
 //! Two backends, as in Python: the tiktoken vocabulary, else the tokenizer.json of the checkpoint (HF tokenizers).
+use crate::fs_bounded::{
+    read_regular_utf8_bounded, CONFIG_JSON_LIMITS, MAX_TIKTOKEN_VOCAB_BYTES, MAX_TOKENIZER_CONFIG_BYTES,
+    MAX_TOKENIZER_JSON_BYTES,
+};
+use crate::pyjson::LoadOptions;
 use crate::tiktoken::{load_ranks, Tiktoken};
 use crate::Error;
 use indexmap::IndexMap;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use tokenizers::Tokenizer;
+mod spec;
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use tokenizers::{ModelWrapper, Tokenizer};
 
 pub const QWEN4_PAT_STR: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|",
@@ -63,31 +71,126 @@ pub const REQUIRED_SPECIAL_IDS: [(&str, u32); 7] = [
 
 /// A tokenizer.json with and without its added tokens (the second encodes "<|im_end|>" as its characters).
 pub struct HfPair {
-    pub full: Tokenizer,
+    pub full: Arc<Tokenizer>,
     pub plain: Tokenizer,
+}
+
+/// The fault that a tokenizer.json has before its model is read: it is not JSON, or an added token is empty.
+fn added_token_fault(text: &str) -> Option<Error> {
+    let added = match serde_json::from_str::<spec::Spec>(text) {
+        Ok(spec) => spec.added_tokens,
+        Err(e) => return Some(Error::Tokenizer(format!("tokenizer.json: {e}"))),
+    };
+    added
+        .as_array()
+        .is_some_and(|tokens| tokens.iter().any(|t| t.get("content").and_then(|c| c.as_str()) == Some("")))
+        .then(|| Error::Tokenizer("tokenizer.json contains an empty added token.".into()))
+}
+
+/// The tokenizer of this tokenizer.json with "added_tokens": [].
+fn without_added_tokens(full: &Tokenizer, text: &str) -> Result<Tokenizer, Error> {
+    // Added tokens change only the added vocabulary, so the parsed model serves again. A Unigram model holds float
+    // scores, which a second JSON pass can round: keep that pass for every model but BPE.
+    if matches!(full.get_model(), ModelWrapper::BPE(_)) {
+        let mut plain = full.clone();
+        plain.with_added_vocabulary(Default::default());
+        return Ok(plain);
+    }
+    let mut spec: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| Error::Tokenizer(format!("tokenizer.json: {e}")))?;
+    spec["added_tokens"] = serde_json::Value::Array(Vec::new());
+    spec.to_string().parse().map_err(|e| Error::Tokenizer(format!("tokenizer.json without added tokens: {e}")))
 }
 
 impl HfPair {
     pub fn load(path: &Path) -> Result<HfPair, Error> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        let text = read_regular_utf8_bounded(path, MAX_TOKENIZER_JSON_BYTES).map_err(|e| Error::io(path, e))?;
         Self::from_json(&text)
     }
 
     pub fn from_json(text: &str) -> Result<HfPair, Error> {
+        if let Some(fault) = added_token_fault(text) {
+            return Err(fault);
+        }
         let full: Tokenizer = text.parse().map_err(|e| Error::Tokenizer(format!("tokenizer.json: {e}")))?;
-        let mut spec: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| Error::Tokenizer(format!("tokenizer.json: {e}")))?;
-        spec["added_tokens"] = serde_json::Value::Array(Vec::new());
-        let plain: Tokenizer = spec
-            .to_string()
-            .parse()
-            .map_err(|e| Error::Tokenizer(format!("tokenizer.json without added tokens: {e}")))?;
+        let plain = without_added_tokens(&full, text)?;
+        Ok(HfPair { full: Arc::new(full), plain })
+    }
+
+    /// full: the tokenizer that this text parses to.
+    pub fn from_parsed(full: Arc<Tokenizer>, text: &str) -> Result<HfPair, Error> {
+        let (fault, plain) = std::thread::scope(|scope| {
+            let plain = std::thread::Builder::new().spawn_scoped(scope, || without_added_tokens(&full, text));
+            (added_token_fault(text), plain.ok().map(|thread| thread.join()))
+        });
+        if let Some(fault) = fault {
+            return Err(fault);
+        }
+        let plain = match plain {
+            Some(Ok(plain)) => plain?,
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            // The system gave no thread.
+            None => without_added_tokens(&full, text)?,
+        };
         Ok(HfPair { full, plain })
     }
 
     pub fn encode(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, Error> {
         Ok(tokenizer.encode(text, false).map_err(|e| Error::Tokenizer(e.to_string()))?.get_ids().to_vec())
     }
+
+    /// encode for each text. Not encode_batch: it can pad, and each thread of its pool keeps a merge cache for good.
+    pub fn encode_all(tokenizer: &Tokenizer, texts: &[&str]) -> Result<Vec<Vec<u32>>, Error> {
+        crate::parallel::map_ordered(texts, |text| text.len(), |_, text| Self::encode(tokenizer, text))
+    }
+}
+
+/// The IDs of each (text, allow_special) segment. Every control string of an allow_special segment is its control ID.
+/// The text between controls, and each other segment, is encoded alone with no added tokens.
+pub(crate) fn encode_control_segments(
+    plain: &Tokenizer,
+    controls: Option<(&regex::Regex, &IndexMap<String, u32>)>,
+    segments: &[(&str, bool)],
+) -> Result<Vec<Vec<u32>>, Error> {
+    enum Part {
+        Control(u32),
+        Piece,
+    }
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut layout: Vec<Vec<Part>> = Vec::with_capacity(segments.len());
+    for &(text, allow_special) in segments {
+        let mut parts = Vec::new();
+        let mut pos = 0;
+        if let Some((re, ids)) = controls.filter(|_| allow_special) {
+            for m in re.find_iter(text) {
+                if m.start() > pos {
+                    pieces.push(&text[pos..m.start()]);
+                    parts.push(Part::Piece);
+                }
+                parts.push(Part::Control(ids[m.as_str()]));
+                pos = m.end();
+            }
+        }
+        if pos < text.len() {
+            pieces.push(&text[pos..]);
+            parts.push(Part::Piece);
+        }
+        layout.push(parts);
+    }
+    let mut encoded = HfPair::encode_all(plain, &pieces)?.into_iter();
+    Ok(layout
+        .into_iter()
+        .map(|parts| {
+            let mut ids = Vec::new();
+            for part in parts {
+                match part {
+                    Part::Control(id) => ids.push(id),
+                    Part::Piece => ids.extend(encoded.next().expect("one encoding per piece")),
+                }
+            }
+            ids
+        })
+        .collect())
 }
 
 pub enum Backend {
@@ -109,9 +212,12 @@ impl SegmentTokenizer {
         control_ids: IndexMap<String, u32>,
         tokenizer_path: Option<PathBuf>,
     ) -> Result<Self, Error> {
+        if control_ids.keys().any(|k| k.is_empty()) {
+            return Err(Error::Tokenizer("The Qwen4 tokenizer contains an empty special token.".into()));
+        }
         let mut names: Vec<&String> = control_ids.keys().collect();
-        // Python sorts by length, longest first (a stable sort of the dict order); ties cannot both match here.
-        names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+        // Longest first (with lexicographic tie-breaking) so shorter prefixes never intercept longer control tokens.
+        names.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
         let control_re = if names.is_empty() {
             None
         } else {
@@ -132,7 +238,10 @@ impl SegmentTokenizer {
 
     /// Qwen4SegmentTokenizer.from_tiktoken: SPECIAL_IDS updated by the checkpoint's added_tokens_decoder.
     pub fn from_tiktoken(vocab: &Path, extra_specials: &IndexMap<String, u32>) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(vocab).map_err(|e| Error::io(vocab, e))?;
+        if extra_specials.keys().any(|k| k.is_empty()) {
+            return Err(Error::Tokenizer("The Qwen4 tokenizer contains an empty special token.".into()));
+        }
+        let text = read_regular_utf8_bounded(vocab, MAX_TIKTOKEN_VOCAB_BYTES).map_err(|e| Error::io(vocab, e))?;
         let ranks = load_ranks(&text).map_err(|e| Error::Tokenizer(e.0))?;
         let mut specials: IndexMap<String, u32> = SPECIAL_IDS.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
         for (k, v) in extra_specials {
@@ -157,7 +266,8 @@ impl SegmentTokenizer {
     pub fn load(checkpoint: &Path, prefer_tiktoken: bool) -> Result<Self, Error> {
         if prefer_tiktoken {
             if let Some(vocab) = find_tiktoken_vocab(checkpoint) {
-                return Self::from_tiktoken(&vocab, &read_config_specials(checkpoint));
+                let extra = read_config_specials(checkpoint)?;
+                return Self::from_tiktoken(&vocab, &extra);
             }
         }
         if let Some(path) = find_tokenizer_json(checkpoint) {
@@ -175,28 +285,22 @@ impl SegmentTokenizer {
     }
 
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>, Error> {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.tokenize_segments(&[(text, allow_special)]).map(|ids| ids.into_iter().flatten().collect())
+    }
+
+    /// tokenize_segment for each (text, allow_special). Segments are independent, so long ones run in parallel.
+    pub fn tokenize_segments(&self, segments: &[(&str, bool)]) -> Result<Vec<Vec<u32>>, Error> {
         match &self.backend {
-            Backend::Tiktoken(enc) => enc.encode(text, allow_special).map_err(|e| Error::Tokenizer(e.0)),
+            Backend::Tiktoken(enc) => crate::parallel::map_ordered(
+                segments,
+                |segment| segment.0.len(),
+                |worker, &(text, allow_special)| {
+                    enc.encode_on(worker, text, allow_special).map_err(|e| Error::Tokenizer(e.0))
+                },
+            ),
             Backend::Hf(pair) => {
-                let Some(re) = self.control_re.as_ref().filter(|_| allow_special) else {
-                    return HfPair::encode(&pair.plain, text);
-                };
-                let mut ids = Vec::new();
-                let mut pos = 0;
-                for m in re.find_iter(text) {
-                    if m.start() > pos {
-                        ids.extend(HfPair::encode(&pair.plain, &text[pos..m.start()])?);
-                    }
-                    ids.push(self.control_ids[m.as_str()]);
-                    pos = m.end();
-                }
-                if pos < text.len() {
-                    ids.extend(HfPair::encode(&pair.plain, &text[pos..])?);
-                }
-                Ok(ids)
+                let controls = self.control_re.as_ref().map(|re| (re, &self.control_ids));
+                encode_control_segments(&pair.plain, controls, segments)
             }
         }
     }
@@ -209,6 +313,10 @@ impl SegmentTokenizer {
             Backend::Tiktoken(enc) => enc.single_token(token),
             Backend::Hf(pair) => pair.full.token_to_id(token),
         }
+    }
+
+    pub fn has_control_with(&self, c: char) -> bool {
+        self.control_ids.keys().any(|token| token.contains(c))
     }
 
     pub fn control_id(&self, token: &str) -> Option<u32> {
@@ -234,6 +342,14 @@ impl SegmentTokenizer {
     }
 }
 
+fn is_single_normal_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
+
 pub fn find_tiktoken_vocab(checkpoint: &Path) -> Option<PathBuf> {
     for name in TIKTOKEN_FILENAMES {
         let candidate = checkpoint.join(name);
@@ -242,22 +358,20 @@ pub fn find_tiktoken_vocab(checkpoint: &Path) -> Option<PathBuf> {
         }
     }
     let cfg = checkpoint.join("tokenizer_config.json");
-    if cfg.is_file() {
-        let vocab = std::fs::read_to_string(&cfg)
-            .ok()
-            .and_then(|t| crate::pyjson::loads(&t).ok())
-            .and_then(|v| v.get("vocab_file").and_then(|f| f.as_str().map(str::to_string)));
-        if let Some(file) = vocab.filter(|f| f.ends_with(".tiktoken")) {
-            let candidate = checkpoint.join(file);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    let vocab = read_regular_utf8_bounded(&cfg, MAX_TOKENIZER_CONFIG_BYTES)
+        .ok()
+        .and_then(|t| crate::pyjson::loads_with_limits(&t, LoadOptions::default(), CONFIG_JSON_LIMITS).ok())
+        .and_then(|v| v.get("vocab_file").and_then(|f| f.as_str().map(str::to_string)));
+    if let Some(file) = vocab.filter(|f| is_single_normal_filename(f) && f.ends_with(".tiktoken")) {
+        let candidate = checkpoint.join(file);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     let mut found: Vec<PathBuf> = std::fs::read_dir(checkpoint)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "tiktoken"))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "tiktoken"))
         .collect();
     found.sort();
     found.into_iter().next()
@@ -270,29 +384,39 @@ pub fn find_tokenizer_json(checkpoint: &Path) -> Option<PathBuf> {
 }
 
 /// _read_config_specials: the added_tokens_decoder of the first tokenizer_config.json that parses.
-fn read_config_specials(checkpoint: &Path) -> IndexMap<String, u32> {
+fn read_config_specials(checkpoint: &Path) -> Result<IndexMap<String, u32>, Error> {
     let mut specials = IndexMap::new();
     for cfg in
         [checkpoint.join("tokenizer_config.json"), checkpoint.join("tokenizer-compat").join("tokenizer_config.json")]
     {
-        if !cfg.is_file() {
-            continue;
-        }
-        let Some(value) = std::fs::read_to_string(&cfg).ok().and_then(|t| crate::pyjson::loads(&t).ok()) else {
-            continue;
+        let text = match read_regular_utf8_bounded(&cfg, MAX_TOKENIZER_CONFIG_BYTES) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(&cfg, e)),
+        };
+        let value = match crate::pyjson::loads_with_limits(&text, LoadOptions::default(), CONFIG_JSON_LIMITS) {
+            Ok(v) => v,
+            Err(e) if e.is_too_many_nodes() => return Err(Error::Tokenizer(format!("{}: {e}", cfg.display()))),
+            Err(_) => continue,
         };
         if let Some(decoder) = value.get("added_tokens_decoder").and_then(|d| d.as_dict()) {
             for (id, entry) in decoder {
                 if let (Some(content), Ok(id)) =
                     (entry.get("content").and_then(|c| c.as_str()), id.trim().parse::<u32>())
                 {
+                    if content.is_empty() {
+                        return Err(Error::Tokenizer(format!(
+                            "{}: added_tokens_decoder entry {id} has empty content",
+                            cfg.display()
+                        )));
+                    }
                     specials.insert(content.to_string(), id);
                 }
             }
         }
         break;
     }
-    specials
+    Ok(specials)
 }
 
 #[cfg(test)]
@@ -371,5 +495,14 @@ mod tests {
         assert_eq!(find_tiktoken_vocab(&dir), Some(dir.join("vocab.tiktoken")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_l1_is_single_normal_filename_rejects_nul_byte() {
+        assert!(!is_single_normal_filename("vocab\0.tiktoken"));
+        assert!(!is_single_normal_filename("../escape.tiktoken"));
+        assert!(!is_single_normal_filename("sub/vocab.tiktoken"));
+        assert!(!is_single_normal_filename(r"sub\vocab.tiktoken"));
+        assert!(is_single_normal_filename("vocab.tiktoken"));
     }
 }

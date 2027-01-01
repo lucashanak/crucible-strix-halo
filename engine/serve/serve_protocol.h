@@ -13,6 +13,7 @@
 #include "logprobs.h"
 #include "serve_line.h"
 #include "../runtime/constraint.h"
+#include "../runtime/constraint_helper.h"
 #include "../model/flashnext/multimodal.h"
 #include <set>
 #include <stdexcept>
@@ -93,8 +94,11 @@ inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
     if (!fields.insert(key).second) throw std::runtime_error("duplicate constraint field");
     scanner.Expect(':');
     if (key == "kind") spec.kind = scanner.Str();
-    else if (key == "spec") spec.spec = scanner.Str();
-    else if (key == "require_answer") {
+    else if (key == "spec") {
+      spec.spec = scanner.Str();
+      if (spec.spec.size() > kMaxSpecBytes)
+        throw std::runtime_error("constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
+    } else if (key == "require_answer") {
       const int64_t value = scanner.Int();
       if (value != 0 && value != 1) throw std::runtime_error("constraint require_answer must be 0 or 1");
       spec.require_answer = value == 1;
@@ -123,6 +127,14 @@ struct ServeTenantError : std::runtime_error {
 // have the same pad token IDs, so image tokens key by image digest (CacheKey); text keys equal the token IDs.
 inline std::vector<int> RequestCacheKey(const ServeRequest& request, std::span<const int> tokens) {
   return CacheKey(tokens, request.images);
+}
+// The key of the first `count` prompt tokens. Text already has the right key, so the result borrows the tokens of
+// `request`. Only image rows need substitutions in a separate buffer.
+inline std::span<const int> BatchPromptKey(const ServeRequest& request, size_t count, std::vector<int>& storage) {
+  const auto tokens = std::span<const int>(request.ids).first(count);
+  if (request.images.empty()) return tokens;
+  storage = RequestCacheKey(request, tokens);
+  return storage;
 }
 inline std::vector<int> RequestIds(st::Scanner& scanner) {
   const auto wide = scanner.IntArray();

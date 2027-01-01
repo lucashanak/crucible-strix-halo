@@ -54,7 +54,8 @@ pub const HY4_MARKER_IDS: [i64; 3] = [120030, 120035, 120036];
 /// server/hy4_format.py: ALLOCATOR_ENV
 pub const HY4_ALLOCATOR_ENV: [(&str, &str); 1] = [("HSA_DISABLE_FRAGMENT_ALLOCATOR", "1")];
 /// Matches engine/gfx1151/runtime_memory_policy.h: disable SVM/userptr queue-stopping migration on gfx1151.
-pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
+pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 4] = [
+    ("HSA_SVM_FOR_PAGED_MEM", "0"),
     ("HSA_USERPTR_FOR_PAGED_MEM", "0"),
     ("HSA_USE_SVM", "0"),
     ("GPU_PINNED_MIN_XFER_SIZE", "65536"),
@@ -63,8 +64,9 @@ pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 61] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 64] = [
     "CRUCIBLE_ABLATE",
+    "CRUCIBLE_ABLATE_FP16",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
     "CRUCIBLE_DECODE_RING",
@@ -86,6 +88,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 61] = [
     "CRUCIBLE_LOOP_ADAPTER",
     "CRUCIBLE_MOE_ALPHA_NORM",
     "CRUCIBLE_MOE_B128",
+    "CRUCIBLE_MOE_DOWN_LIVE",
     "CRUCIBLE_MOE_TOP_K",
     "CRUCIBLE_MTP_SIDECAR",
     "CRUCIBLE_NEMO_LOAD",
@@ -93,6 +96,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 61] = [
     "CRUCIBLE_NEMO_REUSE_REPLY",
     "CRUCIBLE_NEMO_TRUNK",
     "CRUCIBLE_PACKED_ROWS",
+    "CRUCIBLE_PAGED_CUT",
     "CRUCIBLE_PERSISTENT_DECODE",
     "CRUCIBLE_PERSISTENT_GDN",
     "CRUCIBLE_PF_EXACT_SPLIT",
@@ -128,8 +132,8 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 61] = [
 ];
 /// Opt-in server-only env var for per-request prefix-cache hit/miss telemetry logging (`--log-prefix-cache`).
 pub const LOG_PREFIX_CACHE_ENV: &str = "CRUCIBLE_LOG_PREFIX_CACHE";
-/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity server-only vars).
-pub const SERVER_ONLY_VARIABLES: [&str; 9] = [
+/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity/banner/container/lenient server-only vars).
+pub const SERVER_ONLY_VARIABLES: [&str; 12] = [
     "CRUCIBLE_PREFILL_ADAPT",
     "CRUCIBLE_NO_UPDATE_CHECK",
     "CRUCIBLE_UPDATE_CHECK",
@@ -139,6 +143,9 @@ pub const SERVER_ONLY_VARIABLES: [&str; 9] = [
     "CRUCIBLE_ROOT",
     "CRUCIBLE_PRIVATE_RUNTIME_REEXEC",
     crate::identity::FULL_DIGEST_ENV,
+    crate::cli::banner::NO_BANNER_ENV,
+    crate::cli::api_key::CONTAINER_SWITCH,
+    crate::lenient::ENV,
 ];
 
 /// Resolve opt-in prefix-cache telemetry logging from `--log-prefix-cache` or `CRUCIBLE_LOG_PREFIX_CACHE`.
@@ -216,6 +223,13 @@ pub fn engine_environment(environ: &Environ, checkpoint: Option<&Path>) -> (Envi
         for (name, value) in RUNTIME_MEMORY_DEFAULTS_ENV {
             kept.entry(name.to_string()).or_insert_with(|| value.to_string());
         }
+        // Align TMPDIR with pixel_files::temp_dir so C++ temp_directory_path resolves the same staging directory.
+        if crate::vision::pixel_files::TEMP_ENV_NAMES.iter().any(|name| environ.contains_key(*name)) {
+            let resolved = crate::vision::pixel_files::temp_dir_from(environ).to_string_lossy().into_owned();
+            if kept.get("TMPDIR").map(String::as_str) != Some(resolved.as_str()) {
+                kept.insert("TMPDIR".into(), resolved);
+            }
+        }
     }
     if checkpoint.is_some_and(is_hy4) {
         for (name, value) in HY4_ALLOCATOR_ENV {
@@ -227,7 +241,7 @@ pub fn engine_environment(environ: &Environ, checkpoint: Option<&Path>) -> (Envi
 
 /// server/backend.py: family_stop_ids
 pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
-    if crucible_chat::nemochonk::is_nano(checkpoint) {
+    if crucible_chat::nemochonk::is_nemochonk(checkpoint) {
         vec![i64::from(crucible_chat::nemochonk::EOS)]
     } else if is_hy4(checkpoint) {
         HY4_STOP_IDS.to_vec()
@@ -266,7 +280,7 @@ pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
 
 /// server/backend.py: family_markers
 pub fn family_markers(checkpoint: &Path) -> [i64; 3] {
-    if crucible_chat::nemochonk::is_nano(checkpoint) {
+    if crucible_chat::nemochonk::is_nemochonk(checkpoint) {
         use crucible_chat::nemochonk::{END_THINK, EOS, TOOL_CALLS};
         [END_THINK, TOOL_CALLS, EOS].map(i64::from)
     } else if is_hy4(checkpoint) {
@@ -522,9 +536,61 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let (kept, _) = engine_environment(&environ, Some(&dir));
+        assert_eq!(kept.get("HSA_SVM_FOR_PAGED_MEM").map(String::as_str), Some("0"));
         assert_eq!(kept.get("HSA_USERPTR_FOR_PAGED_MEM").map(String::as_str), Some("0"));
         assert_eq!(kept.get("HSA_USE_SVM").map(String::as_str), Some("1"), "explicit override preserved");
         assert_eq!(kept.get("GPU_PINNED_MIN_XFER_SIZE").map(String::as_str), Some("65536"));
+        assert!(!kept.contains_key("TMPDIR"), "bare environment must stay unchanged");
+    }
+
+    #[test]
+    fn engine_environment_aligns_tmpdir_with_pixel_files_temp_dir() {
+        let base = std::env::temp_dir().join(format!("crucible-tmpdir-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("temp_a");
+        let dir_b = base.join("tmp_b");
+        let dir_c = base.join("tempdir_c");
+        let missing = base.join("does_not_exist");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let s_a = dir_a.to_string_lossy().into_owned();
+        let s_b = dir_b.to_string_lossy().into_owned();
+        let s_c = dir_c.to_string_lossy().into_owned();
+        let s_missing = missing.to_string_lossy().into_owned();
+        let make_env = |pairs: &[(&str, &str)]| -> Environ {
+            pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+        };
+
+        // (a) TMPDIR unset with TEMP and TMP set exports TEMP as TMPDIR.
+        let (kept_a, _) = engine_environment(&make_env(&[("TEMP", &s_a), ("TMP", &s_b)]), Some(&base));
+        assert_eq!(kept_a.get("TMPDIR").map(String::as_str), Some(s_a.as_str()));
+
+        // (b) Invalid TMPDIR with valid TEMP exports TEMP as TMPDIR.
+        let (kept_b, _) = engine_environment(&make_env(&[("TMPDIR", &s_missing), ("TEMP", &s_a)]), Some(&base));
+        assert_eq!(kept_b.get("TMPDIR").map(String::as_str), Some(s_a.as_str()));
+
+        // (b2) Only TEMPDIR set exports /tmp so C++ temp_directory_path matches pixel_files.
+        let (kept_b2, _) = engine_environment(&make_env(&[("TEMPDIR", &s_c)]), Some(&base));
+        assert_eq!(kept_b2.get("TMPDIR").map(String::as_str), Some("/tmp"));
+
+        // (b3) Only invalid TMPDIR set exports /tmp.
+        let (kept_b3, _) = engine_environment(&make_env(&[("TMPDIR", &s_missing)]), Some(&base));
+        assert_eq!(kept_b3.get("TMPDIR").map(String::as_str), Some("/tmp"));
+
+        // (c) Valid TMPDIR is preserved.
+        let (kept_c, _) = engine_environment(&make_env(&[("TMPDIR", &s_a), ("TEMP", &s_b)]), Some(&base));
+        assert_eq!(kept_c.get("TMPDIR").map(String::as_str), Some(s_a.as_str()));
+
+        // (d) No temp vars set leaves TMPDIR unset.
+        let (kept_d, _) = engine_environment(&make_env(&[("PATH", "/bin")]), Some(&base));
+        assert!(!kept_d.contains_key("TMPDIR"));
+
+        // (e) Without a checkpoint, TMPDIR is not added.
+        let (kept_e, _) = engine_environment(&make_env(&[("TEMP", &s_a)]), None);
+        assert!(!kept_e.contains_key("TMPDIR"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -701,6 +767,22 @@ mod tests {
     }
 
     #[test]
+    fn engine_environment_treats_no_banner_as_server_only() {
+        let environ: Environ = [
+            (crate::cli::banner::NO_BANNER_ENV, "1"),
+            ("CRUCIBLE_FUSE", "1"),
+            ("PATH", "/bin"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (kept, removed) = engine_environment(&environ, None);
+        assert!(!kept.contains_key(crate::cli::banner::NO_BANNER_ENV));
+        assert!(removed.is_empty(), "server-only banner var must not be reported as ignored: {removed:?}");
+        assert!(kept.contains_key("CRUCIBLE_FUSE"));
+    }
+
+    #[test]
     fn log_prefix_cache_enabled_respects_flag_and_env() {
         assert!(!log_prefix_cache_enabled(false, None));
         assert!(log_prefix_cache_enabled(true, None));
@@ -754,5 +836,26 @@ mod tests {
         opts.cache_breakpoints = Some(Value::List(Vec::new()));
         let job_empty = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
         assert!(job_empty.payload.get("cache_breakpoints").is_none());
+    }
+
+    #[test]
+    fn engine_environment_treats_container_open_bind_and_lenient_fields_as_server_only() {
+        let environ: Environ = [
+            (crate::cli::api_key::CONTAINER_SWITCH, "1"),
+            (crate::lenient::ENV, "0"),
+            ("CRUCIBLE_FUSE", "1"),
+            ("CRUCIBLE_UNKNOWN_SWITCH", "x"),
+            ("PATH", "/bin"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (kept, removed) = engine_environment(&environ, None);
+        assert!(SERVER_ONLY_VARIABLES.contains(&crate::cli::api_key::CONTAINER_SWITCH));
+        assert!(SERVER_ONLY_VARIABLES.contains(&crate::lenient::ENV));
+        assert_eq!(removed, vec!["CRUCIBLE_UNKNOWN_SWITCH".to_string()]);
+        assert!(!kept.contains_key(crate::cli::api_key::CONTAINER_SWITCH));
+        assert!(!kept.contains_key(crate::lenient::ENV));
+        assert!(kept.contains_key("CRUCIBLE_FUSE"));
     }
 }

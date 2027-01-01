@@ -15,6 +15,7 @@
 
 #include "../../engine/exl3/host_exl3.h"
 #include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "../../engine/model/muse_glimmer/cpu_forward.h"
 #include "../../engine/model/muse_glimmer/dflash_cpu_forward.h"
 #include "../../engine/model/muse_glimmer/family.h"
@@ -412,9 +413,68 @@ static void TestVerifyFront(hipStream_t stream) {
   std::puts("FrontTile verify: QKVGate, output, down and gate/up");
 }
 
+// Page tables that end at an unmapped address: a read past the last entry stops the test with a GPU fault.
+class GuardedPageTables {
+ public:
+  GuardedPageTables() = default;
+  GuardedPageTables(const GuardedPageTables&) = delete;
+  GuardedPageTables& operator=(const GuardedPageTables&) = delete;
+  ~GuardedPageTables() {
+    for (const auto& r : regions_) {
+      HIP_OK(hipMemUnmap(r.base, r.size));
+      HIP_OK(hipMemRelease(r.memory));
+      HIP_OK(hipMemAddressFree(r.base, 2 * r.size));
+    }
+  }
+
+  uint8_t** Upload(const std::vector<uint8_t*>& pages) {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    size_t unit = 0;
+    HIP_OK(hipMemGetAllocationGranularity(&unit, &prop, hipMemAllocationGranularityMinimum));
+    const size_t bytes = pages.size() * sizeof(uint8_t*);
+    Region r{.size = (bytes + unit - 1) / unit * unit};
+    HIP_OK(hipMemAddressReserve(&r.base, 2 * r.size, 0, nullptr, 0));
+    HIP_OK(hipMemCreate(&r.memory, r.size, &prop, 0));
+    HIP_OK(hipMemMap(r.base, r.size, 0, r.memory, 0));
+    hipMemAccessDesc access{};
+    access.location = prop.location;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    HIP_OK(hipMemSetAccess(r.base, r.size, &access, 1));
+    regions_.push_back(r);
+    auto* table = static_cast<uint8_t*>(r.base) + r.size - bytes;
+    HIP_OK(hipMemcpy(table, pages.data(), bytes, hipMemcpyHostToDevice));
+    return reinterpret_cast<uint8_t**>(table);
+  }
+
+ private:
+  struct Region {
+    void* base = nullptr;
+    size_t size = 0;
+    hipMemGenericAllocationHandle_t memory = nullptr;
+  };
+  std::vector<Region> regions_;
+};
+
+// Reverse the pages to expose any assumption that adjacent token blocks share a base.
 template <class Kv>
-static void TestSpecGqa4(hipStream_t stream) {
-  constexpr int Q = 32, H = 2, D = 128, window = 9, max_pos = 97;
+static MuseKvView<Kv> PagedCopy(DeviceArena& pool, GuardedPageTables& tables, MuseKvView<Kv> flat, int rows, int dim) {
+  const size_t plane = size_t(64) * dim * sizeof(Kv);
+  std::vector<uint8_t*> pages((rows + 63) / 64);
+  for (int i = int(pages.size()) - 1; i >= 0; --i) {
+    pages[i] = pool.AllocBytes(2 * plane);
+    const size_t off = size_t(i) * 64 * dim;
+    const size_t bytes = size_t(std::min(64, rows - i * 64)) * dim * sizeof(Kv);
+    HIP_OK(hipMemcpy(pages[i], flat.k + off, bytes, hipMemcpyDeviceToDevice));
+    HIP_OK(hipMemcpy(pages[i] + plane, flat.v + off, bytes, hipMemcpyDeviceToDevice));
+  }
+  return {nullptr, nullptr, tables.Upload(pages), 0};
+}
+
+template <class Kv>
+static void TestSpecGqa4(hipStream_t stream, int window) {
+  constexpr int Q = 32, H = 2, D = 128, max_pos = 197;
   constexpr float scale = 0.342f;
   uint32_t seed = 131;
   auto next = [&] {
@@ -424,9 +484,10 @@ static void TestSpecGqa4(hipStream_t stream) {
   for (const int rows : {16, 17, 31, 32}) {
     const int slots = rows == 16 ? 5 : 4;
     const size_t n = size_t(slots) * rows * Q * D;
-    DeviceArena pool(32u << 20);
+    DeviceArena pool(48u << 20);
+    GuardedPageTables tables;
     SlotMeta8 meta{};
-    SlotKvPtrs8<Kv> ks{}, vs{}, sk{}, sv{};
+    SlotKvViews8<Kv> flat{}, paged{}, stages{};
     std::vector<crucible::dflash::TreePaths> paths;
     auto kv = [&](int count) {
       std::vector<Kv> data(size_t(count) * H * D);
@@ -437,13 +498,13 @@ static void TestSpecGqa4(hipStream_t stream) {
       return pool.UploadVector(data);
     };
     for (int b = 0; b < slots; ++b) {
-      constexpr int prefix[] = {0, 31, 32, 65, max_pos};
-      meta.pos[b] = prefix[b];
+      // With 16 rows, slots 1 and 2 fill their last page.
+      constexpr int prefix[] = {0, 31, 32, 62, max_pos}, page_end[] = {0, 48, 112, 62, max_pos};
+      meta.pos[b] = rows == 16 ? page_end[b] : prefix[b];
       meta.swa_cap[b] = window;
-      ks.ptr[b] = kv(max_pos + rows);
-      vs.ptr[b] = kv(max_pos + rows);
-      sk.ptr[b] = kv(rows);
-      sv.ptr[b] = kv(rows);
+      flat.slot[b] = {kv(max_pos + rows), kv(max_pos + rows)};
+      paged.slot[b] = PagedCopy(pool, tables, flat.slot[b], (b ? meta.pos[b] : max_pos) + rows, H * D);
+      stages.slot[b] = {kv(rows), kv(rows)};
       crucible::dflash::Tree tree;
       for (int i = 1; i < rows - (b & 1); ++i) {
         tree.Add(i < 12 ? i - 1 : int((i * 7 + b) % 11), i);
@@ -459,22 +520,48 @@ static void TestSpecGqa4(hipStream_t stream) {
     auto* gate = pool.UploadVector(b);
     auto* ref = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
     auto* out = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
+    // Compare every split, including the partial statistics, before reduction.
+    if (rows == 32) {
+      constexpr int splits = 4, parts = Q * splits, elems = parts * (D + 2);
+      auto partials = [&](MuseKvView<Kv> view) {
+        MuseAttnSplitKvKernel<Kv><<<dim3(Q, splits), 32, 0, stream>>>(
+            q, view, Q, H, D, scale, 0, max_pos + rows, window, true, splits,
+            out, out + parts * D, out + parts * (D + 1));
+        std::vector<float> result(elems);
+        HIP_OK(hipMemcpyAsync(result.data(), out, elems * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        return result;
+      };
+      CHECK(partials(flat.slot[0]) == partials(paged.slot[0]));
+    }
     for (bool full : {false, true}) {
       const bool bf16_act = rows == 17 || rows == 32;
       const dim3 grid(Q, slots, (rows + 15) / 16);
       HIP_OK(hipMemsetAsync(out, 0xff, n * sizeof(float), stream));
       MuseAttnSpecSlotsWmmaKernel<Kv><<<grid, 128, 0, stream>>>(
-          q, gate, ks, vs, sk, sv, meta, rows, Q, H, scale, window, full, bf16_act, ref, trees);
-      MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(Q / 4, slots, grid.z), 128, 0, stream>>>(
-          q, gate, ks, vs, sk, sv, SlotMeta8{}, rows, Q, H, scale, window, full, bf16_act, out, trees, device_meta);
+          q, gate, flat, stages, meta, rows, Q, H, scale, window, full, bf16_act, ref, trees);
+      HIP_OK(hipMemcpyAsync(a.data(), ref, n * sizeof(float), hipMemcpyDeviceToHost, stream));
+      auto check = [&](const SlotKvViews8<Kv>& cache) {
+        MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(Q / 4, slots, grid.z), 128, 0, stream>>>(
+            q, gate, cache, stages, SlotMeta8{}, rows, Q, H, scale, window, full, bf16_act, out, trees, device_meta);
+        HIP_OK(hipMemcpyAsync(b.data(), out, n * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(a == b);
+      };
+      check(flat);
+      if (!full) continue;
+      check(paged);
+      MuseAttnSpecSlotsWmmaKernel<Kv><<<grid, 128, 0, stream>>>(
+          q, gate, paged, stages, meta, rows, Q, H, scale, window, full, bf16_act, out, trees);
+      HIP_OK(hipMemcpyAsync(b.data(), out, n * sizeof(float), hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
-      HIP_OK(hipMemcpy(a.data(), ref, n * sizeof(float), hipMemcpyDeviceToHost));
-      HIP_OK(hipMemcpy(b.data(), out, n * sizeof(float), hipMemcpyDeviceToHost));
       CHECK(a == b);
     }
   }
-  std::puts("Speculative GQA-4: linear, tree, root padding, SWA wrap and full KV");
+  std::printf("Speculative GQA-4: linear, tree, root padding, SWA %d wrap and full KV\n", window);
 }
+
+#include "attention_gpu_cases.h"
 
 static int ArgMaxRow(const float* p, int n) {
   int best = 0;
@@ -527,6 +614,69 @@ static void CheckVisionMlp(const MuseLinearRef& up, const MuseLinearRef& down, c
   CHECK(out == ref);
 }
 
+static void TestPagedReplay(st::Checkpoint& ck, bool exact, hipStream_t stream) {
+  auto g = kMuseGlimmerTiny;
+  g.max_context = 128;
+  const auto dw = UploadMuseCheckpoint(ck, g);
+  const auto fmt = exact ? KvFormat::kF32 : KvFormat::kBf16;
+  const size_t row = size_t(g.KvDim()) * KvElementBytes(fmt);
+  const size_t page_bytes = g.TotalFullLayers() * 2 * 64 * row;
+  DeviceArena pool(4 * page_bytes);
+  MuseDeviceState flat(g, 128, fmt), paged(g, 128, fmt, true);
+  CHECK(paged.kv_arena.capacity == 2 * Align256(g.TotalSlidingLayers() * g.sliding_window * row));
+  CHECK(paged.page_table && !paged.full_k && !paged.full_v);
+  uint8_t* table[] = {pool.base + page_bytes, pool.base};
+  HIP_OK(hipMemcpy(paged.page_table, table, sizeof(table), hipMemcpyHostToDevice));
+  MuseVerifyStaging a(g, 3, fmt), b(g, 3, fmt);
+  MuseDeviceWorkspace ws(g, 64, 64, dw.lm_head.out_dim);
+  MuseForwardGraphs graphs;
+  auto check_logits = [&](std::span<const int> tokens) {
+    auto run = [&](MuseDeviceState& state, MuseForwardGraphs* cache) {
+      return ForwardTokensGpu(dw, tokens, state, ws, false, stream, ForwardLogitsMode::kAllRows,
+                              nullptr, {}, nullptr, exact, cache);
+    };
+    const auto expected = run(flat, nullptr);
+    CHECK(run(paged, &graphs) == expected);
+  };
+  std::vector<int> prefix(62);
+  for (int i = 0; i < 62; ++i) prefix[i] = i + 1;
+  check_logits(prefix);
+
+  // First pass: copy the winning sibling from position 64 to 63. Second pass:
+  // replay the same batch and decode graphs after relocating both physical pages.
+  crucible::dflash::Tree tree;
+  tree.tokens[0] = 17;
+  tree.Add(0, 29);
+  tree.Add(0, 43);
+  const std::vector<crucible::dflash::TreePaths> paths(2, crucible::dflash::Layout(tree));
+  const std::vector<int> batch{17, 29, 43, 17, 29, 43};
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) {
+      HIP_OK(hipMemcpy(pool.base + 2 * page_bytes, pool.base, 2 * page_bytes, hipMemcpyDeviceToDevice));
+      HIP_OK(hipMemset(pool.base, 0xff, 2 * page_bytes));
+      for (auto& p : table) p += 2 * page_bytes;
+      HIP_OK(hipMemcpy(paged.page_table, table, sizeof(table), hipMemcpyHostToDevice));
+    }
+    EnqueueMuseForwardSlots(dw, batch, {&flat, &paged}, {&a, &b}, 3, ws, false, stream, {}, &paths, exact, &graphs);
+    std::vector<float> logits(batch.size() * ws.vocab_stride);
+    HIP_OK(hipMemcpyAsync(logits.data(), ws.logits, logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    for (int i = 0; i < 3; ++i) {
+      const float* ref = logits.data() + i * ws.vocab_stride;
+      CHECK(std::equal(ref, ref + g.vocab, ref + 3 * ws.vocab_stride));
+    }
+    CompactTreeGpu(flat, a, {}, 0, paths[0], 2, stream);
+    CompactTreeGpu(paged, b, {}, 0, paths[1], 2, stream);
+    CommitVerifyPrefixGpu(flat, a, 2, stream);
+    CommitVerifyPrefixGpu(paged, b, 2, stream);
+    const int next[] = {73 + pass};
+    check_logits(next);
+  }
+  const size_t count = (exact || crucible::NumericsExact()) ? 0 : 2;
+  CHECK(graphs.cache.stats().captures == count);
+  CHECK(graphs.cache.stats().replays == count);
+}
+
 static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bool force_exact) {
   const char* tag = exl3_target ? (force_exact ? "EXL3-EXACT" : "EXL3-FAST")
                                 : (force_exact ? "DENSE-EXACT" : "DENSE-FAST");
@@ -542,6 +692,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
 
   hipStream_t stream = nullptr;
   HIP_OK(hipStreamCreate(&stream));
+
+  if (!exl3_target) TestPagedReplay(ck, force_exact, stream);
 
   // 1. CPU vs GPU forward parity over 14 tokens (> sliding_window=8 to exercise SWA wrap-around!).
   std::vector<int> prompt(14);
@@ -1193,16 +1345,19 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       float* dwv = aa.UploadVector(hwv);
       uint16_t* dkk = aa.UploadVector(hkk);
       uint16_t* dkv = aa.UploadVector(hkv);
+      const MuseKvView<uint16_t> flat{dkk, dkv};
+      GuardedPageTables tables;
+      const auto paged = PagedCopy(aa, tables, flat, PRE + R_PF, KVH * HD);
       float* dout_e = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
       float* dout_f = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
 
-      for (int full_i = 0; full_i < 2; ++full_i) {
-        const bool is_f = (full_i == 1);
+      for (int full_i = 0; full_i < 3; ++full_i) {
+        const bool is_f = full_i != 0;
         MuseAttnExactKernel<uint16_t><<<dim3(QH, R_PF), 32, 0, stream>>>(
-            dq, dg_a, dkk, dkv, nullptr, nullptr, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
+            dq, dg_a, flat, {}, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
             QH, KVH, HD, sc, PRE, SWA_CAP, SW, is_f, false, dout_e, nullptr);
-        MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3(QH / 4, (R_PF + 15) / 16), 128, 0, stream>>>(
-            dq, dg_a, dkk, dkv, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
+        MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3((R_PF + 15) / 16, QH / 4), 128, 0, stream>>>(
+            dq, dg_a, full_i == 2 ? paged : flat, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
             R_PF, PRE, QH, KVH, sc, SW, SWA_CAP, is_f, false, dout_f);
         HIP_OK(hipStreamSynchronize(stream));
         std::vector<float> oe(hq.size()), of(hq.size());
@@ -1408,16 +1563,51 @@ static bool SawDoneFor(const std::vector<std::string>& lines, size_t from, int r
   return false;
 }
 
+// Rotation can end a lease before done. Token events carry cumulative progress,
+// but the length-adjusted proposal budget applies only to the final totals.
+static void CheckDraftTotals(const std::vector<std::string>& lines, size_t start, int id, int fixed, bool adaptive) {
+  int steps = 0, proposed = 0, accepted = 0, verified = 0;
+  for (size_t i = start; i < lines.size(); ++i) {
+    const auto& line = lines[i];
+    int request = 0;
+    if (!ParseJsonIntField(line, "\"request_id\":", request) || request != id) continue;
+    const bool done = line.find("\"event\":\"done\"") != std::string::npos;
+    const bool token = line.find("\"event\":\"token\"") != std::string::npos;
+    if (!done && !token) continue;
+    int n = 0, p = 0, a = 0;
+    if (!ParseJsonIntField(line, "\"spec_steps\":", n)) {
+      CHECK(!done && !steps);
+      continue;
+    }
+    CHECK(ParseJsonIntField(line, "\"draft_proposed\":", p));
+    CHECK(ParseJsonIntField(line, "\"draft_accepted\":", a));
+    CHECK(n > 0 && n >= steps && p >= proposed && p <= fixed && a >= accepted && a <= p);
+    if (done) {
+      CHECK(steps > 0 && n == steps && p == proposed && a == accepted);
+      // One cold 3-wide probe saves at most four proposals. Require a replay after graph capture.
+      CHECK(adaptive ? fixed - p >= 8 : p == fixed);
+      ++verified;
+    }
+    steps = n;
+    proposed = p;
+    accepted = a;
+  }
+  CHECK(verified == 1);
+}
+
 static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::string& tdir,
-                                 const std::string& ddir, bool use_dflash, bool use_tree, bool exact) {
+                                 const std::string& ddir, bool use_dflash, bool use_tree, bool exact,
+                                 bool adaptive = false) {
   setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1);
-  const char* mode_tag = use_dflash ? (use_tree ? "TREE" : "LINEAR") : "AR";
+  const char* mode_tag = adaptive ? "ADAPTIVE" : use_dflash ? (use_tree ? "TREE" : "LINEAR") : "AR";
   std::vector<std::string> lines;
-  std::vector<const char*> args = {"--streams", "2", "--ctx", "64", "--cache-mib", "64", "--prefill", "4"};
+  std::vector<const char*> args = {"--streams", use_dflash && !use_tree ? "4" : "2", "--ctx", "64",
+                                   "--cache-mib", "64", "--prefill", "4"};
   if (use_dflash) {
     args.push_back("--dflash");
     args.push_back(ddir.c_str());
     if (use_tree) args.push_back("--dflash-tree");
+    if (adaptive) args.push_back("--dflash-adaptive");
   }
   crucible_serve_cfg_t cfg{};
   cfg.struct_size = sizeof(cfg);
@@ -1684,29 +1874,31 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
 
   // Identical histories and keyed draws must agree within a batch, even when fast and exact logits differ.
   if (use_dflash && !use_tree) {
-    const size_t start = lines.size();
-    for (int id : {40, 41}) {
-      send(R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":)" + FmtIntList(p1) +
-           R"(,"max_tokens":12,"spec":4,"temperature":0.8,"top_k":16,"top_p":0.95,"seed":42,)"
-           R"("stop_ids":[],"cache_control":"bypass"}})");
-      prefill_all(id, p1.size());
+    for (const std::vector<int>& ids : {std::vector<int>{39}, {40, 41}, {42, 43, 44, 45}}) {
+      const size_t start = lines.size();
+      for (int id : ids) {
+        send(R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":)" + FmtIntList(p1) +
+             R"(,"max_tokens":20,"spec":7,"temperature":0.8,"top_k":16,"top_p":0.95,"seed":42,)"
+             R"("stop_ids":[],"cache_control":"bypass"}})");
+        prefill_all(id, p1.size());
+      }
+      // Account for the length tail separately so it cannot masquerade as narrowing.
+      int fixed = 0;
+      for (int it = 0; it < 20 && !SawDoneFor(lines, start, ids.front()); ++it) {
+        const int generated = int(CollectEventTokensFor(lines, start, ids.front()).size());
+        fixed += std::min(7, 20 - generated - 1);
+        const size_t before = lines.size();
+        send(R"({"op":"verify_step","request_ids":)" + FmtIntList(ids) + "}");
+        const auto tokens = CollectEventTokensFor(lines, before, ids.front());
+        for (int id : ids) {
+          CHECK(CollectEventTokensFor(lines, before, id) == tokens);
+          CHECK(SawDoneFor(lines, before, id) == SawDoneFor(lines, before, ids.front()));
+        }
+      }
+      CHECK(SawDoneFor(lines, start, ids.front()));
+      CHECK(CollectEventTokensFor(lines, start, ids.front()).size() == 20);
+      for (int id : ids) CheckDraftTotals(lines, start, id, fixed, adaptive && !exact);
     }
-    for (int it = 0; it < 12 && !SawDoneFor(lines, start, 40); ++it) {
-      const size_t before = lines.size();
-      send(R"({"op":"verify_step","request_ids":[40,41]})");
-      CHECK(CollectEventTokensFor(lines, before, 40) == CollectEventTokensFor(lines, before, 41));
-      CHECK(SawDoneFor(lines, before, 40) == SawDoneFor(lines, before, 41));
-    }
-    const auto tokens = CollectEventTokensFor(lines, start, 40);
-    CHECK(tokens.size() == 12 && tokens == CollectEventTokensFor(lines, start, 41));
-    CHECK(SawDoneFor(lines, start, 40) && SawDoneFor(lines, start, 41));
-    // A plain AR fallback would also produce matching tokens.
-    int verified = 0;
-    for (size_t i = start; i < lines.size(); ++i) {
-      int steps = 0;
-      if (ParseJsonIntField(lines[i], "\"spec_steps\":", steps) && steps > 0) ++verified;
-    }
-    CHECK(verified == 2);
   }
 
   send(R"({"op":"shutdown"})");
@@ -1738,6 +1930,7 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
     for (bool exact : {true, false}) {
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), false, false, exact);
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact);
+      RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact, /*adaptive=*/true);
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, true, exact);
     }
     WriteTinyTarget(tdir, false, true);
@@ -1748,6 +1941,195 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
 }
 
 // Issue #431: session start allocates the FP16 tile, so the first wide prefill of a warm process does not.
+// 0-ULP parity of GQA-16 grouped decode attention (Decode1, SplitKv, SlotsExact) vs baseline 1-head-per-block kernels.
+template <typename Kv>
+static void TestDecodeGqa16Parity(hipStream_t stream) {
+  constexpr int kQHeads = 32;
+  constexpr int kKvHeads = 2;
+  constexpr int kHeadDim = 128;
+  constexpr int kMaxLen = 1024;
+  constexpr int kMaxSplits = 16;
+  constexpr float kScale = 0.0883883476f;  // 1 / sqrt(128)
+
+  uint32_t s = 0x51a7c321u;
+  auto nextf = [&](float amp) {
+    s = s * 1664525u + 1013904223u;
+    return (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * amp;
+  };
+
+  std::vector<float> hq(kQHeads * kHeadDim);
+  std::vector<float> hgate(kQHeads * kHeadDim);
+  std::vector<Kv> hk(size_t(kMaxLen) * kKvHeads * kHeadDim);
+  std::vector<Kv> hv(size_t(kMaxLen) * kKvHeads * kHeadDim);
+  for (float& v : hq) v = nextf(0.4f);
+  for (float& v : hgate) v = nextf(0.6f);
+  for (size_t i = 0; i < hk.size(); ++i) {
+    const float kf = nextf(0.35f), vf = nextf(0.35f);
+    if constexpr (std::is_same_v<Kv, uint16_t>) {
+      hk[i] = crucible::exl3_host::F32ToBf16Bits(kf);
+      hv[i] = crucible::exl3_host::F32ToBf16Bits(vf);
+    } else {
+      hk[i] = kf;
+      hv[i] = vf;
+    }
+  }
+
+  float *dq = nullptr, *dgate = nullptr, *dout_ref = nullptr, *dout_new = nullptr;
+  float *dm_ref = nullptr, *dl_ref = nullptr, *do_ref = nullptr;
+  float *dm_new = nullptr, *dl_new = nullptr, *do_new = nullptr;
+  Kv *dk = nullptr, *dv = nullptr;
+  int* dpos = nullptr;
+  HIP_OK(hipMalloc(&dq, hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dgate, hgate.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dout_ref, hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dout_new, hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dm_ref, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&dl_ref, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&do_ref, size_t(kQHeads) * kMaxSplits * kHeadDim * sizeof(float)));
+  HIP_OK(hipMalloc(&dm_new, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&dl_new, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&do_new, size_t(kQHeads) * kMaxSplits * kHeadDim * sizeof(float)));
+  HIP_OK(hipMalloc(&dk, hk.size() * sizeof(Kv)));
+  HIP_OK(hipMalloc(&dv, hv.size() * sizeof(Kv)));
+  HIP_OK(hipMalloc(&dpos, sizeof(int)));
+  HIP_OK(hipMemcpyAsync(dq, hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(dgate, hgate.data(), hgate.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(dk, hk.data(), hk.size() * sizeof(Kv), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(dv, hv.data(), hv.size() * sizeof(Kv), hipMemcpyHostToDevice, stream));
+
+  MuseKvView<Kv> kv{};
+  kv.k = dk;
+  kv.v = dv;
+  MuseKvView<Kv> empty_stage{};
+  // The one-head kernels read the flat cache. For full layers the shared kernels read a paged copy.
+  DeviceArena pages(16u << 20);
+  GuardedPageTables tables;
+  const MuseKvView<Kv> paged = PagedCopy(pages, tables, kv, kMaxLen, kKvHeads * kHeadDim);
+
+  std::vector<float> href(hq.size()), hnew(hq.size());
+
+  // 1. MuseAttnDecode1Gqa16Kernel<Kv, false/true> vs MuseAttnDecode1Kernel (fast) and MuseAttnExactKernel (exact).
+  for (int seq_len : {1, 15, 31, 32, 33, 127, 256, 321, 1024}) {
+    const int pos = seq_len - 1;
+    HIP_OK(hipMemcpyAsync(dpos, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
+    for (bool is_full : {true, false}) {
+      const int swa_cap = 256;
+      const int swa_win = 128;
+      for (bool use_pos_dev : {false, true}) {
+        const int* pdev = use_pos_dev ? dpos : nullptr;
+        hipLaunchKernelGGL((MuseAttnDecode1Kernel<Kv>), dim3(kQHeads), dim3(32), 0, stream,
+                           dq, dgate, kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dout_ref, pdev);
+        hipLaunchKernelGGL((MuseAttnDecode1Gqa16Kernel<Kv, false>), dim3(kQHeads / 16), dim3(512), 0, stream,
+                           dq, dgate, is_full ? paged : kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dout_new, pdev);
+        HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(std::memcmp(href.data(), hnew.data(), href.size() * sizeof(float)) == 0);
+
+        hipLaunchKernelGGL((MuseAttnExactKernel<Kv>), dim3(kQHeads, 1), dim3(32), 0, stream,
+                           dq, dgate, kv, empty_stage, static_cast<const float*>(nullptr),
+                           static_cast<const float*>(nullptr), kQHeads, kKvHeads, kHeadDim, kScale, pos,
+                           swa_cap, swa_win, is_full, true, dout_ref,
+                           static_cast<const crucible::dflash::TreePaths*>(nullptr), pdev);
+        hipLaunchKernelGGL((MuseAttnDecode1Gqa16Kernel<Kv, true>), dim3(kQHeads / 16), dim3(512), 0, stream,
+                           dq, dgate, is_full ? paged : kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dout_new, pdev);
+        HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(std::memcmp(href.data(), hnew.data(), href.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+
+  // 2. MuseAttnSplitKvGqa16Kernel<Kv> vs MuseAttnSplitKvKernel<Kv> (combined via MuseAttnSplitKvReduceKernel).
+  // With fewer keys than splits, some splits are empty. The first empty split starts at key 0.
+  for (int seq_len : {1, 4, 64, 321, 513, 1024}) {
+    const int pos = seq_len - 1;
+    HIP_OK(hipMemcpyAsync(dpos, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
+    for (int n_splits : {2, 8, 16}) {
+      for (bool is_full : {true, false}) {
+        const int swa_cap = 256, swa_win = 128;
+        const int k_min = is_full ? 0 : std::max(0, pos - swa_win + 1);
+        hipLaunchKernelGGL((MuseAttnSplitKvKernel<Kv>), dim3(kQHeads, n_splits), dim3(32), 0, stream,
+                           dq, kv, kQHeads, kKvHeads, kHeadDim, kScale, k_min, seq_len, swa_cap, is_full, n_splits,
+                           do_ref, dm_ref, dl_ref, dpos, swa_win);
+        hipLaunchKernelGGL(MuseAttnSplitKvReduceKernel, dim3(kQHeads), dim3(32), 0, stream,
+                           do_ref, dm_ref, dl_ref, dgate, kHeadDim, n_splits, true, dout_ref);
+
+        hipLaunchKernelGGL((MuseAttnSplitKvGqa16Kernel<Kv>), dim3(kQHeads / 16, n_splits), dim3(512), 0, stream,
+                           dq, is_full ? paged : kv, kQHeads, kKvHeads, kScale, k_min, seq_len, swa_cap, is_full, n_splits,
+                           do_new, dm_new, dl_new, dpos, swa_win);
+        hipLaunchKernelGGL(MuseAttnSplitKvReduceKernel, dim3(kQHeads), dim3(32), 0, stream,
+                           do_new, dm_new, dl_new, dgate, kHeadDim, n_splits, true, dout_new);
+
+        HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(std::memcmp(href.data(), hnew.data(), href.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+
+  // 3. MuseAttnSlotsExactGqa16Kernel<Kv> vs MuseAttnSlotsExactKernel<Kv> across 4 heterogeneous slots.
+  constexpr int kSlots = 4;
+  float *dq4 = nullptr, *dg4 = nullptr, *do4_ref = nullptr, *do4_new = nullptr;
+  HIP_OK(hipMalloc(&dq4, size_t(kSlots) * hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dg4, size_t(kSlots) * hgate.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&do4_ref, size_t(kSlots) * hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&do4_new, size_t(kSlots) * hq.size() * sizeof(float)));
+  for (int b = 0; b < kSlots; ++b) {
+    HIP_OK(hipMemcpyAsync(dq4 + size_t(b) * hq.size(), hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(dg4 + size_t(b) * hgate.size(), hgate.data(), hgate.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+  }
+  SlotKvViews8<Kv> kvs{}, paged_kvs{}, stages{};
+  SlotMeta8 meta{};
+  const int lens[kSlots] = {1, 33, 321, 512};
+  for (int b = 0; b < kSlots; ++b) {
+    kvs.slot[b] = kv;
+    paged_kvs.slot[b] = paged;
+    meta.pos[b] = lens[b] - 1;
+    meta.swa_cap[b] = 256;
+    meta.max_ctx[b] = kMaxLen;
+  }
+  for (bool is_full : {true, false}) {
+    hipLaunchKernelGGL((MuseAttnSlotsExactKernel<Kv>), dim3(kQHeads, kSlots), dim3(32), 0, stream,
+                       dq4, dg4, kvs, stages, meta, 1, kQHeads, kKvHeads, kHeadDim, kScale, 128, is_full, true,
+                       do4_ref, static_cast<const crucible::dflash::TreePaths*>(nullptr),
+                       static_cast<const SlotMeta8*>(nullptr));
+    hipLaunchKernelGGL((MuseAttnSlotsExactGqa16Kernel<Kv>), dim3(kQHeads / 16, kSlots), dim3(512), 0, stream,
+                       dq4, dg4, is_full ? paged_kvs : kvs, meta, kQHeads, kKvHeads, kScale, 128, is_full, true, do4_new,
+                       static_cast<const SlotMeta8*>(nullptr));
+    std::vector<float> href4(size_t(kSlots) * hq.size()), hnew4(size_t(kSlots) * hq.size());
+    HIP_OK(hipMemcpyAsync(href4.data(), do4_ref, href4.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(hnew4.data(), do4_new, hnew4.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(std::memcmp(href4.data(), hnew4.data(), href4.size() * sizeof(float)) == 0);
+  }
+
+  HIP_OK(hipFree(dq4));
+  HIP_OK(hipFree(dg4));
+  HIP_OK(hipFree(do4_ref));
+  HIP_OK(hipFree(do4_new));
+  HIP_OK(hipFree(dq));
+  HIP_OK(hipFree(dgate));
+  HIP_OK(hipFree(dout_ref));
+  HIP_OK(hipFree(dout_new));
+  HIP_OK(hipFree(dm_ref));
+  HIP_OK(hipFree(dl_ref));
+  HIP_OK(hipFree(do_ref));
+  HIP_OK(hipFree(dm_new));
+  HIP_OK(hipFree(dl_new));
+  HIP_OK(hipFree(do_new));
+  HIP_OK(hipFree(dk));
+  HIP_OK(hipFree(dv));
+  HIP_OK(hipFree(dpos));
+  std::printf("[MUSE-GQA16-%s] Decode1 + SplitKv + SlotsExact 0-ULP parity OK\n",
+              std::is_same_v<Kv, uint16_t> ? "BF16" : "FP32");
+}
+
 static void TestStartupFp16Tile() {
   const auto& g = kMuseGlimmerTiny;
   const uint32_t tile_words = 0;
@@ -1771,6 +2153,8 @@ static void TestStartupFp16Tile() {
 }
 
 int main(int argc, char** argv) {
+  // The plugin cannot initialize the memory policy after HIP starts worker threads.
+  CHECK(crucible::SetRuntimeMemoryDefaults());
   TestStartupFp16Tile();
   const fs::path tmp = fs::temp_directory_path() / ("muse_glimmer_gpu_parity_" + std::to_string(getpid()));
   RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/true);
@@ -1788,8 +2172,136 @@ int main(int argc, char** argv) {
   TestVisionGpu(tmp, false, stream);
   TestVisionGpu(tmp, true, stream);
   TestVerifyFront(stream);
-  TestSpecGqa4<uint16_t>(stream);
-  TestSpecGqa4<float>(stream);
+  TestLaneMoves(stream);
+  TestDFlashSharedAttention(stream);
+  for (const int window : {9, 71}) TestSpecGqa4<uint16_t>(stream, window);
+  for (const int window : {9, 71}) TestSpecGqa4<float>(stream, window);
+  TestDecodeGqa16Parity<uint16_t>(stream);
+  TestDecodeGqa16Parity<float>(stream);
+  // 0-ULP parity of VisionResidualNormKernel (including delta == y aliasing and d=1536 / d=2048).
+  for (int d : {1536, 2048}) {
+    const int n = 32;
+    uint32_t s = 0x77123456u ^ uint32_t(d);
+    auto rf = [&](float a) {
+      s = s * 1664525u + 1013904223u;
+      return (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * a;
+    };
+    std::vector<float> h_delta(size_t(n) * d), h_db(d), h_res(size_t(n) * d), h_g(d), h_nb(d);
+    for (float& v : h_delta) v = rf(0.8f);
+    for (float& v : h_db) v = rf(0.2f);
+    for (float& v : h_res) v = rf(1.0f);
+    for (float& v : h_g) v = 1.0f + rf(0.3f);
+    for (float& v : h_nb) v = rf(0.1f);
+    float *dd = nullptr, *ddb = nullptr, *dr_ref = nullptr, *dr_new = nullptr, *dg = nullptr, *dnb = nullptr,
+          *dy_ref = nullptr, *dd_alias = nullptr;
+    const size_t mat_b = h_delta.size() * sizeof(float), vec_b = size_t(d) * sizeof(float);
+    HIP_OK(hipMalloc(&dd, mat_b));
+    HIP_OK(hipMalloc(&ddb, vec_b));
+    HIP_OK(hipMalloc(&dr_ref, mat_b));
+    HIP_OK(hipMalloc(&dr_new, mat_b));
+    HIP_OK(hipMalloc(&dg, vec_b));
+    HIP_OK(hipMalloc(&dnb, vec_b));
+    HIP_OK(hipMalloc(&dy_ref, mat_b));
+    HIP_OK(hipMalloc(&dd_alias, mat_b));
+    HIP_OK(hipMemcpy(dd, h_delta.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dd_alias, h_delta.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(ddb, h_db.data(), vec_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dr_ref, h_res.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dr_new, h_res.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dg, h_g.data(), vec_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dnb, h_nb.data(), vec_b, hipMemcpyHostToDevice));
+    VisionEpilogueKernel<<<(n * d + 255) / 256, 256, 0, stream>>>(dd, ddb, d, n * d, dr_ref);
+    VisionNormKernel<<<n, 256, 0, stream>>>(dr_ref, dg, dnb, d, dy_ref);
+    VisionResidualNormKernel<<<n, 256, 0, stream>>>(dd_alias, ddb, dr_new, dg, dnb, d, dd_alias);
+    HIP_OK(hipStreamSynchronize(stream));
+    std::vector<float> rr(h_res.size()), rn(h_res.size()), yr(h_res.size()), yn(h_res.size());
+    HIP_OK(hipMemcpy(rr.data(), dr_ref, mat_b, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(rn.data(), dr_new, mat_b, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(yr.data(), dy_ref, mat_b, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(yn.data(), dd_alias, mat_b, hipMemcpyDeviceToHost));
+    CHECK(std::memcmp(rr.data(), rn.data(), mat_b) == 0);
+    CHECK(std::memcmp(yr.data(), yn.data(), mat_b) == 0);
+    HIP_OK(hipFree(dd));
+    HIP_OK(hipFree(ddb));
+    HIP_OK(hipFree(dr_ref));
+    HIP_OK(hipFree(dr_new));
+    HIP_OK(hipFree(dg));
+    HIP_OK(hipFree(dnb));
+    HIP_OK(hipFree(dy_ref));
+    HIP_OK(hipFree(dd_alias));
+  }
+  // 0-ULP parity of MuseTileSiluPanelKernel<128/256> vs HalfOut + MuseSiluMulHalfPackPanelKernel (bf16_act false/true).
+  for (bool bf16_act : {false, true}) {
+    for (int rows : {128, 137, 192, 257}) {
+      const int in_d = 256, out_d = 256;
+      const int panel_r = MusePanelRows(rows);
+      uint32_t s = 0x33a1b2c3u ^ uint32_t(rows) ^ (bf16_act ? 0x100u : 0u);
+      auto rf = [&](float a) {
+        s = s * 1664525u + 1013904223u;
+        return (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * a;
+      };
+      std::vector<uint16_t> h_xp(size_t(panel_r) * in_d), h_wt(size_t(out_d) * in_d);
+      std::vector<__half> h_svh(out_d), h_dsuh(out_d), h_g(size_t(rows) * out_d);
+      for (auto& v : h_xp) { const __half h = __float2half(rf(0.5f)); std::memcpy(&v, &h, 2); }
+      for (auto& v : h_wt) { const __half h = __float2half(rf(0.5f)); std::memcpy(&v, &h, 2); }
+      for (auto& v : h_svh) v = __float2half(rf(1.2f));
+      for (auto& v : h_dsuh) v = __float2half(rf(1.2f));
+      for (auto& v : h_g) v = __float2half(rf(2.0f));
+      uint16_t *dxp = nullptr, *dwt = nullptr, *dp_ref = nullptr, *dp_new = nullptr;
+      __half *dsvh = nullptr, *ddsuh = nullptr, *dg = nullptr, *du = nullptr;
+      const size_t pan_b = size_t(panel_r) * out_d * sizeof(uint16_t);
+      HIP_OK(hipMalloc(&dxp, h_xp.size() * 2));
+      HIP_OK(hipMalloc(&dwt, h_wt.size() * 2));
+      HIP_OK(hipMalloc(&dsvh, size_t(out_d) * 2));
+      HIP_OK(hipMalloc(&ddsuh, size_t(out_d) * 2));
+      HIP_OK(hipMalloc(&dg, h_g.size() * 2));
+      HIP_OK(hipMalloc(&du, h_g.size() * 2));
+      HIP_OK(hipMalloc(&dp_ref, pan_b));
+      HIP_OK(hipMalloc(&dp_new, pan_b));
+      HIP_OK(hipMemcpy(dxp, h_xp.data(), h_xp.size() * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dwt, h_wt.data(), h_wt.size() * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dsvh, h_svh.data(), size_t(out_d) * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(ddsuh, h_dsuh.data(), size_t(out_d) * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dg, h_g.data(), h_g.size() * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemset(dp_ref, 0xA5, pan_b));
+      HIP_OK(hipMemset(dp_new, 0x5A, pan_b));
+      const int blk256 = ((rows + 255) / 256) * (out_d >> 7);
+      MuseTileProductKernel<256, false, true><<<blk256, 256, 0, stream>>>(
+          dxp, dwt, dsvh, du, out_d, in_d, rows, out_d);
+      MuseSiluMulHalfPackPanelKernel<<<dim3(out_d / 128, panel_r / 16), 256, 0, stream>>>(
+          dg, du, ddsuh, reinterpret_cast<crucible::U32x4*>(dp_ref), out_d, rows, bf16_act);
+      MuseTileSiluPanelKernel<256><<<blk256, 256, 0, stream>>>(
+          dxp, dwt, dsvh, dg, ddsuh, dp_new, out_d, in_d, rows, bf16_act);
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<uint16_t> pr(size_t(panel_r) * out_d), pn(size_t(panel_r) * out_d);
+      HIP_OK(hipMemcpy(pr.data(), dp_ref, pan_b, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(pn.data(), dp_new, pan_b, hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(pr.data(), pn.data(), pan_b) == 0);
+
+      HIP_OK(hipMemset(dp_ref, 0xA5, pan_b));
+      HIP_OK(hipMemset(dp_new, 0x5A, pan_b));
+      const int blk128 = ((rows + 127) / 128) * (out_d >> 7);
+      MuseTileProductKernel<128, false, true><<<blk128, 128, 0, stream>>>(
+          dxp, dwt, dsvh, du, out_d, in_d, rows, out_d);
+      MuseSiluMulHalfPackPanelKernel<<<dim3(out_d / 128, panel_r / 16), 256, 0, stream>>>(
+          dg, du, ddsuh, reinterpret_cast<crucible::U32x4*>(dp_ref), out_d, rows, bf16_act);
+      MuseTileSiluPanelKernel<128><<<blk128, 128, 0, stream>>>(
+          dxp, dwt, dsvh, dg, ddsuh, dp_new, out_d, in_d, rows, bf16_act);
+      HIP_OK(hipStreamSynchronize(stream));
+      HIP_OK(hipMemcpy(pr.data(), dp_ref, pan_b, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(pn.data(), dp_new, pan_b, hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(pr.data(), pn.data(), pan_b) == 0);
+      HIP_OK(hipFree(dxp));
+      HIP_OK(hipFree(dwt));
+      HIP_OK(hipFree(dsvh));
+      HIP_OK(hipFree(ddsuh));
+      HIP_OK(hipFree(dg));
+      HIP_OK(hipFree(du));
+      HIP_OK(hipFree(dp_ref));
+      HIP_OK(hipFree(dp_new));
+    }
+  }
+  std::printf("[muse] VisionResidualNorm + MuseTileSiluPanel 0-ULP parity OK\n");
   HIP_OK(hipStreamDestroy(stream));
 
   std::string plugin_path;
@@ -1803,6 +2315,84 @@ int main(int argc, char** argv) {
     RunPluginTurnEndSuite(tmp, plugin_path);
   }
   fs::remove_all(tmp);
+
+  // 0-ULP parity of MuseAttnPrefillGqa8Kernel vs MuseAttnPrefillGqa4Kernel (full & SWA, R=337, pos0=512).
+  {
+    constexpr int R = 337, pos0 = 512, QH = 32, KVH = 2, HD = 128, SWA = 2048;
+    const int k_total = pos0 + R;
+    std::vector<float> hq(size_t(R) * QH * HD), hgate(size_t(R) * QH * HD);
+    std::vector<uint16_t> hk(size_t(k_total) * KVH * HD), hv(size_t(k_total) * KVH * HD);
+    for (size_t i = 0; i < hq.size(); ++i) {
+      hq[i] = std::sin(float((i * 13 + 7) % 1009) * 0.01f) * 0.4f;
+      hgate[i] = std::cos(float((i * 17 + 3) % 997) * 0.01f) * 0.5f;
+    }
+    auto to_bf16 = [](float x) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &x, sizeof(u));
+      return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    for (size_t i = 0; i < hk.size(); ++i) {
+      hk[i] = to_bf16(std::sin(float((i * 29 + 11) % 1013) * 0.01f) * 0.35f);
+      hv[i] = to_bf16(std::cos(float((i * 31 + 5) % 1019) * 0.01f) * 0.35f);
+    }
+    float *dq = nullptr, *dgate = nullptr, *do4 = nullptr, *do16 = nullptr;
+    uint16_t *dk = nullptr, *dv = nullptr;
+    HIP_OK(hipMalloc(&dq, hq.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&dgate, hgate.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&do4, hq.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&do16, hq.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&dk, hk.size() * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&dv, hv.size() * sizeof(uint16_t)));
+    HIP_OK(hipMemcpy(dq, hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dgate, hgate.data(), hgate.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dk, hk.data(), hk.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dv, hv.data(), hv.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    MuseKvView<uint16_t> kv_view{};
+    kv_view.k = dk;
+    kv_view.v = dv;
+    const float scale = 1.0f / std::sqrt(float(HD));
+    DeviceArena pool(16u << 20);
+    GuardedPageTables tables;
+    const auto paged = PagedCopy(pool, tables, kv_view, k_total, KVH * HD);
+    // Rows of the current chunk. Any other values than the ring show which source a kernel reads.
+    const auto* chunk_k = pool.UploadVector(RandomFloats(size_t(R) * KVH * HD, 0.35f));
+    const auto* chunk_v = pool.UploadVector(RandomFloats(size_t(R) * KVH * HD, 0.35f));
+    struct Case {
+      bool full, chunk;
+      int window, cap;
+    };
+    for (const Case c : {Case{true, false, SWA, k_total}, Case{false, false, SWA, k_total}, Case{false, true, SWA, k_total},
+                         Case{false, false, 300, 700}, Case{false, true, 300, 700},
+                         // The keys of 16 query rows can wrap the ring more than once.
+                         Case{false, false, 300, 300}, Case{false, true, 300, 300}, Case{false, false, 20, 20},
+                         Case{false, false, 7, 7}, Case{false, true, 7, 7}}) {
+      for (bool bf16_act : {false, true}) {
+        const float* rows_k = c.chunk ? chunk_k : nullptr;
+        const float* rows_v = c.chunk ? chunk_v : nullptr;
+        MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3((R + 15) / 16, QH / 4), 128>>>(
+            dq, dgate, kv_view, rows_k, rows_v, R, pos0, QH, KVH, scale, c.window, c.cap, c.full, bf16_act, do4);
+        MuseAttnPrefillGqa8Kernel<uint16_t><<<dim3((R + 15) / 16, QH / 8), 256>>>(
+            dq, dgate, c.full ? paged : kv_view, rows_k, rows_v, R, pos0, QH, KVH, scale, c.window, c.cap, c.full,
+            bf16_act, do16);
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> ho4(hq.size()), ho16(hq.size());
+        HIP_OK(hipMemcpy(ho4.data(), do4, hq.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(ho16.data(), do16, hq.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if (std::memcmp(ho4.data(), ho16.data(), hq.size() * sizeof(float)) != 0) {
+          std::fprintf(stderr, "FAIL: MuseAttnPrefillGqa8 0-ULP parity mismatch (full=%d chunk=%d cap=%d bf16=%d)\n",
+                       int(c.full), int(c.chunk), c.cap, int(bf16_act));
+          ++g_failures;
+        }
+      }
+    }
+    HIP_OK(hipFree(dq));
+    HIP_OK(hipFree(dgate));
+    HIP_OK(hipFree(do4));
+    HIP_OK(hipFree(do16));
+    HIP_OK(hipFree(dk));
+    HIP_OK(hipFree(dv));
+    std::printf("  [PASS] MuseAttnPrefillGqa8Kernel 0-ULP parity (paged full, SWA, ring wrap, chunk rows, bf16=0/1)\n");
+  }
 
   if (g_failures == 0) {
     std::printf("PASS: test_muse_glimmer_gpu_parity (all suites passed)\n");

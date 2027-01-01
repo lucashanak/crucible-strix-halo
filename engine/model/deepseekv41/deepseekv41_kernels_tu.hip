@@ -7,6 +7,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_model.h"
 
 #include <memory>
@@ -18,10 +19,7 @@ namespace crucible::deepseekv41 {
 
 namespace {
 inline void CheckHipLaunch(const char* op) {
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("deepseek_v41 hip launch failed (") + op + "): " + hipGetErrorString(err));
-  }
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 hip launch failed", op);
 }
 }  // namespace
 
@@ -193,6 +191,16 @@ std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vect
                                      const std::vector<float>* override_embeds) {
   return model.Forward(input_ids, st, full_logits, exact_mode, stream, image_mask, capture_dspark_taps, rb,
                        compute_logits, hint, prompt_tokens, moe_route, vision_ws, override_rows, override_embeds);
+}
+
+Dsv41VerifyReadout RunDsv41VerifyTu(DeepseekV41GpuModel& model, const std::vector<int>& ids, Dsv41DeviceState& st,
+                                     bool exact, hipStream_t stream, Dsv41VerifyRollback& rollback, HeadScreenHint hint,
+                                     Dsv41MoeRoute route, double temperature) {
+  Dsv41VerifyReadout readout;
+  readout.temperature = temperature;
+  readout.host = model.Forward(ids, st, true, exact, stream, nullptr, true, &rollback, true, hint, 0, route,
+                               nullptr, nullptr, nullptr, &readout);
+  return readout;
 }
 
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,

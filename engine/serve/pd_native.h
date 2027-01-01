@@ -2,12 +2,18 @@
 #pragma once
 #include "pd_handoff.h"
 #include "pd_wire.h"
+#include "../runtime/prefix_links.h"
+#include <cerrno>
 #include <charconv>
 #include <chrono>
-#include <filesystem>
-#include <thread>
-#include <fstream>
+#include <cstring>
+#include <fcntl.h>
+#include <list>
 #include <map>
+#include <optional>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 
 namespace crucible::pd {
 // At most one export, or one immutable delta base plus one import. The pinned
@@ -37,6 +43,7 @@ struct Config : wire::Config {
   bool mtp = false;
   bool numerics_exact = NumericsExact();
   bool gdn_state_bf16 = PdDefaultGdnStateBf16();
+  std::string lora_sha256;
 };
 
 inline Config LoadConfig(const Options& options) {
@@ -49,13 +56,53 @@ inline Config LoadConfig(const Options& options) {
   c.port = options.port;
   c.identity = options.identity;
   c.mtp = options.mtp;
-  namespace fs = std::filesystem;
-  std::error_code error;
-  const auto mode = fs::status(options.key_file, error).permissions();
-  if (!error && (mode & (fs::perms::group_all | fs::perms::others_all)) != fs::perms::none)
+  struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) : fd(f) {}
+    ~ScopedFd() {
+      if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+  };
+  if (options.key_file.empty() || options.key_file.find('\0') != std::string::npos)
+    throw std::invalid_argument("--pd-key-file must be a private regular file");
+  int raw_fd = -1;
+  do {
+    raw_fd = ::open(options.key_file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  } while (raw_fd < 0 && errno == EINTR);
+  if (raw_fd < 0) {
+    if (errno == ELOOP)
+      throw std::invalid_argument("--pd-key-file must be a regular file, not a symbolic link");
+    throw std::invalid_argument("--pd-key-file cannot be opened as a regular file");
+  }
+  ScopedFd file{raw_fd};
+  struct stat st{};
+  if (::fstat(file.fd, &st) != 0)
+    throw std::invalid_argument("--pd-key-file cannot be inspected");
+  if (!S_ISREG(st.st_mode))
+    throw std::invalid_argument("--pd-key-file must be a regular file");
+  if (st.st_uid != ::geteuid())
+    throw std::invalid_argument("--pd-key-file must be owned by the current user");
+  if ((st.st_mode & (S_IRWXG | S_IRWXO | S_ISUID | S_ISGID | S_ISVTX)) != 0)
     throw std::invalid_argument("--pd-key-file must not be accessible by group or others; use chmod 600");
-  std::ifstream key(options.key_file, std::ios::binary);
-  if (!key.read(reinterpret_cast<char*>(c.key.data()), c.key.size()) || key.get() != EOF || c.key == wire::Hash{})
+  if (st.st_size != static_cast<off_t>(c.key.size()))
+    throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
+  std::array<uint8_t, sizeof(c.key) + 1> buf{};
+  size_t total = 0;
+  while (total < buf.size()) {
+    const ssize_t n = ::read(file.fd, buf.data() + total, buf.size() - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::invalid_argument("--pd-key-file read failed");
+    }
+    if (n == 0) break;
+    total += static_cast<size_t>(n);
+  }
+  if (total != c.key.size())
+    throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
+  std::memcpy(c.key.data(), buf.data(), c.key.size());
+  if (c.key == wire::Hash{})
     throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
   return c;
 }
@@ -151,7 +198,7 @@ inline wire::Stats Publish(const Config& cfg, const ServeRequest& r, const Conve
       s.resume.replay || !s.resume.pending_tokens.empty() || logits.size()!=kVocab)
     throw std::runtime_error("PD export requires a settled text prompt");
   auto v = Views(s, head, logits);
-  const auto prefix = Prefix(r,s,prefill,cfg.identity,cfg.numerics_exact,cfg.gdn_state_bf16);
+  const auto prefix = Prefix(r,s,prefill,cfg.identity,cfg.numerics_exact,cfg.gdn_state_bf16,cfg.lora_sha256);
   const auto retained = s.retained.Fields();
   auto append = [&](const void* p, size_t n) {
     const char* bytes = static_cast<const char*>(p);
@@ -203,15 +250,30 @@ struct Ready {
 // Only the first complete block can start a reusable causal prefix. If it
 // differs, stream all bytes while the producer hashes, without a delta barrier.
 // A positive hint still requires the usual per-block digest and final checks.
-inline bool MayReuse(std::span<const int> prior, std::span<const int> incoming) {
-  return prior.size() >= kStateBlockRows && incoming.size() >= kStateBlockRows &&
-         std::equal(prior.begin(), prior.begin() + kStateBlockRows, incoming.begin());
+//
+// The number of whole blocks that `prior` and `incoming` share from the start.
+inline size_t SharedBlocks(std::span<const int> prior, std::span<const int> incoming) {
+  const size_t blocks = std::min(prior.size(), incoming.size()) / kStateBlockRows;
+  size_t shared = 0;
+  while (shared < blocks && !std::memcmp(prior.data() + shared * kStateBlockRows,
+                                         incoming.data() + shared * kStateBlockRows, kStateBlockRows * sizeof(int)))
+    ++shared;
+  return shared;
 }
+
+// A cached snapshot that can be a delta base. `blocks`: the whole blocks that it shares with the looked-up prompt, when
+// the look-up counted them.
+struct BaseMatch {
+  std::shared_ptr<const ConversationSnapshot> snapshot;
+  std::optional<size_t> blocks;
+  BaseMatch() = default;
+  BaseMatch(std::shared_ptr<const ConversationSnapshot> snapshot, std::optional<size_t> blocks = {})
+      : snapshot(std::move(snapshot)), blocks(blocks) {}
+};
 
 class Receiver {
  public:
-  using BaseLookup = std::function<std::shared_ptr<const ConversationSnapshot>(
-      std::span<const int> ids, const StateTenant& tenant)>;
+  using BaseLookup = std::function<BaseMatch(std::span<const int> ids, const StateTenant& tenant)>;
 
  private:
   using Clock = std::chrono::steady_clock;
@@ -220,6 +282,7 @@ class Receiver {
   const bool mtp_;
   const bool numerics_exact_;
   const bool gdn_state_bf16_;
+  const std::string lora_sha256_;
   const int capacity_, prefill_, mtp_capacity_, mtp_slots_;
   const uint64_t head_;
   const std::vector<std::pair<int,int>> layout_;
@@ -329,11 +392,10 @@ class Receiver {
     s.hist.resize(n);
     std::memcpy(s.hist.data(),p+left-sizeof(int)*n,sizeof(int)*n);
     std::memcpy(item->tenant.data(),p+left-sizeof(int)*n-8-item->tenant.size(),item->tenant.size());
-    ServeRequest req;
-    req.ids=s.hist;
-    req.tenant=item->tenant;
     s.bytes=SnapshotBytes(total);
-    if (Prefix(req,s,prefill_,identity_,numerics_exact_,gdn_state_bf16_)!=std::string_view(p,left)) throw std::runtime_error("PD metadata mismatch");
+    // The history is a copy of the last n words, so only the bytes before them can differ from the expected metadata.
+    if (PrefixHead(item->tenant,n,s,prefill_,identity_,numerics_exact_,gdn_state_bf16_,lora_sha256_)!=
+        std::string_view(p,left-sizeof(int)*n)) throw std::runtime_error("PD metadata mismatch");
     return item;
   }
   std::vector<wire::Hash> CachedHashes(const std::shared_ptr<const ConversationSnapshot>& snap,
@@ -362,19 +424,15 @@ class Receiver {
             std::lock_guard lock(mutex_);
             held=base_;
           }
-          const auto common_blocks = [](std::span<const int> a, std::span<const int> b) -> size_t {
-            if (!MayReuse(a, b)) return 0;
-            const auto common = std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin();
-            return size_t(common) / kStateBlockRows;
-          };
           const size_t held_blocks = (held && held->tenant == next->tenant)
-                                         ? common_blocks(held->snapshot->hist, next->snapshot->hist)
+                                         ? SharedBlocks(held->snapshot->hist, next->snapshot->hist)
                                          : 0;
           size_t cached_blocks = 0;
           if (base_lookup_) {
-            cached_base = base_lookup_(next->snapshot->hist, next->tenant);
+            auto match = base_lookup_(next->snapshot->hist, next->tenant);
+            cached_base = std::move(match.snapshot);
             if (cached_base && cached_base->kv_layout == kv_ && cached_base->qsa_pool_bf16 == pool_)
-              cached_blocks = common_blocks(cached_base->hist, next->snapshot->hist);
+              cached_blocks = match.blocks ? *match.blocks : SharedBlocks(cached_base->hist, next->snapshot->hist);
           }
           if (cached_blocks > held_blocks) {
             try {
@@ -435,7 +493,7 @@ class Receiver {
   Receiver(Config cfg, const SequenceState& seq,int prefill,size_t budget, size_t rows = SIZE_MAX,
            BaseLookup base_lookup = {})
       : streams_(cfg.streams), identity_(cfg.identity), mtp_(cfg.mtp),
-        numerics_exact_(cfg.numerics_exact), gdn_state_bf16_(cfg.gdn_state_bf16),
+        numerics_exact_(cfg.numerics_exact), gdn_state_bf16_(cfg.gdn_state_bf16), lora_sha256_(cfg.lora_sha256),
         capacity_(int(std::min(size_t(seq.capacity), rows))),prefill_(prefill),
         mtp_capacity_(seq.mtp_capacity),mtp_slots_(seq.compact_state ? kQsaRawSlots : 0),head_(ConversationStateIO::HeadBytes(seq)),
         layout_(ConversationStateIO::Layout(seq,false)),pool_(ConversationStateIO::StatePoolBf16(seq)),
@@ -591,66 +649,60 @@ class BaseCache {
     if (!snapshot || max_bytes_ == 0 || snapshot->hist.size() < kStateBlockRows) return;
     const size_t bytes = EntryCharge(*snapshot);
     if (bytes == std::numeric_limits<size_t>::max() || bytes > max_bytes_) return;
+    // The one allocation comes before the lock. The list nodes then move between lists, so no step can throw and leave
+    // entries_ and total_bytes_ apart.
+    std::list<Entry> added;
+    added.push_back(Entry{tenant, std::move(snapshot), bytes});
+    const auto& entry = added.front();
     // Destroy replaced/evicted snapshots outside mutex_ so ~PinnedChunk / hipHostFree never runs under lock.
-    std::vector<std::shared_ptr<const ConversationSnapshot>> garbage;
+    std::list<Entry> garbage;
     {
       std::lock_guard lock(mutex_);
-      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        if (it->tenant == tenant && (it->snapshot.get() == snapshot.get() || it->snapshot->hist == snapshot->hist)) {
-          total_bytes_ -= it->bytes;
-          garbage.push_back(std::move(it->snapshot));
-          entries_.erase(it);
-          break;
-        }
-      }
-      EvictForLocked(bytes, garbage);
-      entries_.push_back(Entry{tenant, std::move(snapshot), bytes, ++clock_});
+      const auto same = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) {
+        return e.tenant == tenant && (e.snapshot == entry.snapshot || (e.snapshot->hist.size() == entry.snapshot->hist.size() &&
+                                                                       IsTokenPrefix(e.snapshot->hist, entry.snapshot->hist)));
+      });
+      if (same != entries_.end()) RemoveLocked(same, garbage);
+      while (total_bytes_ > max_bytes_ - bytes && !entries_.empty()) RemoveLocked(entries_.begin(), garbage);
+      entries_.splice(entries_.end(), added);
       total_bytes_ += bytes;
     }
   }
 
-  std::shared_ptr<const ConversationSnapshot> FindLongestPrefix(
-      std::span<const int> ids, const StateTenant& tenant, size_t min_prefix = kStateBlockRows) {
+  // The entry of `tenant` that shares the most whole blocks with `ids` (the newest on a tie), and that number of blocks.
+  BaseMatch FindLongestPrefix(std::span<const int> ids, const StateTenant& tenant, size_t min_prefix = kStateBlockRows) {
     if (ids.size() < min_prefix) return {};
+    const size_t whole = ids.size() / kStateBlockRows;
     std::lock_guard lock(mutex_);
-    size_t best_idx = entries_.size();
-    size_t best_aligned = 0;
-    uint64_t best_tick = 0;
-    for (size_t i = 0; i < entries_.size(); ++i) {
-      const auto& e = entries_[i];
-      if (e.tenant != tenant || !MayReuse(e.snapshot->hist, ids)) continue;
-      const size_t limit = std::min(e.snapshot->hist.size(), ids.size());
-      const size_t common = size_t(
-          std::mismatch(e.snapshot->hist.begin(), e.snapshot->hist.begin() + std::ptrdiff_t(limit), ids.begin()).first -
-          e.snapshot->hist.begin());
-      const size_t aligned = (common / kStateBlockRows) * kStateBlockRows;
-      if (aligned >= min_prefix && (aligned > best_aligned || (aligned == best_aligned && e.tick > best_tick))) {
-        best_idx = i;
-        best_aligned = aligned;
-        best_tick = e.tick;
-      }
+    auto best = entries_.end();
+    size_t blocks = 0;
+    // Newest first, so an older entry wins only with one more block. The last token of that block rejects most entries
+    // before a compare of the whole prefix.
+    for (auto it = entries_.end(); it != entries_.begin() && blocks < whole;) {
+      --it;
+      const std::span<const int> hist = it->snapshot->hist;
+      const size_t next = (blocks + 1) * kStateBlockRows;
+      if (it->tenant != tenant || hist.size() < next || hist[next - 1] != ids[next - 1]) continue;
+      const size_t shared = SharedBlocks(hist, ids);
+      if (shared > blocks && shared * kStateBlockRows >= min_prefix) best = it, blocks = shared;
     }
-    if (best_idx == entries_.size()) return {};
-    entries_[best_idx].tick = ++clock_;
-    return entries_[best_idx].snapshot;
+    if (best == entries_.end()) return {};
+    entries_.splice(entries_.end(), entries_, best);
+    return {best->snapshot, blocks};
   }
 
   bool EvictOldest() {
-    std::shared_ptr<const ConversationSnapshot> evicted;
+    std::list<Entry> evicted;
     {
       std::lock_guard lock(mutex_);
       if (entries_.empty()) return false;
-      auto oldest = std::min_element(entries_.begin(), entries_.end(),
-                                     [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
-      total_bytes_ -= oldest->bytes;
-      evicted = std::move(oldest->snapshot);
-      entries_.erase(oldest);
+      RemoveLocked(entries_.begin(), evicted);
     }
     return true;
   }
 
   void Clear() {
-    std::vector<Entry> garbage;
+    std::list<Entry> garbage;
     {
       std::lock_guard lock(mutex_);
       garbage.swap(entries_);
@@ -673,24 +725,16 @@ class BaseCache {
     StateTenant tenant;
     std::shared_ptr<const ConversationSnapshot> snapshot;
     size_t bytes = 0;
-    uint64_t tick = 0;
   };
 
-  void EvictForLocked(size_t incoming_bytes,
-                      std::vector<std::shared_ptr<const ConversationSnapshot>>& garbage) {
-    while (total_bytes_ > max_bytes_ - incoming_bytes && !entries_.empty()) {
-      auto oldest = std::min_element(entries_.begin(), entries_.end(),
-                                     [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
-      total_bytes_ -= oldest->bytes;
-      garbage.push_back(std::move(oldest->snapshot));
-      entries_.erase(oldest);
-    }
+  void RemoveLocked(std::list<Entry>::iterator entry, std::list<Entry>& garbage) noexcept {
+    total_bytes_ -= entry->bytes;
+    garbage.splice(garbage.end(), entries_, entry);
   }
 
   const size_t max_bytes_;
   mutable std::mutex mutex_;
-  std::vector<Entry> entries_;
+  std::list<Entry> entries_;  // in the order of last use, the oldest first
   size_t total_bytes_ = 0;
-  uint64_t clock_ = 0;
 };
 }  // namespace crucible::pd

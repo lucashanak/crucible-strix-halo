@@ -3,8 +3,9 @@ use super::super::family::UmaSizing;
 use super::super::memory_fit;
 use super::super::moe_fit::MoeFit;
 use super::{
-    budget_for_family, measure_checkpoint_for_run, reserve_mib_for_class, CheckpointFootprint, Dsv41ExpertStream,
-    HostMemory, QsaLayout, SlotStorage, UmaDefaults, BYTES_PER_GIB, BYTES_PER_MIB, DEEPSEEKV41_RESERVE_MIB_128G,
+    budget_for_family, measure_checkpoint_for_run_with_overlay, reserve_mib_for_class, CheckpointFootprint,
+    Dsv41ExpertStream, HostMemory, QsaLayout, SlotStorage, UmaDefaults, BYTES_PER_GIB, BYTES_PER_MIB,
+    DEEPSEEKV41_RESERVE_MIB_128G,
 };
 use std::path::Path;
 
@@ -34,16 +35,17 @@ pub(in crate::cli) struct ServeVisionCheck<'a> {
     pub reserve_override_mib: Option<i64>,
     pub kv_min_segments: u64,
     pub expert_stream: Option<&'a Dsv41ExpertStream>,
+    pub draft_overlay: Option<&'a Path>,
 }
 
 // GLM and DeepSeek include a two-segment minimum in their layout functions. Replace it once.
-// QSA prices the selected floor directly, including a one-segment override.
+// QSA and BF16 target pools price the selected floor directly, including a one-segment override.
 pub(in crate::cli) fn kv_floor_delta(fp: &CheckpointFootprint, ctx: i64, segments: u64) -> i64 {
     use super::super::glm5next_fit as glm;
     if segments == 0 || !fp.family.uma_policy().has_kv_segment_floor {
         return 0;
     }
-    let ctx = ctx.max(0) as u64;
+    let ctx = u64::try_from(ctx).unwrap_or(0);
     let pooled = |page_tokens: u64, pages: u64, default: u64, bytes: u64| {
         let required = ctx.div_ceil(page_tokens * pages);
         let delta = required.max(segments) as i64 - required.max(default) as i64;
@@ -90,6 +92,12 @@ struct StartupLayout<'a> {
 }
 
 fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome {
+    if req.reserve_override_mib.is_some_and(|r| r < 0) {
+        return VisionUmaOutcome::Refuse("--host-reserve-mib must be non-negative".into());
+    }
+    if req.cache_mib < 0 {
+        return VisionUmaOutcome::Refuse("--conversation-cache-mib must be non-negative".into());
+    }
     let (fp, storage, moe) = match measure(req, vision) {
         Ok(v) => v,
         Err(msg) => return VisionUmaOutcome::Refuse(msg),
@@ -103,8 +111,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     let short = req.short_streams.clamp(0, streams);
     let layout = StartupLayout { req, fp, storage, moe, vision, streams, full: streams - short, short };
     match policy.sizing {
-        UmaSizing::Inkling => layout.check_inkling(budget),
-        UmaSizing::MuseGlimmer => layout.check_muse_glimmer(budget),
+        UmaSizing::Inkling | UmaSizing::MuseGlimmer => layout.check_bf16(budget),
         UmaSizing::Hy4Flash => layout.check_hy4flash(budget),
         UmaSizing::DeepseekV41 => layout.check_deepseekv41(budget),
         UmaSizing::Glm => layout.check_glm(budget),
@@ -116,13 +123,14 @@ fn measure(
     req: &ServeVisionCheck<'_>,
     vision: bool,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoeFit), String> {
-    measure_checkpoint_for_run(
+    measure_checkpoint_for_run_with_overlay(
         req.checkpoint,
         req.mtp_window,
         req.kv_cache_dtype,
         req.moe_base,
         vision,
         req.expert_stream,
+        req.draft_overlay,
     )
 }
 
@@ -138,7 +146,7 @@ impl StartupLayout<'_> {
     /// The reserve with the change of the KV segment floor against the default floor of the layout functions.
     fn reserve_with_kv_floor(&self, reserve_mib: i64) -> u64 {
         let delta = kv_floor_delta(&self.fp, self.req.ctx, self.req.kv_min_segments);
-        (reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta)
+        u64::try_from(reserve_mib).unwrap_or(0).saturating_mul(BYTES_PER_MIB).saturating_add_signed(delta)
     }
 
     fn paged_refusal(&self, family: &str, need: u64, budget: u64) -> String {
@@ -149,54 +157,28 @@ impl StartupLayout<'_> {
         };
         format!(
             "{family} UMA memory fit refused: {layout} needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-             {action} --prefill, --streams, --ctx or --conversation-cache-mib.",
+             {action} --prefill, --ctx or --conversation-cache-mib.",
             gib(need),
             gib(budget),
             self.req.host.class.label()
         )
     }
 
-    // Direct and serial starts bypass the default ladder. Check the final split slots too.
-    fn check_inkling(&self, budget: u64) -> VisionUmaOutcome {
+    fn check_bf16(&self, budget: u64) -> VisionUmaOutcome {
         let req = self.req;
-        let Some(cfg) = &self.fp.inkling2_config else {
-            return VisionUmaOutcome::Refuse("Inkling 2 needs a valid config.json".into());
-        };
-        let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+        let label = self.fp.family.display_name();
+        if self.fp.bf16_max_context().is_none() {
+            return VisionUmaOutcome::Refuse(format!("{label} needs a valid config.json"));
+        }
         let layout = UmaDefaults {
             class: req.host.class, streams: self.streams, ctx: req.ctx, short_streams: self.short,
             short_ctx: req.short_ctx, conversation_cache_mib: req.cache_mib, host_reserve_mib: self.reserve_mib(),
         };
-        match layout.inkling_fit(budget, &self.fp, cfg, self.moe, exact) {
+        let moe = MoeFit { kv_min_segments: req.kv_min_segments, ..self.moe };
+        let run = memory_fit::GlmRun { vision: self.vision, ..Default::default() };
+        match layout.bf16_fit(budget, &self.fp, moe, run) {
             Ok(_) => VisionUmaOutcome::Fit,
-            Err(need) => VisionUmaOutcome::Refuse(format!(
-                "Inkling 2 UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB budget. \
-                 Lower --streams, --ctx or --conversation-cache-mib.",
-                gib(need), gib(budget),
-            )),
-        }
-    }
-
-    fn check_muse_glimmer(&self, budget: u64) -> VisionUmaOutcome {
-        let req = self.req;
-        let Some(cfg) = &self.fp.muse_glimmer_config else {
-            return VisionUmaOutcome::Refuse("Muse-Glimmer needs a valid config.json".into());
-        };
-        let reserve_bytes = (self.reserve_mib().max(0) as u64).saturating_mul(BYTES_PER_MIB);
-        let plan = crate::cli::muse_fit::Layout {
-            full: (self.full, req.ctx), short: (self.short, req.short_ctx), cache_mib: req.cache_mib,
-            prefill_rows: self.moe.prefill.unwrap_or(0), draft: self.moe.muse_draft(), vision: self.vision,
-            exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1"),
-        };
-        match plan.fits(budget, self.fp.weights_bytes, reserve_bytes, cfg) {
-            Ok(_) => VisionUmaOutcome::Fit,
-            Err(need) => VisionUmaOutcome::Refuse(format!(
-                "Muse-Glimmer UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                 Lower --streams, --ctx or --conversation-cache-mib.",
-                gib(need),
-                gib(budget),
-                req.host.class.label(),
-            )),
+            Err(need) => VisionUmaOutcome::Refuse(self.paged_refusal(label, need, budget)),
         }
     }
 
@@ -204,7 +186,7 @@ impl StartupLayout<'_> {
         use memory_fit::hy4flash::{Arena, RESERVE_MIB};
         let req = self.req;
         if self.short != 0 {
-            return VisionUmaOutcome::Refuse("Hy4.1-flash requires equal slot contexts".into());
+            return VisionUmaOutcome::Refuse("Hy4.1-flash does not support --short-streams".into());
         }
         let mut arena = match self.moe.hy4flash {
             Some(arena) => arena,
@@ -228,7 +210,9 @@ impl StartupLayout<'_> {
 
     fn check_deepseekv41(&self, budget: u64) -> VisionUmaOutcome {
         let req = self.req;
-        let Some(cfg) = &self.fp.deepseekv41_config else { return VisionUmaOutcome::Fit };
+        let Some(cfg) = &self.fp.deepseekv41_config else {
+            return VisionUmaOutcome::Refuse("DeepSeek-V4.1 needs a valid config.json".into());
+        };
         let reserve_mib = req.reserve_override_mib.unwrap_or(DEEPSEEKV41_RESERVE_MIB_128G);
         let reserve_bytes = self.reserve_with_kv_floor(reserve_mib);
         let include_mtp = req.mtp_window != 0 && cfg.num_nextn_predict_layers > 0;
@@ -266,7 +250,9 @@ impl StartupLayout<'_> {
 
     fn check_glm(&self, budget: u64) -> VisionUmaOutcome {
         let req = self.req;
-        let Some(cfg) = &self.fp.glm5next_config else { return VisionUmaOutcome::Fit };
+        let Some(cfg) = &self.fp.glm5next_config else {
+            return VisionUmaOutcome::Refuse("GLM-5.3-Flash needs a valid config.json".into());
+        };
         let reserve_bytes = self.reserve_with_kv_floor(self.reserve_mib());
         let fit = |vision| {
             let run = memory_fit::GlmRun {
@@ -323,6 +309,52 @@ impl StartupLayout<'_> {
             VisionUmaOutcome::DegradeToText(msg)
         } else {
             VisionUmaOutcome::Refuse(msg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::uma_fit::{MemoryClass, KIB_PER_GIB};
+    use crate::testkit::TestDir;
+
+    #[test]
+    fn cru_m7_invalid_glm5next_and_deepseekv41_configs_refuse_in_startup_check() {
+        let host = HostMemory {
+            mem_total_kb: Some(128 * KIB_PER_GIB),
+            mem_available_kb: Some(120 * KIB_PER_GIB),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        for (tag, cfg_json) in [
+            ("glm", r#"{"model_type":"glm5_next","num_hidden_layers":0}"#),
+            ("dsv41", r#"{"model_type":"deepseek_v41","num_hidden_layers":0}"#),
+        ] {
+            let dir = TestDir::new(&format!("cru-m7-startup-{tag}"));
+            dir.write("config.json", cfg_json);
+            dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":21474836480}}"#);
+            let req = ServeVisionCheck {
+                checkpoint: &dir.0,
+                host: &host,
+                mtp_window: 0,
+                kv_cache_dtype: None,
+                moe_base: MoeFit::default(),
+                ple_host_active: false,
+                static_backend: false,
+                streams: 1,
+                ctx: 32_768,
+                short_streams: 0,
+                short_ctx: 0,
+                cache_mib: 0,
+                reserve_override_mib: None,
+                kv_min_segments: 0,
+                expert_stream: None,
+                draft_overlay: None,
+            };
+            assert!(matches!(check_serve_text_uma(&req), VisionUmaOutcome::Refuse(_)), "{tag} text must refuse");
+            assert!(matches!(check_serve_vision_uma(&req), VisionUmaOutcome::Refuse(_)), "{tag} vision must refuse");
         }
     }
 }

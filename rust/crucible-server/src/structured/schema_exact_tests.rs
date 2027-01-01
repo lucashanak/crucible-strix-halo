@@ -11,6 +11,19 @@ const DEAD: &str = r#"{"type": "array", "minItems": 1, "items": {"type": "array"
 type Build = fn(&Value) -> Result<Option<Value>, ApiError>;
 const BOTH: [Build; 2] = [answer_request, tool_request];
 
+#[test]
+fn repeated_schema_paths_have_a_cumulative_byte_limit() {
+    let array = Value::Dict(crate::dict! {
+        "type" => "array", "items" => false, "prefixItems" => vec![Value::Bool(true); 512],
+    });
+    let mut names = Dict::new();
+    names.insert("a".repeat(32 * 1024), array);
+    let schema = Value::Dict(crate::dict! {"type" => "object", "properties" => Value::Dict(names)});
+    let error = answer_request(&schema).expect_err("path budget");
+    assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")));
+    assert!(error.message.contains("MAX_SCHEMA_PATH_BYTES"), "{}", error.message);
+}
+
 fn defs() -> Value {
     v(r#"{"$defs": {"N": {"type": "integer"}}}"#)
 }
@@ -116,6 +129,18 @@ fn references() {
     }
     // tool_schema.check_schema refuses a remote reference first.
     assert!(answer_request(&wrap(&v(r#"{"$ref": "https://example.com/s"}"#))).is_err());
+}
+
+#[test]
+fn tool_schema_array_ref_keeps_pattern_checks_beside_const() {
+    let schema = v(r##"{
+        "$defs":{"choices":{"anyOf":[{"type":"string","pattern":"^a$"},{"type":"integer"}]}},
+        "type":"object","properties":{"nested":{
+            "type":"object","properties":{"x":{"$ref":"#/$defs/choices/anyOf/0"}},
+            "const":{"x":"b"}
+        }}
+    }"##);
+    refused(answer_request, &schema, "constraint_keyword", &["pattern", "beside const"]);
 }
 
 #[test]
@@ -317,10 +342,80 @@ fn decimals_compare_and_round_exactly() {
     assert_eq!(d("999999999999999").grid(true), (999_999_999_999_999_000_000, true));
 }
 
-/// A Python TypeError of a node that check_schema does not visit (a prefixItems subtree) is the handler's 500.
+/// Only a direct caller that skips check_schema can pass this invalid prefixItems subtree to check_exact.
 #[test]
 fn a_python_type_error_is_a_crash() {
     let schema = v(r#"{"type": "array", "items": true, "prefixItems": [{"type": [["x"]]}]}"#);
     let error = check_exact(&schema, "response_format", false).unwrap_err();
     assert_eq!((error.status, error.param), (500, None));
+}
+
+#[test]
+fn long_const_key_keeps_the_keyword_error_on_both_request_paths() {
+    let schema = Value::Dict(crate::dict! {
+        "const" => crate::dict! {"k".repeat(120_000) => vec![Value::Int(0); 1000]},
+        "additionalProperties" => crate::dict! {
+            "type" => "array", "items" => crate::dict! {"allOf" => vec![v("{}"); 15]},
+        },
+    });
+    let options = crate::api::ValidateOptions::new("m");
+    for (field, bytes) in [("response_format", 122_269), ("tools", 122_342)] {
+        let mut request = crate::dict! {"model" => "m", "messages" => v(r#"[{"role":"user","content":"a"}]"#)};
+        let setting = if field == "tools" {
+            crate::structured::testing::strict_tool(&wrap(&schema))
+        } else {
+            Value::Dict(crate::dict! {
+                "type" => "json_schema", "json_schema" => crate::dict! {"name" => "a", "strict" => true, "schema" => schema.clone()},
+            })
+        };
+        request.insert(field.into(), setting);
+        let wire = crate::structured::compact(&Value::Dict(request)).unwrap();
+        assert_eq!(wire.len(), bytes);
+        let body = crate::api::parse_body(wire.as_bytes()).unwrap();
+        let error = crate::api::validate_request(&body, "chat", &options).unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_deref(), error.param.as_deref()),
+            (400, Some("constraint_keyword"), Some(field))
+        );
+        assert!(error.message.contains("allOf"), "{}", error.message);
+    }
+}
+
+#[test]
+fn finite_enum_shares_one_work_budget_and_rejects_exhaustion_with_400() {
+    // Each enum item is an array of 20 integers matched against an items schema (~120 work steps per item).
+    // With 1,000 items, per-item fresh WorkBudget (65,536 each) passes, while one shared WorkBudget exhausts cleanly.
+    let item = format!("[{}]", ["1"; 20].join(","));
+    let values = vec![item.as_str(); 1000].join(",");
+    let schema = v(&format!(
+        r#"{{"type": "array", "items": {{"type": "integer", "minimum": 0}}, "enum": [{values}]}}"#
+    ));
+    let error = check_exact(&schema, "response_format", false).expect_err("shared WorkBudget must exhaust");
+    assert_eq!(
+        (error.status, error.code.as_deref(), error.param.as_deref()),
+        (400, Some("constraint_limit"), Some("response_format"))
+    );
+    assert!(error.message.contains("MAX_SCHEMA_WORK"), "{}", error.message);
+
+    // A normal enum well within the shared budget continues to pass.
+    let small_values = [item.as_str(); 10].join(",");
+    let small = v(&format!(
+        r#"{{"type": "array", "items": {{"type": "integer", "minimum": 0}}, "enum": [{small_values}]}}"#
+    ));
+    assert!(check_exact(&small, "response_format", false).is_ok());
+}
+
+#[test]
+fn invalid_prefix_items_returns_400_instead_of_500() {
+    for raw in [
+        r#"{"type": "array", "items": true, "prefixItems": [{"type": [["x"]]}]}"#,
+        r#"{"type": "array", "items": true, "prefixItems": 42}"#,
+        r#"{"type": "array", "items": true, "prefixItems": [{"minItems": -1}]}"#,
+    ] {
+        let schema = v(raw);
+        for build in BOTH {
+            let error = build(&wrap(&schema)).expect_err("invalid prefixItems must fail");
+            assert_eq!(error.status, 400, "{raw}: {}", error.message);
+        }
+    }
 }

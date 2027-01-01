@@ -9,8 +9,9 @@
 - Prompt: `$WORK_FIB_IDS`.
 - Prompt rows: 24.
 
-`$WORK_DIR` and the `WORK_` variables come from `tools/work_paths.sh`.
-Run `. tools/work_paths.sh` in a checkout before the commands.
+Source `tools/work_paths.sh` (`. tools/work_paths.sh`) to define the path variables used below (see [bench/suite/README.md](../../bench/suite/README.md)).
+For the 4.05 quality checkpoint baseline, see [oracle-baseline-405.md](oracle-baseline-405.md).
+For the fp64 CPU oracle itself, see [ref/README.md](../../ref/README.md).
 
 The baseline binary was built from `git archive 5b57ceb`.
 All 49 baseline dump files match the fused dump files bit for bit.
@@ -24,7 +25,9 @@ git archive 5b57ceb | tar -xf - -C baseline-source
 /opt/rocm/bin/hipcc -O3 -std=c++20 --offload-arch=gfx1151 \
   --rocm-path=/opt/rocm -I/opt/rocm/include \
   -o build/engine/baseline baseline-source/engine/engine.hip -lpthread
-flock -w 900 /tmp/crucible-gpu.lock timeout -k 10 300 build/engine/baseline gen \
+lock="${GPU_RUN_LOCK:-${XDG_STATE_HOME:-$HOME/.local/state}/crucible/gpu.lock}"
+(umask 077 && mkdir -p "$(dirname "$lock")" && : >> "$lock")
+flock -w 900 "$lock" timeout -k 10 300 build/engine/baseline gen \
   ~/models/exl3/Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5 \
   --ids-file $WORK_FIB_IDS \
   --n 1 --chunk 8 --dump results/gate-baseline8

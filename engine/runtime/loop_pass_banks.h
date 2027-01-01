@@ -1,5 +1,6 @@
 // The state of the extra passes of a looped trunk (CRUCIBLE_LOOP_ADAPTER). Included by engine.hip only.
 #pragma once
+#include <utility>
 #include <vector>
 
 #include "sequence_state.h"
@@ -36,13 +37,18 @@ struct LoopPassBankStorage {
     return *this;
   }
   ~LoopPassBankStorage() { Free(); }
-  void Free() {
-    for (const auto& c : qsa)
-      for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool})
-        if (p) HIP_OK_CLEANUP(hipFree(p));
-    for (const auto& g : gdn)
-      for (void* p : {(void*)g.state, (void*)g.hist, (void*)g.pend})
-        if (p) HIP_OK_CLEANUP(hipFree(p));
+  void Free() noexcept {
+    for (auto& c : qsa) {
+      if (__half* p = std::exchange(c.k, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (__half* p = std::exchange(c.v, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (float* p = std::exchange(c.ik_raw, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (QsaPoolElem* p = std::exchange(c.ik_pool, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    }
+    for (auto& g : gdn) {
+      if (float* p = std::exchange(g.state, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (float* p = std::exchange(g.hist, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (float* p = std::exchange(g.pend, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    }
     qsa.clear();
     gdn.clear();
   }

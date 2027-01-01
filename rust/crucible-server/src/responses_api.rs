@@ -10,15 +10,21 @@ use crate::dict;
 use crate::error::{ApiError, Res};
 use crate::pyval::{dumps_ascii, uuid4_hex, wall_time};
 use crate::request::Request;
+use crate::tool_requests::{FUNCTION_NAME_RULE, MAX_FUNCTION_NAME_BYTES};
 use crate::wire::{Adapter, OutView, Part, Sink, Wire};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use tools::{prepare_tools, AllowedTools};
+
+pub(crate) mod tools;
 
 /// responses_api.PATH
 pub const PATH: &str = "/v1/responses";
+/// Maximum flattened function tools in one request (matches `validation::validate_tools`).
+pub(crate) const MAX_TOOLS: usize = crate::validation::MAX_TOOLS;
 /// responses_api.FORMAT_FIELD: text.format maps to the chat field response_format; its errors name this place.
 pub const FORMAT_FIELD: &str = "text.format";
 /// responses_api.RENDER_STRICT: on an engine with no structured output, the template renders a function tool's strict
@@ -74,6 +80,7 @@ const STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
 /// responses_api.INCLUDE: Crucible returns no encrypted reasoning; asking for it changes nothing.
 const INCLUDE: &str = "reasoning.encrypted_content";
 const SYSTEM_ROLES: [&str; 2] = ["system", "developer"];
+const TEXT_FIELDS: &str = "text supports format and verbosity low, medium, or high only.";
 
 /// responses_api.fail
 fn fail(message: impl Into<String>, param: &str) -> ApiError {
@@ -149,12 +156,13 @@ fn check_fields(body: &Dict) -> Result<(), ApiError> {
         None | Some(Value::Null) => {}
         Some(Value::Dict(text)) => {
             let verbosity = text.get("verbosity");
-            let verbosity_ok = absent(verbosity) || verbosity.and_then(Value::as_str) == Some("medium");
+            let verbosity_ok =
+                absent(verbosity) || matches!(verbosity.and_then(Value::as_str), Some("low" | "medium" | "high"));
             if !keys_within(text, &["format", "verbosity"]) || !verbosity_ok {
-                return Err(fail("text supports format and verbosity medium only.", "text"));
+                return Err(fail(TEXT_FIELDS, "text"));
             }
         }
-        Some(_) => return Err(fail("text supports format and verbosity medium only.", "text")),
+        Some(_) => return Err(fail(TEXT_FIELDS, "text")),
     }
     Ok(())
 }
@@ -200,6 +208,15 @@ fn text_format(value: Option<&Value>) -> Result<Option<Value>, ApiError> {
     Ok(Some(Value::Dict(dict! {"type" => "json_schema", "json_schema" => spec})))
 }
 
+/// The reply's text: the format, and the verbosity when the client sent one.
+fn echo_text(body: &Dict) -> Dict {
+    let mut text = dict! {"format" => echo_format(body)};
+    if let Some(verbosity) = body.get("text").and_then(|t| t.get("verbosity")).filter(|v| !v.is_null()) {
+        text.insert("verbosity".into(), verbosity.clone());
+    }
+    text
+}
+
 /// responses_api.echo_format: the reply's text.format, with strict at the value that the server applied.
 fn echo_format(body: &Dict) -> Value {
     let value = match body.get("text") {
@@ -228,39 +245,6 @@ fn echo_format(body: &Dict) -> Value {
         }
         _ => Value::Dict(dict! {"type" => "text"}),
     }
-}
-
-/// Walk the original definitions in the same order as chat_tools. Echo the applied strict flags on the functions,
-/// not their containers. Only advertised aliases can map back to a namespace: never split a model-generated name.
-fn prepare_tools(body: &mut Dict, request: &Request) -> HashMap<String, (String, String)> {
-    let mut aliases = HashMap::new();
-    let Some(Value::List(tools)) = body.get_mut("tools") else {
-        return aliases;
-    };
-    // The response advertises only the tools that the model could use.
-    tools.retain(|tool| !cached_web_search(tool));
-    let mut chat = request.tools.iter();
-    for tool in tools {
-        let (namespace, functions) = match tool {
-            Value::Dict(group) if group.contains_key("tools") => {
-                let name = group.get("name").and_then(Value::as_str).map(str::to_owned);
-                let Some(Value::List(members)) = group.get_mut("tools") else { continue };
-                (name, members.as_mut_slice())
-            }
-            _ => (None, std::slice::from_mut(tool)),
-        };
-        for (function, flat) in functions.iter_mut().zip(&mut chat) {
-            let (Value::Dict(function), Some(flat)) = (function, flat.get("function")) else { continue };
-            let strict = matches!(flat.get("strict"), Some(Value::Bool(true)));
-            function.insert("strict".into(), Value::Bool(strict));
-            if let (Some(ns), Some(Value::Str(name)), Some(Value::Str(alias))) =
-                (&namespace, function.get("name"), flat.get("name"))
-            {
-                aliases.insert(alias.clone(), (ns.clone(), name.clone()));
-            }
-        }
-    }
-    aliases
 }
 
 /// responses_api.text_parts: a string, or a part list of the given text kinds (and input_image) -> chat content.
@@ -302,10 +286,17 @@ fn text_parts(content: Option<&Value>, place: &str, kinds: &[&str]) -> Result<Va
 
 /// responses_api.joined: the text of chat content (text parts only).
 fn joined(content: &Value) -> String {
+    let mut text = String::new();
+    append_joined(&mut text, content);
+    text
+}
+
+/// Add the text of chat content to the end of text, in place.
+fn append_joined(text: &mut String, content: &Value) {
     match content {
-        Value::Str(s) => s.clone(),
-        Value::List(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect(),
-        _ => String::new(),
+        Value::Str(s) => text.push_str(s),
+        Value::List(parts) => text.extend(parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str))),
+        _ => {}
     }
 }
 
@@ -387,15 +378,13 @@ impl History {
                 if system_role.is_some() || role == Some("user") {
                     self.end_reasoning();
                 }
-                if let Some(role) = system_role {
-                    if !self.messages.is_empty() {
-                        return Err(fail(
-                            format!("{place}: a {role} message must come before the conversation."),
-                            "input",
-                        ));
-                    }
+                if system_role.is_some() {
                     let content = text_parts(item.get("content"), &format!("{place}.content"), &["input_text"])?;
-                    system.push(joined(&content));
+                    if self.messages.is_empty() {
+                        system.push(joined(&content));
+                    } else {
+                        self.messages.push(dict! {"role" => "system", "content" => joined(&content)});
+                    }
                 } else if role == Some("user") {
                     let content =
                         text_parts(item.get("content"), &format!("{place}.content"), &["input_text", "input_image"])?;
@@ -406,10 +395,13 @@ impl History {
                     let calls = self.reasoning.is_empty()
                         && self.messages.last().is_some_and(|m| m.contains_key("tool_calls"));
                     if calls {
+                        // Append in place: a copy of the text for each item would take quadratic time.
                         let last = self.messages.len() - 1;
-                        let before = self.messages[last].get("content").and_then(Value::as_str).unwrap_or("");
-                        let text = format!("{before}{}", joined(&content));
-                        self.messages[last].insert("content".into(), Value::Str(text));
+                        if let Some(Value::Str(before)) = self.messages[last].get_mut("content") {
+                            append_joined(before, &content);
+                        } else {
+                            self.messages[last].insert("content".into(), Value::Str(joined(&content)));
+                        }
                     } else {
                         let mut message = dict! {"role" => "assistant", "content" => joined(&content)};
                         self.take_reasoning(&mut message);
@@ -510,7 +502,7 @@ fn chat_messages(body: &Dict, names: &mut ToolNames) -> Result<Vec<Value>, ApiEr
 }
 
 /// Names are local to this request. Reserve plain names first, even when they appear after a namespace or only
-/// in history. Both components may contain `__`, and their combination may exceed chat's 64-byte limit.
+/// in history. Both components may contain `__`, and their combination may exceed chat's MAX_FUNCTION_NAME_BYTES.
 #[derive(Default)]
 struct ToolNames {
     used: HashSet<String>,
@@ -522,10 +514,21 @@ impl ToolNames {
     fn new(body: &Dict) -> Self {
         let mut names = Self::default();
         let list = |key: &str| body.get(key).and_then(Value::as_list).unwrap_or_default();
-        for item in list("tools").iter().chain(list("input")) {
-            if matches!(item.get("type").and_then(Value::as_str), Some("function" | "function_call"))
-                && absent(item.get("namespace"))
-            {
+        // Bound reservation on `tools` to MAX_TOOLS so oversized payloads fail in chat_tools without huge sets.
+        let mut tool_functions = 0usize;
+        for item in list("tools") {
+            if item.get("type").and_then(Value::as_str) == Some("function") && absent(item.get("namespace")) {
+                tool_functions += 1;
+                if tool_functions > MAX_TOOLS {
+                    break;
+                }
+                if let Some(Value::Str(name)) = item.get("name") {
+                    names.used.insert(name.clone());
+                }
+            }
+        }
+        for item in list("input") {
+            if item.get("type").and_then(Value::as_str) == Some("function_call") && absent(item.get("namespace")) {
                 if let Some(Value::Str(name)) = item.get("name") {
                     names.used.insert(name.clone());
                 }
@@ -540,12 +543,12 @@ impl ToolNames {
             return alias.clone();
         }
         let mut alias = format!("{namespace}__{name}");
-        while alias.len() > 64 || !self.used.insert(alias.clone()) {
+        while alias.len() > MAX_FUNCTION_NAME_BYTES || !self.used.insert(alias.clone()) {
             self.next += 1;
             let suffix = format!("__{}", self.next);
             // Both inputs passed the chat name check, so every byte is an ASCII character.
-            alias = format!("{}__{name}", &namespace[..namespace.len().min(30)]);
-            alias.truncate(64 - suffix.len());
+            alias = format!("{}__{name}", &namespace[..namespace.len().min(MAX_FUNCTION_NAME_BYTES / 2)]);
+            alias.truncate(MAX_FUNCTION_NAME_BYTES - suffix.len());
             alias.push_str(&suffix);
         }
         self.aliases.insert(key, alias.clone());
@@ -555,7 +558,7 @@ impl ToolNames {
 
 fn checked_name(value: Option<&Value>, at: &str) -> Result<String, ApiError> {
     crate::tool_requests::function_name(value, at)
-        .map_err(|_| fail(format!("{at} must use 1 to 64 letters, digits, underscores, or hyphens."), at))
+        .map_err(|_| fail(format!("{at} must use {FUNCTION_NAME_RULE}."), at))
 }
 
 /// Leave out null strict flags: strict_default applies the same grammar budget to all functions.
@@ -574,15 +577,15 @@ fn chat_function(
             return Err(fail(format!("{at} must be {types}."), &at));
         }
     };
-    if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(false))) {
+    // Crucible has no tool search that could load a deferred tool later. So the tool stays in the prompt, where the
+    // model can call it, as on /v1/messages.
+    if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(_))) {
         let at = format!("{place}.defer_loading");
-        return Err(fail(format!("{at} must be false: Crucible does not support deferred tools."), &at));
+        return Err(fail(format!("{at} must be true or false."), &at));
     }
     if !keys_within(tool, &["type", "name", "description", "parameters", "strict", "defer_loading"]) {
         return Err(fail(
-            format!(
-                "{place}: use only name, description, parameters, strict, and defer_loading: false for a function."
-            ),
+            format!("{place}: use only name, description, parameters, strict, and defer_loading for a function."),
             place,
         ));
     }
@@ -623,16 +626,26 @@ pub(crate) fn cached_web_search(tool: &Value) -> bool {
         && tool.as_dict().is_some_and(|fields| fields.len() == 2)
 }
 
-fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> Result<Vec<Value>, ApiError> {
+fn too_many_tools() -> ApiError {
+    fail(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools")
+}
+
+/// `only_functions`: the choice is allowed_tools, which names functions only.
+fn chat_tools(
+    value: &Value,
+    choice: Option<&Value>,
+    only_functions: bool,
+    names: &mut ToolNames,
+) -> Result<Vec<Value>, ApiError> {
     let Value::List(items) = value else {
         return Err(fail("tools must be a list.", "tools"));
     };
-    let mut tools = Vec::with_capacity(items.len());
+    let mut tools = Vec::with_capacity(items.len().min(MAX_TOOLS));
     for (i, tool) in items.iter().enumerate() {
         let place = format!("tools[{i}]");
         if tool.get("type").and_then(Value::as_str) == Some("web_search") {
             if cached_web_search(tool)
-                && (absent(choice) || matches!(choice.and_then(Value::as_str), Some("auto" | "none")))
+                && (absent(choice) || only_functions || matches!(choice.and_then(Value::as_str), Some("auto" | "none")))
             {
                 // The handler reports this omission in X-Crucible-Adapted and in the server log.
                 continue;
@@ -644,6 +657,9 @@ fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> R
             ));
         }
         let Some(group) = tool.as_dict().filter(|t| t.get("type").and_then(Value::as_str) == Some("namespace")) else {
+            if tools.len() >= MAX_TOOLS {
+                return Err(too_many_tools());
+            }
             tools.push(chat_function(tool, &place, None, None, names)?);
             continue;
         };
@@ -659,6 +675,9 @@ fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> R
             let at = format!("{place}.tools");
             return Err(fail(format!("{at} must be a nonempty list of function tools."), &at));
         };
+        if members.len() > MAX_TOOLS - tools.len() {
+            return Err(too_many_tools());
+        }
         // Keep the group description in the prompt once, without copying it into every member.
         let mut intro = group.get("description").and_then(Value::as_str).filter(|s| !s.is_empty());
         for (j, member) in members.iter().enumerate() {
@@ -686,7 +705,10 @@ fn chat_choice(value: &Value, names: &mut ToolNames) -> Result<Value, ApiError> 
             };
             Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => name}}))
         }
-        _ => Err(fail("tool_choice must be auto, none, required, or a function by name.", "tool_choice")),
+        _ => Err(fail(
+            "tool_choice must be auto, none, required, a function by name, or allowed_tools.",
+            "tool_choice",
+        )),
     }
 }
 
@@ -697,11 +719,19 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
     };
     check_fields(body)?;
     let mut names = ToolNames::new(body);
-    let tools = body
+    let allowed = AllowedTools::read(body.get("tool_choice"))?;
+    let mut tools = body
         .get("tools")
         .filter(|v| !v.is_null())
-        .map(|v| chat_tools(v, body.get("tool_choice"), &mut names))
+        .map(|v| chat_tools(v, body.get("tool_choice"), allowed.is_some(), &mut names))
         .transpose()?;
+    if let Some(allowed) = &allowed {
+        let all = Value::List(tools.unwrap_or_default());
+        crate::validation::validate_tools(&all)?;
+        let Value::List(all) = all else { return Err(fail("tools must be a list.", "tools")) };
+        let sent = body.get("tools").and_then(Value::as_list).unwrap_or_default();
+        tools = Some(allowed.filter(sent, all)?);
+    }
     let mut result = dict! {"messages" => chat_messages(body, &mut names)?};
     crate::api::sampling::copy_controls(body, &mut result)?;
     for name in ["model", "parallel_tool_calls", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
@@ -716,7 +746,11 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         result.insert("tools".into(), Value::List(tools));
     }
     if let Some(v) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        result.insert("tool_choice".into(), chat_choice(v, &mut names)?);
+        let choice = match &allowed {
+            Some(allowed) => Value::str(allowed.mode),
+            None => chat_choice(v, &mut names)?,
+        };
+        result.insert("tool_choice".into(), choice);
     }
     // (body.get("text") or {}).get("format"): check_fields let only a dict or None through.
     let format = body.get("text").and_then(|t| t.get("format"));
@@ -838,12 +872,104 @@ enum Kind {
     FunctionCall,
 }
 
-/// One open output item of the stream (the dict(kind, index, item, text) of ResponsesSink.open).
+/// When an output item may emit its terminal events. A pending close waits for all lower `output_index`
+/// items so `response.output_item.done` events stay in order while parallel calls remain open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Open,
+    Pending(&'static str),
+    Closed,
+}
+
+/// One output item of the stream (the dict(kind, index, item, text) of ResponsesSink.states).
 struct State {
     kind: Kind,
     index: usize,
     item: Dict,
     text: String,
+    stage: Stage,
+}
+
+impl State {
+    fn is_open(&self) -> bool {
+        self.stage == Stage::Open
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartStage {
+    NotStarted,
+    Created,
+    InProgress,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IncompleteReason {
+    MaxOutputTokens,
+    ContentFilter,
+}
+
+impl IncompleteReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            IncompleteReason::MaxOutputTokens => "max_output_tokens",
+            IncompleteReason::ContentFilter => "content_filter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TerminalOutcome {
+    /// The parser accepted every call of the reply, so the end of the output did not cut a call.
+    whole_calls: bool,
+    reason: Option<IncompleteReason>,
+    status: &'static str,
+    event: &'static str,
+}
+
+impl TerminalOutcome {
+    fn is_incomplete(self) -> bool {
+        self.reason.is_some()
+    }
+}
+
+/// The top-level terminal status, event name and incomplete reason shared by streaming and non-streaming replies.
+fn terminal_outcome(finish_reason: Option<&str>, out: &OutView) -> TerminalOutcome {
+    let length = finish_reason == Some("length");
+    let max_tokens = out.max_tokens_truncated.unwrap_or(length);
+    let reason = if max_tokens {
+        Some(IncompleteReason::MaxOutputTokens)
+    } else if out.streamed_tool_fallback || length || finish_reason == Some("content_filter") {
+        Some(IncompleteReason::ContentFilter)
+    } else {
+        None
+    };
+    let whole_calls = finish_reason == Some("tool_calls");
+    if reason.is_some() {
+        TerminalOutcome { whole_calls, reason, status: "incomplete", event: "response.incomplete" }
+    } else {
+        TerminalOutcome { whole_calls, reason: None, status: "completed", event: "response.completed" }
+    }
+}
+
+fn is_malformed_call(arguments: &str) -> bool {
+    crucible_chat::pyjson::loads(arguments).is_err()
+}
+
+/// The final status of one output item, shared by streaming `done()` and non-streaming `reply()`.
+fn item_done_status(kind: Kind, arguments: Option<&str>, is_last: bool, outcome: TerminalOutcome) -> &'static str {
+    let malformed = kind == Kind::FunctionCall && arguments.is_some_and(is_malformed_call);
+    // The limit can come right after a whole call. A client must still see that it can run the call.
+    let cut = is_last && outcome.is_incomplete() && !(kind == Kind::FunctionCall && outcome.whole_calls);
+    if malformed || cut { "incomplete" } else { "completed" }
+}
+
+/// Write one SSE event at the next sequence number, advancing only after a successful write.
+fn emit_sequenced(sequence: &AtomicI64, write: impl FnOnce(i64) -> Res<()>) -> Res<()> {
+    let number = sequence.load(Ordering::SeqCst);
+    write(number)?;
+    sequence.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 /// responses_api.ResponsesSink: the Responses shapes of the chat chunks and the chat reply.
@@ -856,18 +982,40 @@ pub struct ResponsesSink {
     /// The sequence number of the next event; shared with the adapter for stream_error.
     sequence: Arc<AtomicI64>,
     items: Vec<Value>,
-    /// Every state that the stream opened; open and calls index it (Python shares the dicts).
+    /// Every state that the stream opened; active slots and calls index it (Python shares the dicts).
     states: Vec<State>,
-    open: Option<usize>,
+    reasoning: Option<usize>,
+    message: Option<usize>,
     calls: HashMap<String, usize>,
     reason: Value,
     counts: Value,
-    started: bool,
+    start_stage: StartStage,
 }
+
+/// Only these fields of the original Responses request are echoed by `ResponsesSink`; omitting `input` avoids
+/// retaining large prompt histories and base64 vision payloads during generation.
+const RESPONSE_ECHO_FIELDS: [&str; 8] = [
+    "instructions",
+    "max_output_tokens",
+    "metadata",
+    "reasoning",
+    "reasoning_effort",
+    "text",
+    "tool_choice",
+    "tools",
+];
 
 impl ResponsesSink {
     pub fn new(request: &Request, body: &Value, sequence: Arc<AtomicI64>) -> ResponsesSink {
-        let mut body = body.as_dict().cloned().unwrap_or_default();
+        let mut body = body
+            .as_dict()
+            .map(|d| {
+                RESPONSE_ECHO_FIELDS
+                    .iter()
+                    .filter_map(|&k| d.get(k).map(|v| (k.to_string(), v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
         let aliases = prepare_tools(&mut body, request);
         ResponsesSink {
             request: request.clone(),
@@ -878,11 +1026,12 @@ impl ResponsesSink {
             sequence,
             items: vec![],
             states: vec![],
-            open: None,
+            reasoning: None,
+            message: None,
             calls: HashMap::new(),
             reason: Value::Null,
             counts: Value::Dict(Dict::new()),
-            started: false,
+            start_stage: StartStage::NotStarted,
         }
     }
 
@@ -907,7 +1056,9 @@ impl ResponsesSink {
     /// assigning the final status, so a token limit marks the channel that was actually cut.
     fn leading_items(message: &Value, out: &OutView) -> (Vec<Value>, usize) {
         let mut items = Vec::new();
-        let Some(thought) = text_of(message, "reasoning_content") else { return (items, 0) };
+        // The original thoughts, so that the items have the text of the stream and the sites fit.
+        let original = out.reasoning.as_deref().filter(|thought| !thought.is_empty());
+        let Some(thought) = original.or_else(|| text_of(message, "reasoning_content")) else { return (items, 0) };
         let text = text_of(message, "content").unwrap_or("");
         let (mut content_at, mut thought_at) = (0, 0);
         for &(next_text, next_thought) in &out.reasoning_sites {
@@ -922,12 +1073,17 @@ impl ResponsesSink {
     }
 
     /// ResponsesSink.response
-    fn response(&self, status: &str, output: Vec<Value>, counts: Option<&Value>, max_tokens_truncated: bool) -> Value {
+    fn response(
+        &self,
+        status: &str,
+        output: Vec<Value>,
+        counts: Option<&Value>,
+        incomplete_reason: Option<IncompleteReason>,
+    ) -> Value {
         let (request, body) = (&self.request, &self.body);
-        let incomplete = if max_tokens_truncated {
-            Value::Dict(dict! {"reason" => "max_output_tokens"})
-        } else {
-            Value::Null
+        let incomplete = match incomplete_reason {
+            Some(reason) => Value::Dict(dict! {"reason" => Value::str(reason.as_str())}),
+            None => Value::Null,
         };
         let effort = body
             .get("reasoning")
@@ -958,7 +1114,7 @@ impl ResponsesSink {
             "tool_choice" => body.get("tool_choice").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::str("auto")),
             "tools" => body.get("tools").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::List(vec![])),
             "reasoning" => dict! {"effort" => effort, "summary" => Value::Null},
-            "text" => dict! {"format" => echo_format(body)},
+            "text" => echo_text(body),
             "store" => false,
             "previous_response_id" => Value::Null,
             "truncation" => "disabled",
@@ -969,40 +1125,40 @@ impl ResponsesSink {
 
     /// ResponsesSink.emit
     fn emit(&mut self, wire: &mut Wire, event_type: &str, fields: Dict) -> Res<()> {
-        let mut data = dict! {"type" => event_type, "sequence_number" => self.sequence.load(Ordering::SeqCst)};
-        data.extend(fields);
-        wire.event(event_type, &Value::Dict(data))?;
-        self.sequence.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        emit_sequenced(&self.sequence, |sequence_number| {
+            let mut data = dict! {"type" => event_type, "sequence_number" => sequence_number};
+            data.extend(fields);
+            wire.event(event_type, &Value::Dict(data))
+        })
     }
 
     /// ResponsesSink.start
     fn start(&mut self, wire: &mut Wire) -> Res<()> {
-        if self.started {
-            return Ok(());
+        if self.start_stage == StartStage::NotStarted {
+            let created = self.response("in_progress", vec![], None, None);
+            self.emit(wire, "response.created", dict! {"response" => created})?;
+            self.start_stage = StartStage::Created;
         }
-        self.started = true;
-        let created = self.response("in_progress", vec![], None, false);
-        self.emit(wire, "response.created", dict! {"response" => created})?;
-        let progress = self.response("in_progress", vec![], None, false);
-        self.emit(wire, "response.in_progress", dict! {"response" => progress})
+        if self.start_stage == StartStage::Created {
+            let progress = self.response("in_progress", vec![], None, None);
+            self.emit(wire, "response.in_progress", dict! {"response" => progress})?;
+            self.start_stage = StartStage::InProgress;
+        }
+        Ok(())
     }
 
     /// ResponsesSink.open_item: the index of the new state.
     fn open_item(&mut self, wire: &mut Wire, kind: Kind, item: Dict) -> Res<usize> {
-        // Text after a call with partial arguments is the parser's fallback for a malformed or cut call.
-        let fallback = kind == Kind::Message
-            && self.open.is_some_and(|i| {
-                let state = &self.states[i];
-                state.kind == Kind::FunctionCall && crucible_chat::pyjson::loads(&state.text).is_err()
-            });
-        self.close_item(wire, fallback)?;
         let index = self.items.len();
         let item_id = or_null(item.get("id"));
         self.items.push(Value::Dict(item.clone()));
-        self.states.push(State { kind, index, item: item.clone(), text: String::new() });
+        self.states.push(State { kind, index, item: item.clone(), text: String::new(), stage: Stage::Open });
         let state = self.states.len() - 1;
-        self.open = Some(state);
+        match kind {
+            Kind::Reasoning => self.reasoning = Some(state),
+            Kind::Message => self.message = Some(state),
+            Kind::FunctionCall => {}
+        }
         self.emit(wire, "response.output_item.added", dict! {"output_index" => index, "item" => item})?;
         let part = match kind {
             Kind::Reasoning => Some(dict! {"type" => "reasoning_text", "text" => ""}),
@@ -1019,14 +1175,53 @@ impl ResponsesSink {
         Ok(state)
     }
 
-    /// ResponsesSink.close_item
-    fn close_item(&mut self, wire: &mut Wire, incomplete: bool) -> Res<()> {
-        let status = if incomplete { "incomplete" } else { "completed" };
-        let Some(state) = self.open.take() else {
-            return Ok(());
+    /// Close open non-call items (reasoning or message) before switching to a new item.
+    fn close_non_call(&mut self, wire: &mut Wire) -> Res<()> {
+        let mut active = [self.reasoning.take(), self.message.take()];
+        active.sort_unstable();
+        for state in active.into_iter().flatten() {
+            if self.states.get(state).is_some_and(State::is_open) {
+                self.close_item(wire, state, "completed")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Mark an item ready to close and emit terminal events once all lower `output_index` items close.
+    fn close_item(&mut self, wire: &mut Wire, state: usize, status: &'static str) -> Res<()> {
+        if let Some(entry) = self.states.get_mut(state) {
+            if entry.is_open() {
+                entry.stage = Stage::Pending(status);
+            }
+        }
+        self.flush_closed(wire)
+    }
+
+    /// Emit pending closes strictly in `output_index` order, stopping at the first open item.
+    fn flush_closed(&mut self, wire: &mut Wire) -> Res<()> {
+        loop {
+            let Some(state) = self.states.iter().position(|s| s.stage != Stage::Closed) else {
+                return Ok(());
+            };
+            let Stage::Pending(status) = self.states[state].stage else {
+                return Ok(());
+            };
+            self.emit_closed(wire, state, status)?;
+        }
+    }
+
+    /// Emit the done events for one item state at its `output_index`.
+    fn emit_closed(&mut self, wire: &mut Wire, state: usize, status: &'static str) -> Res<()> {
+        let (kind, index, item, text) = {
+            let entry = &mut self.states[state];
+            entry.stage = Stage::Closed;
+            (entry.kind, entry.index, entry.item.clone(), entry.text.clone())
         };
-        let State { kind, index, ref item, ref text } = self.states[state];
-        let (item, text) = (item.clone(), text.clone());
+        match kind {
+            Kind::Reasoning if self.reasoning == Some(state) => self.reasoning = None,
+            Kind::Message if self.message == Some(state) => self.message = None,
+            _ => {}
+        }
         let item_id = or_null(item.get("id"));
         let first_part = |done: &Dict| done.get("content").and_then(|c| c.as_list()?.first().cloned());
         let done = match kind {
@@ -1085,10 +1280,16 @@ impl ResponsesSink {
 
     /// ResponsesSink.current: the open state of this kind, or a new one.
     fn current(&mut self, wire: &mut Wire, kind: Kind, make: impl FnOnce() -> Dict) -> Res<usize> {
-        match self.open {
-            Some(state) if self.states[state].kind == kind => Ok(state),
-            _ => self.open_item(wire, kind, make()),
+        let active = match kind {
+            Kind::Reasoning => self.reasoning,
+            Kind::Message => self.message,
+            Kind::FunctionCall => None,
+        };
+        if let Some(state) = active.filter(|&s| self.states.get(s).is_some_and(State::is_open)) {
+            return Ok(state);
         }
+        self.close_non_call(wire)?;
+        self.open_item(wire, kind, make())
     }
 
     /// Add a delta to a state's text and emit its delta event.
@@ -1140,18 +1341,34 @@ impl Sink for ResponsesSink {
                 let function = call.get("function").filter(|v| v.truthy()).unwrap_or(&empty);
                 let key = dumps_ascii(&or_null(call.get("index")));
                 if let Some(call_id) = call.get("id") {
-                    let item =
-                        self.call_item(call_id.clone(), or_null(function.get("name")), Value::str(""), "in_progress");
-                    let state = self.open_item(wire, Kind::FunctionCall, item)?;
-                    self.calls.insert(key.clone(), state);
+                    let same_open = self.calls.get(&key).is_some_and(|&state| {
+                        self.states[state].is_open()
+                            && self.states[state]
+                                .item
+                                .get("call_id")
+                                .is_some_and(|existing| py_eq(existing, call_id))
+                    });
+                    if !same_open {
+                        self.close_non_call(wire)?;
+                        let item =
+                            self.call_item(call_id.clone(), or_null(function.get("name")), Value::str(""), "in_progress");
+                        let state = self.open_item(wire, Kind::FunctionCall, item)?;
+                        if let Some(previous) = self.calls.insert(key.clone(), state) {
+                            if previous != state && self.states[previous].is_open() {
+                                let status = if is_malformed_call(&self.states[previous].text) {
+                                    "incomplete"
+                                } else {
+                                    "completed"
+                                };
+                                self.close_item(wire, previous, status)?;
+                            }
+                        }
+                    }
                 }
                 if let (Some(arguments), Some(&state)) = (text_of(function, "arguments"), self.calls.get(&key)) {
-                    if self.open != Some(state) {
-                        return Err(
-                            ApiError::status("The server received arguments for a closed tool call.", 500).into()
-                        );
+                    if self.states[state].is_open() {
+                        self.delta(wire, state, "response.function_call_arguments.delta", arguments, false)?;
                     }
-                    self.delta(wire, state, "response.function_call_arguments.delta", arguments, false)?;
                 }
             }
         }
@@ -1164,13 +1381,23 @@ impl Sink for ResponsesSink {
     /// ResponsesSink.done
     fn done(&mut self, wire: &mut Wire, out: &OutView) -> Res<()> {
         self.start(wire)?;
-        let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(self.reason.as_str() == Some("length"));
-        let incomplete = max_tokens_truncated || out.streamed_tool_fallback || self.reason.as_str() == Some("length");
-        self.close_item(wire, incomplete)?;
-        let (status, event) =
-            if incomplete { ("incomplete", "response.incomplete") } else { ("completed", "response.completed") };
-        let response = self.response(status, self.items.clone(), Some(&self.counts), max_tokens_truncated);
-        self.emit(wire, event, dict! {"response" => response})
+        let outcome = terminal_outcome(self.reason.as_str(), out);
+        let last_index = self.items.len().saturating_sub(1);
+        for state in 0..self.states.len() {
+            if !self.states[state].is_open() {
+                continue;
+            }
+            let (kind, index, text) = {
+                let entry = &self.states[state];
+                (entry.kind, entry.index, entry.text.clone())
+            };
+            let arguments = (kind == Kind::FunctionCall).then_some(text.as_str());
+            let status = item_done_status(kind, arguments, index == last_index, outcome);
+            self.close_item(wire, state, status)?;
+        }
+        self.flush_closed(wire)?;
+        let response = self.response(outcome.status, self.items.clone(), Some(&self.counts), outcome.reason);
+        self.emit(wire, outcome.event, dict! {"response" => response})
     }
 
     /// ResponsesSink.reply
@@ -1193,29 +1420,39 @@ impl Sink for ResponsesSink {
             }));
         }
         let reason = or_null(choice.get("finish_reason"));
-        let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(reason.as_str() == Some("length"));
-        let status = if max_tokens_truncated || reason.as_str() == Some("length") { "incomplete" } else { "completed" };
-        if status == "incomplete" {
-            if let Some(Value::Dict(last)) = output.last_mut() {
-                last.insert("status".into(), Value::str(status));
+        let outcome = terminal_outcome(reason.as_str(), out);
+        let last_index = output.len().saturating_sub(1);
+        for (i, item) in output.iter_mut().enumerate() {
+            if let Value::Dict(dict) = item {
+                let kind = match dict.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => Kind::Reasoning,
+                    Some("function_call") => Kind::FunctionCall,
+                    _ => Kind::Message,
+                };
+                let arguments = (kind == Kind::FunctionCall)
+                    .then(|| dict.get("arguments").and_then(Value::as_str).unwrap_or(""));
+                let status = item_done_status(kind, arguments, i == last_index, outcome);
+                dict.insert("status".into(), Value::str(status));
             }
         }
-        self.response(status, output, Some(&or_null(body.get("usage"))), max_tokens_truncated)
+        self.response(outcome.status, output, Some(&or_null(body.get("usage"))), outcome.reason)
     }
 }
 
-/// responses_api.stream_error: an error event after the stream started, at the sink's sequence number.
-fn stream_error(wire: &mut Wire, error: &ApiError, sequence: i64) -> Res<()> {
+/// responses_api.stream_error: an error event after the stream started, at the sink's next sequence number.
+fn stream_error(wire: &mut Wire, error: &ApiError, sequence: &AtomicI64) -> Res<()> {
     let fallback = if error.status >= 500 { "server_error" } else { "invalid_request" };
     let code = crate::handler::openai_error_code(error).unwrap_or(fallback);
-    let data = dict! {
-        "type" => "error",
-        "code" => code,
-        "message" => error.message.as_str(),
-        "param" => error.param.clone(),
-        "sequence_number" => sequence,
-    };
-    wire.event("error", &Value::Dict(data))
+    emit_sequenced(sequence, |sequence_number| {
+        let data = dict! {
+            "type" => "error",
+            "code" => code,
+            "message" => error.message.as_str(),
+            "param" => error.param.clone(),
+            "sequence_number" => sequence_number,
+        };
+        wire.event("error", &Value::Dict(data))
+    })
 }
 
 /// The responses_api module as the handler's adapter (http.py ADAPTERS). One adapter serves one request: it shares
@@ -1248,7 +1485,7 @@ impl Adapter for Responses {
         error_body(error)
     }
     fn stream_error(&self, wire: &mut Wire, error: &ApiError) -> Res<()> {
-        stream_error(wire, error, self.sequence.load(Ordering::SeqCst))
+        stream_error(wire, error, &self.sequence)
     }
 }
 
@@ -1671,8 +1908,121 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_tool_stays_in_the_prompt_like_any_other_tool() {
+        for flag in ["true", "false", "null"] {
+            let api = body(&format!(
+                r#"{{"tools":[{{"type":"function","name":"list","defer_loading":{flag}}},
+                {{"type":"namespace","name":"demo","tools":[{{"type":"function","name":"read","defer_loading":{flag}}}]}}]}}"#
+            ));
+            let tools = flat_tools(&api);
+            assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["list", "demo__read"]);
+            assert!(!dumps(&Value::List(tools)).contains("defer_loading"));
+        }
+    }
+
+    const ALLOWED: &str = r#""tools":[{"type":"web_search","external_web_access":false},{"type":"function","name":"list"},
+        {"type":"namespace","name":"files","tools":[{"type":"function","name":"read","strict":true,
+            "parameters":{"type":"object","properties":{}}},{"type":"function","name":"write"}]},
+        {"type":"function","name":"stat","strict":true,"parameters":{"type":"object","properties":{}}}]"#;
+
+    #[test]
+    fn allowed_tools_filter_the_chat_tools_and_keep_the_echo() {
+        for mode in ["auto", "required"] {
+            let api = body(&format!(
+                r#"{{{ALLOWED},"tool_choice":{{"type":"allowed_tools","mode":"{mode}","tools":[
+                {{"type":"function","name":"stat"}},{{"type":"function","namespace":"files","name":"read"}}]}}}}"#
+            ));
+            let chat = chat_body(&api).expect("a chat body");
+            assert_eq!(chat.get("tool_choice").and_then(Value::as_str), Some(mode));
+            let tools = flat_tools(&api);
+            assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["files__read", "stat"], "the declared order");
+
+            let message = r#"{"tool_calls":[{"id":"call_1","function":{"name":"files__read","arguments":"{}"}}]}"#;
+            let reply = reply_of(message, "tool_calls", &tools, &api);
+            let call = &reply.get("output").unwrap().as_list().unwrap()[0];
+            assert_eq!(call.get("namespace").and_then(Value::as_str), Some("files"));
+            assert_eq!(call.get("name").and_then(Value::as_str), Some("read"));
+            assert!(py_eq(reply.get("tool_choice").unwrap(), api.get("tool_choice").unwrap()));
+            // Every function of the request comes back, each with its own flag.
+            let echoed = reply.get("tools").unwrap().as_list().unwrap();
+            let strict = |tool: &Value| matches!(tool.get("strict"), Some(Value::Bool(true)));
+            assert_eq!(echoed.len(), 3);
+            assert_eq!((strict(&echoed[0]), strict(&echoed[2])), (false, true));
+            let members = echoed[1].get("tools").unwrap().as_list().unwrap();
+            assert_eq!(members.iter().map(strict).collect::<Vec<_>>(), [true, false]);
+        }
+    }
+
+    #[test]
+    fn allowed_tools_keep_the_client_strict_flags_out_of_the_prompt() {
+        let api = body(
+            r#"{"tools":[{"type":"function","name":"a"},{"type":"function","name":"b"},{"type":"function","name":"c","strict":false}],
+            "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"b"},{"type":"function","name":"c"}]}}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["b", "c"]);
+        let rendered = crate::responses_strict::prompt_request(request(&tools), &api).render_tools.expect("tools");
+        assert!(rendered[0].get("function").unwrap().get("strict").is_none());
+        assert!(matches!(rendered[1].get("function").unwrap().get("strict"), Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn allowed_tools_validates_non_selected_functions_before_filtering() {
+        let good = r#"{"type":"function","name":"good","parameters":{"type":"object","properties":{}}}"#;
+        let choice = r#""tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"good"}]}"#;
+        for invalid in [
+            r#"{"type":"function","name":"bad>name"}"#,
+            r#"{"type":"function","name":"other","description":123}"#,
+            r#"{"type":"function","name":"other","parameters":{"type":"string"}}"#,
+            r#"{"type":"function","name":"other","strict":"yes"}"#,
+            r#"{"type":"function","name":"dup"},{"type":"function","name":"dup"}"#,
+            r#"{"type":"namespace","name":"ns","tools":[{"type":"function","name":"a"},{"type":"function","name":"b","description":123}]}"#,
+        ] {
+            let error = refused(&format!(r#"{{"tools":[{good},{invalid}],{choice}}}"#));
+            assert_eq!((error.status, error.param.as_deref()), (400, Some("tools")), "{invalid}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn malformed_allowed_tools_are_refused_by_place() {
+        for (choice, param) in [
+            (r#""mode":"none","tools":[{"type":"function","name":"list"}]"#, "tool_choice.mode"),
+            (r#""tools":[{"type":"function","name":"list"}]"#, "tool_choice.mode"),
+            (r#""mode":"auto","tools":[]"#, "tool_choice.tools"),
+            (r#""mode":"auto""#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":{"canary":1}"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":["canary"]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","name":"canary"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","name":"read"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","namespace":"files","name":"list"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"mcp","server_label":"canary"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","name":"list"}],"canary":1"#, "tool_choice"),
+        ] {
+            let error = refused(&format!(r#"{{{ALLOWED},"tool_choice":{{"type":"allowed_tools",{choice}}}}}"#));
+            assert_eq!((error.status, error.param.as_deref()), (400, Some(param)), "{choice}: {}", error.message);
+            assert!(!error.message.contains("canary"), "{}", error.message);
+        }
+        let none = refused(r#"{"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"list"}]}}"#);
+        assert_eq!(none.param.as_deref(), Some("tool_choice.tools"));
+    }
+
+    #[test]
+    fn dotted_names_and_256_tools_reach_chat() {
+        let name = format!("mcp.{}", "x".repeat(124));
+        let members: Vec<String> = (0..255).map(|i| format!(r#"{{"type":"function","name":"t.{i}"}}"#)).collect();
+        let api = |extra: &str| body(&format!(
+            r#"{{"tools":[{{"type":"function","name":"{name}"}},{{"type":"namespace","name":"{name}","tools":[{}{extra}]}}]}}"#, members.join(",")
+        ));
+        let tools = flat_tools(&api(""));
+        assert_eq!(tools.len(), 256);
+        assert!(tools.iter().all(|tool| flat_name(tool).len() <= 128));
+        let error = chat_body(&api(r#",{"type":"function","name":"one-more"}"#)).unwrap_err();
+        assert_eq!(error.message, "tools must be a list of at most 256 functions.");
+    }
+
+    #[test]
     fn namespace_long_names_fit_chat_and_do_not_collide() {
-        let prefix = "m".repeat(64);
+        let prefix = "m".repeat(128);
         let api = body(&format!(
             r#"{{"tools":[{{"type":"namespace","name":"{prefix}","tools":[
             {{"type":"function","name":"read"}},{{"type":"function","name":"list"}}]}}]}}"#
@@ -1726,9 +2076,10 @@ mod tests {
                 "tools[0].tools[0].name",
             ),
             (
-                r#"{"type":"namespace","name":"demo","tools":[{"type":"function","name":"read","defer_loading":true}]}"#,
+                r#"{"type":"namespace","name":"demo","tools":[{"type":"function","name":"read","defer_loading":1}]}"#,
                 "tools[0].tools[0].defer_loading",
             ),
+            (r#"{"type":"function","name":"read","defer_loading":"true"}"#, "tools[0].defer_loading"),
             (r#"{"type":"tool_search"}"#, "tools[0].type"),
             (r#"{"type":"local_shell"}"#, "tools[0].type"),
         ] {
@@ -1936,7 +2287,7 @@ mod tests {
     fn test_unsupported_fields_are_refused_by_name() {
         for (extra, param) in [
             (r#"{"text": {"format": {"type": "grammar"}}}"#, "text.format"),
-            (r#"{"text": {"verbosity": "high"}}"#, "text"),
+            (r#"{"text": {"verbosity": "max"}}"#, "text"),
             (r#"{"truncation": "auto"}"#, "truncation"),
             (r#"{"include": ["message.output_text.logprobs"]}"#, "include"),
             (r#"{"top_logprobs": 3}"#, "top_logprobs"),
@@ -2158,19 +2509,39 @@ mod tests {
     }
 
     #[test]
-    fn test_text_verbosity_is_medium_only() {
-        assert!(chat_body(&body(r#"{"text": {"verbosity": null}}"#)).is_ok());
-        assert!(chat_body(&body(r#"{"text": {"verbosity": "medium"}}"#)).is_ok());
-        for verbosity in ["low", "high"] {
-            let error = refused(&format!(r#"{{"text": {{"verbosity": "{verbosity}"}}}}"#));
+    fn text_verbosity_is_accepted_and_echoed() {
+        let message = r#"{"content": "Hi"}"#;
+        let text = |extra: &str| {
+            let api = body(extra);
+            chat_body(&api).expect("a chat body");
+            dumps(reply_of(message, "stop", &[], &api).get("text").expect("text"))
+        };
+        for verbosity in ["low", "medium", "high"] {
+            assert_eq!(
+                text(&format!(r#"{{"text": {{"verbosity": "{verbosity}"}}}}"#)),
+                format!(r#"{{"format": {{"type": "text"}}, "verbosity": "{verbosity}"}}"#)
+            );
+        }
+        for absent in [r#"{"text": {"verbosity": null}}"#, r#"{"text": null}"#, "{}"] {
+            assert_eq!(text(absent), r#"{"format": {"type": "text"}}"#);
+        }
+        for verbosity in [r#""max""#, r#""""#, "1", "true", "[]"] {
+            let error = refused(&format!(r#"{{"text": {{"verbosity": {verbosity}}}}}"#));
             assert_eq!(error.param.as_deref(), Some("text"));
+            assert_eq!(error.message, "text supports format and verbosity low, medium, or high only.");
         }
     }
 
     #[test]
-    fn test_a_late_system_message_is_refused() {
-        let error = refused(r#"{"input": [{"role": "user", "content": "Hi"}, {"role": "developer", "content": "X"}]}"#);
-        assert_eq!(error.message, "input[1]: a developer message must come before the conversation.");
+    fn a_late_system_message_keeps_its_place() {
+        assert_eq!(
+            messages(
+                r#"{"instructions": "A.", "input": [{"role": "developer", "content": "B."}, {"role": "user", "content": "Hi"},
+                    {"role": "developer", "content": "C."}, {"role": "system", "content": [{"type": "input_text", "text": "D."}]},
+                    {"role": "user", "content": "Go"}]}"#
+            ),
+            r#"{"messages": [{"role": "system", "content": "A.\n\nB."}, {"role": "user", "content": "Hi"}, {"role": "system", "content": "C."}, {"role": "system", "content": "D."}, {"role": "user", "content": "Go"}]}"#
+        );
     }
 
     #[test]
@@ -2229,9 +2600,10 @@ mod tests {
             Some("rate_limit_exceeded")
         );
         let (mut wire, out) = wire();
-        stream_error(&mut wire, &ctx, 3).expect("stream error");
+        stream_error(&mut wire, &ctx, &AtomicI64::new(3)).expect("stream error");
         let pairs = events(&out);
         assert_eq!(pairs[0].1.get("code").and_then(Value::as_str), Some("context_length_exceeded"));
+        assert!(matches!(pairs[0].1.get("sequence_number"), Some(Value::Int(3))));
     }
 
     #[test]
@@ -2330,4 +2702,526 @@ mod tests {
         assert_eq!(err.param.as_deref(), Some("tool_choice.namespace"));
         assert!(!err.message.contains("canary"));
     }
+
+    #[test]
+    fn chat_tools_enforces_max_tools_for_direct_and_namespaced_tools() {
+        let make_fn = |i: usize| format!(r#"{{"type":"function","name":"f{i}"}}"#);
+        let direct_256 = (0..256).map(make_fn).collect::<Vec<_>>().join(",");
+        let ok_direct = body(&format!(r#"{{"tools":[{direct_256}]}}"#));
+        assert_eq!(flat_tools(&ok_direct).len(), 256);
+
+        // Omitted cached web_search does not consume one of the 256 tool slots.
+        let ok_with_search = body(&format!(
+            r#"{{"tools":[{{"type":"web_search","external_web_access":false}},{direct_256}]}}"#
+        ));
+        assert_eq!(flat_tools(&ok_with_search).len(), 256);
+
+        // 257 direct tools fail fast in chat_tools with HTTP 400.
+        let direct_257 = (0..257).map(make_fn).collect::<Vec<_>>().join(",");
+        let err = refused(&format!(r#"{{"tools":[{direct_257}]}}"#));
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
+        assert!(err.message.contains("256"), "{}", err.message);
+
+        // Flattened namespace members count toward the 256 limit as they accumulate.
+        let ns_257 = format!(r#"{{"tools":[{{"type":"namespace","name":"ns","tools":[{direct_257}]}}]}}"#);
+        let err = refused(&ns_257);
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
+        assert!(err.message.contains("256"), "{}", err.message);
+
+        // Mixed direct + namespace: 200 + 56 passes, 200 + 57 fails with HTTP 400.
+        let direct_200 = (0..200).map(make_fn).collect::<Vec<_>>().join(",");
+        let members_56 = (0..56).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
+        let members_57 = (0..57).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
+        let ok_mixed = body(&format!(
+            r#"{{"tools":[{direct_200},{{"type":"namespace","name":"ns","tools":[{members_56}]}}]}}"#
+        ));
+        assert_eq!(flat_tools(&ok_mixed).len(), 256);
+        let err = refused(&format!(
+            r#"{{"tools":[{direct_200},{{"type":"namespace","name":"ns","tools":[{members_57}]}}]}}"#
+        ));
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
+    }
+
+    #[test]
+    fn history_add_many_assistant_messages_after_function_call_stays_linear_and_exact() {
+        const COUNT: usize = 20_000;
+        let texts: Vec<String> = (0..COUNT).map(|i| format!("{i:064}")).collect();
+        let call = json(r#"{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}"#);
+        let assistant = |content: Value| Value::Dict(dict! {"role" => "assistant", "content" => content});
+        let part = |text: &str| Value::Dict(dict! {"type" => "output_text", "text" => text});
+        for parts in [false, true] {
+            for before in ["", "Before."] {
+                let mut items = vec![call.clone()];
+                if !before.is_empty() {
+                    items.insert(0, assistant(Value::str(before)));
+                }
+                items.extend(texts.iter().map(|text| {
+                    let (left, right) = text.split_at(40);
+                    assistant(if parts { Value::List(vec![part(left), part(right)]) } else { Value::str(text) })
+                }));
+                let expected = format!("{before}{}", texts.concat());
+                assert_eq!(expected.len(), before.len() + 1_280_000);
+
+                let (mut history, mut system, mut names) = (History::default(), vec![], ToolNames::default());
+                let (mut buffer, mut moves) = (None, 0);
+                for (i, item) in items.iter().enumerate() {
+                    history.add(item, i, &mut system, &mut names).expect("a valid item");
+                    if let Some(Value::Str(text)) = history.messages[0].get("content") {
+                        let now = Some((text.as_ptr(), text.capacity()));
+                        moves += usize::from(std::mem::replace(&mut buffer, now) != now);
+                    }
+                    // Each move copies the whole text. Doubling needs about 20 moves for this length.
+                    assert!(moves <= 32, "item {i} moved the text again");
+                }
+                assert_eq!(history.messages.len(), 1);
+                let content = history.messages[0].get("content").and_then(Value::as_str);
+                assert!(content == Some(expected.as_str()), "parts {parts}, before {before:?}");
+
+                let request = Value::Dict(dict! {"model" => "m", "input" => items});
+                let chat = chat_body(&request).expect("a chat body");
+                let message = &chat.get("messages").and_then(Value::as_list).expect("messages")[0];
+                assert!(message.get("content").and_then(Value::as_str) == Some(expected.as_str()));
+                assert_eq!(message.get("tool_calls").and_then(Value::as_list).map(<[Value]>::len), Some(1));
+            }
+        }
+    }
+
+    fn int_of(value: &Value) -> Option<i64> {
+        match value {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn stream_sequence(pairs: &[(String, Value)]) {
+        for (i, (name, data)) in pairs.iter().enumerate() {
+            assert_eq!(
+                data.get("sequence_number").and_then(int_of),
+                Some(i as i64),
+                "event {i} ({name})"
+            );
+        }
+    }
+
+    #[test]
+    fn interleaved_content_reasoning_and_parallel_tool_call_deltas_are_balanced() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"reasoning_content":"plan "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"add","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"b\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"between "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":" 1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"more "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":" 2}"}}],"finish_reason":"tool_calls"}}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).expect("interleaved chunk must not fail");
+        }
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let added: Vec<i64> = pairs
+            .iter()
+            .filter(|(name, _)| name == "response.output_item.added")
+            .map(|(_, data)| data.get("output_index").and_then(int_of).expect("output_index"))
+            .collect();
+        let done_indexes: Vec<i64> = pairs
+            .iter()
+            .filter(|(name, _)| name == "response.output_item.done")
+            .map(|(_, data)| data.get("output_index").and_then(int_of).expect("output_index"))
+            .collect();
+        assert_eq!(added, (0..added.len() as i64).collect::<Vec<_>>());
+        assert_eq!(done_indexes, added);
+        let mut deltas: HashMap<i64, String> = HashMap::new();
+        for (name, data) in &pairs {
+            if name == "response.function_call_arguments.delta" {
+                let index = data.get("output_index").and_then(int_of).expect("output_index");
+                deltas
+                    .entry(index)
+                    .or_default()
+                    .push_str(data.get("delta").and_then(Value::as_str).expect("delta"));
+            }
+        }
+        let mut values: Vec<String> = deltas.into_values().collect();
+        values.sort();
+        assert_eq!(values, [r#"{"a": 1}"#, r#"{"b": 2}"#]);
+        let terminal = pairs.last().expect("terminal").1.get("response").expect("response");
+        assert_eq!(terminal.get("status").and_then(Value::as_str), Some("completed"));
+        let output = terminal.get("output").and_then(Value::as_list).expect("output");
+        let calls: Vec<&Value> = output
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+            .collect();
+        assert_eq!(calls.len(), 2);
+        let mut arguments: Vec<String> = calls
+            .iter()
+            .map(|call| call.get("arguments").and_then(Value::as_str).expect("arguments").to_string())
+            .collect();
+        arguments.sort();
+        assert_eq!(arguments, [r#"{"a": 1}"#, r#"{"b": 2}"#]);
+        for call in calls {
+            assert_eq!(call.get("status").and_then(Value::as_str), Some("completed"));
+        }
+    }
+
+    #[test]
+    fn partial_function_call_followed_by_reasoning_is_incomplete() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"add","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"thought"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).expect("chunk");
+        }
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let call = pairs
+            .iter()
+            .find(|(name, data)| {
+                name == "response.output_item.done"
+                    && data.get("item").and_then(|item| item.get("type")).and_then(Value::as_str)
+                        == Some("function_call")
+            })
+            .expect("function call done")
+            .1
+            .get("item")
+            .expect("item");
+        assert_eq!(call.get("status").and_then(Value::as_str), Some("incomplete"));
+        let terminal = pairs.last().expect("terminal").1.get("response").expect("response");
+        let output = terminal.get("output").and_then(Value::as_list).expect("output");
+        assert!(py_eq(&output[0], call));
+    }
+
+    #[test]
+    fn streaming_and_reply_outcome_match_for_the_same_out_view() {
+        for (max_tokens, fallback) in [(Some(false), true), (Some(true), false), (Some(false), false)] {
+            let out_view = OutView {
+                prompt_count: 1,
+                max_tokens_truncated: max_tokens,
+                streamed_tool_fallback: fallback,
+                ..Default::default()
+            };
+            let message = r#"{"role":"assistant","content":"fallback"}"#;
+            let mut reply_sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+            let chat = json(&format!(
+                r#"{{"choices":[{{"index":0,"message":{message},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#
+            ));
+            let reply = reply_sink.reply(&chat, &out_view);
+            let (mut wire, out) = wire();
+            let mut stream_sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+            stream_sink
+                .chunk(
+                    &mut wire,
+                    &chunk(r#"{"choices":[{"delta":{"content":"fallback"},"finish_reason":"stop"}]}"#),
+                    &out_view,
+                )
+                .expect("chunk");
+            stream_sink.done(&mut wire, &out_view).expect("done");
+            let pairs = events(&out);
+            stream_sequence(&pairs);
+            let terminal = pairs.last().expect("terminal").1.get("response").expect("response");
+            let reply_status = reply.get("status").and_then(Value::as_str);
+            let stream_status = terminal.get("status").and_then(Value::as_str);
+            assert_eq!(reply_status, stream_status, "max_tokens={max_tokens:?} fallback={fallback}");
+            assert!(
+                py_eq(
+                    reply.get("incomplete_details").expect("reply details"),
+                    terminal.get("incomplete_details").expect("stream details")
+                ),
+                "max_tokens={max_tokens:?} fallback={fallback}"
+            );
+            let statuses = |response: &Value| -> Vec<Option<String>> {
+                response
+                    .get("output")
+                    .and_then(Value::as_list)
+                    .expect("output")
+                    .iter()
+                    .map(|item| item.get("status").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            };
+            assert_eq!(statuses(&reply), statuses(terminal), "max_tokens={max_tokens:?} fallback={fallback}");
+            if stream_status == Some("incomplete") {
+                let reason = terminal
+                    .get("incomplete_details")
+                    .and_then(|details| details.get("reason"))
+                    .and_then(Value::as_str)
+                    .expect("incomplete_details.reason");
+                assert!(
+                    matches!(reason, "max_output_tokens" | "content_filter"),
+                    "unexpected reason {reason}"
+                );
+                assert_eq!(statuses(terminal).last(), Some(&Some("incomplete".to_string())));
+            }
+        }
+    }
+
+    struct FlakyConn {
+        out: Arc<Mutex<Vec<u8>>>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: usize,
+    }
+
+    impl Conn for FlakyConn {
+        fn send_response(&mut self, _code: u16) {}
+        fn send_header(&mut self, _name: &str, _value: &str) {}
+        fn end_headers(&mut self) -> Result<(), Fail> {
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> Result<(), Fail> {
+            let count = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == self.fail_at {
+                return Err(Fail::Gone("test"));
+            }
+            self.out.lock().expect("test lock").extend_from_slice(data);
+            Ok(())
+        }
+        fn client_gone(&mut self) -> bool {
+            false
+        }
+        fn read_body(&mut self, _n: usize) -> Result<Vec<u8>, Fail> {
+            Ok(vec![])
+        }
+        fn client_address(&self) -> Option<String> {
+            None
+        }
+        fn log(&self, _text: &str) {}
+        fn local_port(&self) -> u16 {
+            0
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            Box::new(())
+        }
+    }
+
+    fn wire_with(conn: Box<dyn Conn>) -> (Wire, Arc<Mutex<Vec<u8>>>) {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let wire = Wire {
+            conn,
+            response_started: false,
+            close_connection: false,
+            last_write: 0.0,
+            jobs: vec![],
+            client_request_id: None,
+            log: Arc::new(NoLog),
+            canary: false,
+        };
+        (wire, out)
+    }
+
+    #[test]
+    fn partial_start_retries_missing_initial_events_in_order() {
+        for fail_at in [1usize, 2] {
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let conn = Box::new(FlakyConn {
+                out: out.clone(),
+                writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_at,
+            });
+            let (mut wire, _) = wire_with(conn);
+            let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+            let first = sink.chunk(
+                &mut wire,
+                &chunk(r#"{"choices":[{"delta":{"content":"a"}}]}"#),
+                &view(),
+            );
+            assert!(first.is_err(), "fail_at={fail_at}");
+            sink.chunk(
+                &mut wire,
+                &chunk(r#"{"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}"#),
+                &view(),
+            )
+            .expect("retry");
+            sink.done(&mut wire, &view()).expect("done");
+            let pairs = events(&out);
+            stream_sequence(&pairs);
+            let names: Vec<&str> = pairs.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names[0], "response.created", "fail_at={fail_at}: {names:?}");
+            assert_eq!(names[1], "response.in_progress", "fail_at={fail_at}: {names:?}");
+            assert_eq!(names.iter().filter(|name| **name == "response.created").count(), 1);
+            assert_eq!(names.iter().filter(|name| **name == "response.in_progress").count(), 1);
+        }
+    }
+
+    #[test]
+    fn stream_error_sequence_number_advances_for_later_events() {
+        let adapter = adapter();
+        let (mut wire, out) = wire();
+        let mut sink = adapter.sink(&request(&[]), &body(r#"{"stream": true}"#));
+        sink.chunk(
+            &mut wire,
+            &chunk(r#"{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}"#),
+            &view(),
+        )
+        .expect("chunk");
+        let error = ApiError::status("The engine request failed.", 503);
+        adapter.stream_error(&mut wire, &error).expect("error");
+        sink.chunk(
+            &mut wire,
+            &chunk(r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}]}"#),
+            &view(),
+        )
+        .expect("after error");
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        assert_eq!(pairs.iter().filter(|(name, _)| name == "error").count(), 1);
+    }
+
+    #[test]
+    fn malformed_function_call_is_incomplete_in_stream_and_reply_across_positions() {
+        // 1. Lone malformed call with finish_reason "stop": both stream and reply mark the item incomplete.
+        let (mut wire_lone, out_lone) = wire();
+        let mut sink_lone = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        sink_lone
+            .chunk(
+                &mut wire_lone,
+                &chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]},"finish_reason":"stop"}]}"#),
+                &view(),
+            )
+            .expect("chunk");
+        sink_lone.done(&mut wire_lone, &view()).expect("done");
+        let lone_pairs = events(&out_lone);
+        stream_sequence(&lone_pairs);
+        let lone_stream_resp = lone_pairs.last().expect("terminal").1.get("response").expect("response");
+        let lone_reply = reply_of(
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]}"#,
+            "stop",
+            &[],
+            &body("{}"),
+        );
+        for resp in [lone_stream_resp, &lone_reply] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("completed"));
+            assert!(resp.get("incomplete_details").is_some_and(Value::is_null));
+            let output = resp.get("output").and_then(Value::as_list).expect("output");
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].get("type").and_then(Value::as_str), Some("function_call"));
+            assert_eq!(output[0].get("status").and_then(Value::as_str), Some("incomplete"));
+        }
+
+        // 2. Malformed call after Reasoning with finish_reason "stop": Reasoning completed, call incomplete.
+        let (mut wire_after, out_after) = wire();
+        let mut sink_after = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"reasoning_content":"plan"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]},"finish_reason":"stop"}]}"#,
+        ] {
+            sink_after.chunk(&mut wire_after, &chunk(text), &view()).expect("chunk");
+        }
+        sink_after.done(&mut wire_after, &view()).expect("done");
+        let after_pairs = events(&out_after);
+        stream_sequence(&after_pairs);
+        let after_stream_resp = after_pairs.last().expect("terminal").1.get("response").expect("response");
+        let after_reply = reply_of(
+            r#"{"role":"assistant","reasoning_content":"plan","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]}"#,
+            "stop",
+            &[],
+            &body("{}"),
+        );
+        for resp in [after_stream_resp, &after_reply] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("completed"));
+            assert!(resp.get("incomplete_details").is_some_and(Value::is_null));
+            let statuses: Vec<Option<&str>> = resp
+                .get("output")
+                .and_then(Value::as_list)
+                .expect("output")
+                .iter()
+                .map(|item| item.get("status").and_then(Value::as_str))
+                .collect();
+            assert_eq!(statuses, [Some("completed"), Some("incomplete")]);
+        }
+    }
+
+    #[test]
+    fn content_filter_finish_reason_maps_to_incomplete_in_stream_and_reply() {
+        let out_view = view();
+        let (mut wire_cf, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        sink.chunk(
+            &mut wire_cf,
+            &chunk(r#"{"choices":[{"delta":{"content":"filtered"},"finish_reason":"content_filter"}]}"#),
+            &out_view,
+        )
+        .expect("chunk");
+        sink.done(&mut wire_cf, &out_view).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let (event_name, event_data) = pairs.last().expect("terminal");
+        assert_eq!(event_name, "response.incomplete");
+        let stream_resp = event_data.get("response").expect("response");
+        let reply = reply_of(r#"{"role":"assistant","content":"filtered"}"#, "content_filter", &[], &body("{}"));
+        for resp in [stream_resp, &reply] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("incomplete"));
+            assert_eq!(
+                dumps(resp.get("incomplete_details").expect("details")),
+                r#"{"reason": "content_filter"}"#
+            );
+            let output = resp.get("output").and_then(Value::as_list).expect("output");
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].get("status").and_then(Value::as_str), Some("incomplete"));
+        }
+        // Clean EOS fallback with finish_reason="length" and max_tokens_truncated=Some(false) must not claim max_output_tokens.
+        let eos_fallback = OutView {
+            prompt_count: 1,
+            max_tokens_truncated: Some(false),
+            streamed_tool_fallback: true,
+            ..Default::default()
+        };
+        let (mut wire_eos, out_eos) = wire();
+        let mut sink_eos = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        sink_eos
+            .chunk(
+                &mut wire_eos,
+                &chunk(r#"{"choices":[{"delta":{"content":"filtered"},"finish_reason":"length"}]}"#),
+                &eos_fallback,
+            )
+            .expect("chunk");
+        sink_eos.done(&mut wire_eos, &eos_fallback).expect("done");
+        let eos_pairs = events(&out_eos);
+        stream_sequence(&eos_pairs);
+        let eos_stream_resp = eos_pairs.last().expect("terminal").1.get("response").expect("response");
+        let mut eos_reply_sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        let eos_chat = json(
+            r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"filtered"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        );
+        let eos_reply_resp = eos_reply_sink.reply(&eos_chat, &eos_fallback);
+        for resp in [eos_stream_resp, &eos_reply_resp] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("incomplete"));
+            assert_eq!(
+                dumps(resp.get("incomplete_details").expect("details")),
+                r#"{"reason": "content_filter"}"#
+            );
+        }
+    }
+
+    #[test]
+    fn completed_non_call_items_close_incrementally_in_output_index_order() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"reasoning_content":"plan"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"answer"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"a\":1}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).expect("chunk");
+        }
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let pos = |kind: &str, idx: i64| {
+            pairs
+                .iter()
+                .position(|(name, data)| {
+                    name == kind && data.get("output_index").and_then(int_of) == Some(idx)
+                })
+                .unwrap_or_else(|| panic!("missing {kind} for output_index {idx}"))
+        };
+        assert!(pos("response.output_item.done", 0) < pos("response.output_item.added", 1));
+        assert!(pos("response.output_item.done", 1) < pos("response.output_item.added", 2));
+        assert!(pos("response.output_item.added", 2) < pos("response.output_item.done", 2));
+    }
+
 }

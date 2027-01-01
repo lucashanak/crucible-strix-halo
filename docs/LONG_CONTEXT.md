@@ -1,12 +1,16 @@
 # Long context
 
-Long context is opt-in: the default configuration does not use it.
-This page has the configurations, the measured rows, the costs and the limits. Flash-Next default-layout results are in
-[Results history](HISTORY.md). The method of the other speed numbers is in [Results](RESULTS.md).
+Long context is opt-in on Flash-Next and native on the other seven bundled families.
+This page gives the Flash-Next YaRN configurations, the measured rows, the costs, the limits, and QSA KV cache
+quantization. Flash-Next default-layout results are in [Results history](HISTORY.md), current five-family sweeps are in
+[Benchmarks](BENCHMARKS.md), and archived results are in [Results](RESULTS.md).
 
-v0.37.0 can serve up to 524,288 tokens in one session with YaRN (factor 2). It is a start option of the same engine: a
-context above 262,144 (`--ctx`) turns it on. A request that needs 262,144 positions or fewer runs with the plain rotary
-positions, also in a long configuration. Setup offers three configurations by name:
+`Qwen4`, `NemoChonk`, `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, `Hy4.1-flash`, `Inkling-2-Mini`, and `Muse-Glimmer`
+support up to 1,048,576 native positions without YaRN. `Qwen3.8-Flash-Next` has 262,144 native positions and uses YaRN
+above that limit. A `--ctx` from 262,145 to 524,288 enables YaRN factor 2 (`auto:2`) automatically, and
+`CRUCIBLE_ROPE_MODE=auto:4` extends `--ctx` up to 1,048,576. In `auto:2` and `auto:4` modes, any request that uses
+262,144 positions or fewer still runs with plain rotary positions. Setup offers three Flash-Next configurations by name
+on 128 GB machines:
 
 | Name | Setup | Server flags | Sessions | Session state (engine formula) |
 |---|---|---|---|---|
@@ -14,8 +18,9 @@ positions, also in a long configuration. Setup offers three configurations by na
 | long | `./crucible setup --layout long` | `--streams 3 --ctx 524288 --short-streams 2 --short-ctx 262144` | 1 of 524,288 and 2 of 262,144 | 28.05 GB |
 | two long | `./crucible setup --layout two-long` | `--streams 2 --ctx 524288` | 2 of 524,288 | 27.83 GB |
 
-All three need about the same memory, so a long configuration fits where the default fits. The formula agrees with the
-measured state of one session of 524,288 tokens (13.84 GB, Nov 10, 2026). `./crucible setup --layout default` goes back.
+All three layouts use about the same memory, so a long configuration fits where the default fits. On 96 GB machines,
+`--layout long` configures 1 session of 524,288 tokens. The formula agrees with the measured state of one session of
+524,288 tokens (13.84 GB, Nov 10, 2026). Run `./crucible setup --layout default` to return to the default layout.
 
 ## Latest measured results
 
@@ -29,10 +34,11 @@ measured state of one session of 524,288 tokens (13.84 GB, Nov 10, 2026). `./cru
 <sub>As of v0.40.0 (Nov 28, 2026): 1 run, balanced power profile.</sub>
 <!-- results:end long -->
 
-## Full v0.37.0 workload breakdown and command
+## Measured YaRN workload breakdown and command
 
-Measured on the release engine of v0.37.0, 4.05 pack, with the public files, in the configuration `long`: one run, power
-profile balanced, Nov 11, 2026. One server start held both prompts, and both went through HTTP. The command is below the table.
+Measured on the v0.37.0 release engine, 4.05 pack, with the public files, in the `long` configuration: one run,
+balanced power profile, Nov 11, 2026. One server start served both prompts over HTTP. The exact measurement command
+follows the table.
 
 | Row | 250,000 tokens (plain positions) | 490,000 tokens (YaRN) |
 |---|---:|---:|
@@ -50,20 +56,25 @@ CRUCIBLE_PF_LAUNCH_ROWS=16384+128 build/crucible serve models/Qwen3.8-Flash-Next
   --session-replay 1 --slot-resume 1 --slot-checkpoints 1 --draft-capture DIR --draft-stats
 ```
 
-The words and the flags up to `--max-body-mib 16` are the ones that `./crucible setup --layout long` writes. The
-measurement tool adds the rest (`--draft-capture` and `--draft-stats` write the draft counters).
+That block records the exact v0.37.0 measurement command (`--draft-capture` and `--draft-stats` record draft counters).
+Current `./crucible setup --layout long` writes the measured Flash-Next environment variables (`CRUCIBLE_PLE_HOST`,
+`CRUCIBLE_COMPACT_STATE`, `CRUCIBLE_PLE_FETCH`, `CRUCIBLE_DRAFT_HEAD`, `CRUCIBLE_DRAFT_CHAIN`,
+`CRUCIBLE_PF_LAUNCH_ROWS`, `CRUCIBLE_EXACT_RESUME`, and `CRUCIBLE_TWIN`). It passes the layout flags (`--streams`,
+`--ctx`, `--short-streams`, `--short-ctx`), host, port, access flags, and `--default-thinking on`. It leaves
+`--prefill`, `--conversation-cache-mib`, `--host-reserve-mib`, auto-vision, `--clamp-max-tokens`, and `--max-body-mib`
+to the `crucible serve` defaults.
 
-What the long configurations cost:
+What the Flash-Next YaRN configurations cost:
 
 | Item | Effect | Source |
 |---|---|---|
-| A short request in a long configuration | None: it runs with the plain positions, so it gets the tokens of the default configuration. | the server decides the mode of each request |
-| YaRN forced on a short context (a test word, not a configuration) | KL against the BF16 reference +0.00586 (SE 0.00097), top-1 0.52 points lower | 7,168 positions, night of Nov 10 to 11, 2026 |
+| A short request in a long configuration | None: it runs with plain rotary positions, so it produces the same tokens as the default configuration. | server per-request mode selection |
+| YaRN forced on a short context (a test setting, not a layout) | KL against the BF16 reference +0.00586 (SE 0.00097), top-1 0.52 points lower | 7,168 positions, night of Nov 10 to 11, 2026 |
 | A conversation that grows past 262,144 tokens | One full prefill of the conversation from its first token, in YaRN mode. Later turns use its YaRN states. | by design |
-| Resume of a long conversation | Only from its session slot. The conversation cache in memory cannot hold a 524,288-token state, and a YaRN start has no disk tier (`--state-dir` is refused). | first version |
-| Requests above 524,288 tokens | HTTP 400 `context_length` | |
+| Resume of a YaRN conversation | Only from its session slot. The conversation cache in memory does not hold a 524,288-token state, and a YaRN start refuses `--state-dir` (no disk tier). | YaRN mode |
+| Requests above `--ctx` (524,288 in `long` / `two-long`, or 1,048,576 with `auto:4`) | HTTP 400 `context_length` | server admission |
 
-More limits of this first version are in the [Changelog](../CHANGELOG.md) (v0.37.0, "Long context").
+The initial YaRN rollout notes are in the [Changelog](../CHANGELOG.md) (v0.37.0, "Long context").
 The setup steps are in the [Flash-Next guide](models/flash-next.md#4-optional-sidecars-and-modes).
 
 ## QSA KV cache quantization (`--kv-cache-dtype`)
@@ -98,3 +109,13 @@ As of Dec 16, 2026 (Radeon 8060S `gfx1151`, ROCm 10.2), an audit checked all `q8
 - Sparse `3,631`-token 64-token greedy completion: `fp16`, `q8`, and `q8-q4_1` produced the exact same output (`md5 b065e00d1af1`).
 
 All `q8-q4_1` kernels match the `Q4_1-g32` format to specification. The 4-bit V cache has about `2x` the median KL of `q8`. On long greedy (`T=0`) code generation, small KV quantization noise can flip an early token and select a different implementation. Use `fp16` or `q8` as the precision floor for coding workloads. Select `q8-q4_1` when session count or context length is the priority.
+
+## Wait limits and keepalives
+
+A prefill can take hours. Each prefill chunk that adds prompt rows starts the wait cap of the request again (`3,600 s` to first token). The cap still ends a request that waits for a slot, and a prefill without new rows. After a lost slot the prompt can run again from its start. The repeated rows of one more run count, and after that only rows above the best run count. The reply is then HTTP 503, or an error event when the stream is open.
+
+- **Streams:** The server sends the SSE comment `: keepalive` every `10 s`. SSE clients skip comments, so read the raw bytes to see them.
+- **Streams with a requested grammar** (`response_format`, a strict tool, or a forced call): The headers wait for the first token, or for the first prompt rows after `10 s`. An earlier error keeps its HTTP status (`400` or `503`).
+- **Requests without `stream`:** The server sends no bytes before the reply. Set the client and proxy timeouts above the prefill time.
+- **`n > 1`:** A choice that waits for its turn also counts the rows of the other choices.
+- **`--serial`:** The full prefill is one engine command, and it can be silent for `300 s` (`1,800 s` while it reads the disk). Use batch mode for long prompts.

@@ -6,7 +6,7 @@ use super::backend::{
     validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions, LOOKUP_DEPTH,
     QUEUED_SECONDS,
 };
-use super::batch_backend::Closer;
+use super::batch_backend::{spawn_worker_or_close, Closer, WorkerDoneGuard};
 use super::clock::{Clock, SystemClock};
 use super::engine_messages::ENGINE_REJECTED;
 use super::error::{SchedError, SchedResult};
@@ -14,10 +14,11 @@ use super::job::SchedJob;
 use super::lines::{self, LineSink, StderrSink};
 use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::sync::{lock, Event};
-use crate::error::Res;
+use crate::error::{Fail, Res};
 use crate::request::Request;
 use crate::traits::{Backend, JobRef};
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -96,6 +97,17 @@ pub struct EngineBackend {
 impl EngineBackend {
     /// EngineBackend(...): the engine process, the ready event and the worker thread. A failed start stops the engine.
     pub fn start(options: SerialOptions) -> SchedResult<Arc<EngineBackend>> {
+        Self::start_with_worker(options, |shared, link, worker_done| {
+            std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
+                serial_work(&shared, link.as_ref(), &worker_done);
+            })
+        })
+    }
+
+    fn start_with_worker<F>(options: SerialOptions, spawn_worker: F) -> SchedResult<Arc<EngineBackend>>
+    where
+        F: FnOnce(Arc<Shared>, Arc<dyn EngineLink>, Arc<Event>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
         let load_start = std::time::Instant::now();
         let environ = options.environ.clone().unwrap_or_else(os_environ);
         let checkpoint = Path::new(&options.checkpoint);
@@ -155,10 +167,7 @@ impl EngineBackend {
             load_seconds,
             worker_done: worker_done.clone(),
         });
-        let handle = std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
-            serial_work(&shared, link.as_ref());
-            worker_done.set();
-        })?;
+        let handle = spawn_worker_or_close(&closer, || spawn_worker(shared, link, worker_done))?;
         *lock(&closer.worker) = Some(handle);
         Ok(backend)
     }
@@ -166,20 +175,6 @@ impl EngineBackend {
     /// server/backend.py: EngineBackend.submit
     pub fn submit_job(&self, ids: &[i64], request: &Request, options: &SubmitOptions) -> SchedResult<Arc<SchedJob>> {
         serial_submit(&self.shared, ids, request, options)
-    }
-
-    /// server/backend.py: continue_job. The serial worker runs jobs in order.
-    pub fn continue_with(
-        &self,
-        job: &Arc<SchedJob>,
-        ids: &[i64],
-        request: &Request,
-        options: &SubmitOptions,
-    ) -> SchedResult<Arc<SchedJob>> {
-        let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
-        let follow = self.submit_job(ids, request, &options)?;
-        job.cancel_job();
-        Ok(follow)
     }
 
     /// session_counts(): the serial worker serves one request at a time.
@@ -208,8 +203,31 @@ pub fn serial_submit(
     Ok(job)
 }
 
+/// serial_submit for a client that can leave. Its job could wait long for the one session, so the queue must not get
+/// it.
+fn serial_submit_checked(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> Res<Arc<SchedJob>> {
+    if gone() {
+        return Err(Fail::Gone("BrokenPipeError"));
+    }
+    let job = build_job(shared, ids, request, options)?;
+    // The build can take time. No worker removes the pixel files of a job that is not in the queue.
+    if gone() {
+        super::fork::remove_pixels(&job);
+        return Err(Fail::Gone("BrokenPipeError"));
+    }
+    enqueue(shared, &job, None)?;
+    Ok(job)
+}
+
 /// server/backend.py: EngineBackend._work. One job at a time: the payload line, then the events to done or error.
-pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
+pub fn serial_work(shared: &Arc<Shared>, link: &dyn EngineLink, worker_done: &Arc<Event>) {
+    let _done = WorkerDoneGuard::new(shared.clone(), worker_done.clone(), SERIAL_FAILED);
     while !shared.closed.is_set() {
         let Some(job) = shared.jobs.get_timeout(0.1) else { continue };
         if job.is_cancelled() {
@@ -218,13 +236,37 @@ pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
         }
         shared.active_count.store(1, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) = serial_run(shared, link, &job) {
-            shared.emit(&lines::worker_error_line(&error));
-            let cause = stop_cause(shared, &error, SERIAL_FAILED);
-            shared.deliver_waiting(&job, error_event(&cause));
+            if !shared.closed.is_set() {
+                shared.emit(&lines::worker_error_line(&error));
+                let cause = stop_cause(shared, &error, SERIAL_FAILED);
+                shared.deliver_waiting(&job, error_event(&cause));
+            }
         }
         shared.forget_job(&job);
         shared.active_count.store(0, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python. A prepared prompt has its line.
+pub(super) fn payload_line(job: &SchedJob) -> SchedResult<Cow<'_, str>> {
+    if let Some(prompt) = &job.payload.prompt {
+        return Ok(Cow::Borrowed(prompt.line()));
+    }
+    super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
+        .map(Cow::Owned)
+        .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })
+}
+
+/// The engine has no cancel line: it runs each request that it gets to the end. This is the last chance to stop.
+pub(super) fn send_unless_cancelled(link: &dyn EngineLink, job: &SchedJob, line: Cow<'_, str>) -> SchedResult<bool> {
+    if job.is_cancelled() {
+        return Ok(false);
+    }
+    match line {
+        Cow::Borrowed(line) => link.send(line)?,
+        Cow::Owned(line) => link.send_owned(line)?,
+    }
+    Ok(true)
 }
 
 fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> SchedResult<()> {
@@ -243,13 +285,8 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
         };
         turn.insert("queued".into(), Value::Bool(now - submit > QUEUED_SECONDS));
     });
-    // json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python.
-    if let Some(prompt) = &job.payload.prompt {
-        link.send(prompt.line())?;
-    } else {
-        let line = super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
-            .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })?;
-        link.send_owned(line)?;
+    if !send_unless_cancelled(link, job, payload_line(job)?)? {
+        return Ok(());
     }
     loop {
         let mut event = shared.next_event(link)?;
@@ -299,15 +336,38 @@ impl Backend for EngineBackend {
         let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
         Ok(job)
     }
+    fn submit_checked(
+        &self,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        let job = serial_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)?;
+        Ok(job)
+    }
     fn has_continue_job(&self) -> bool {
         true
     }
     fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        self.continue_job_checked(first, ids, request, options, &mut || false)
+    }
+    /// server/backend.py: continue_job. The serial worker runs jobs in order.
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
         let first = self.shared.find_job(first).ok_or_else(|| {
             crate::error::Fail::unexpected("AttributeError", "backend.continue_job: not a job of this backend")
         })?;
-        let job = self.continue_with(&first, ids, request, &SubmitOptions::from_dict(options))?;
-        Ok(job)
+        let options = SubmitOptions { after: Some(first.clone()), ..SubmitOptions::from_dict(options) };
+        let follow = serial_submit_checked(&self.shared, ids, request, &options, gone)?;
+        first.cancel_job();
+        Ok(follow)
     }
     fn context(&self) -> Value {
         Value::Int(self.shared.config().context)
@@ -376,11 +436,176 @@ impl Backend for EngineBackend {
             streams: 1,
             prefill_rows: None,
             engine_id: cfg.engine_id.clone(),
+            lora: cfg.lora.clone(),
             kv_pool_op: false,
             append_op: false,
             constraint_ready: cfg.constraint_ready,
             state_disk: false,
             load_seconds: self.load_seconds,
         })
+    }
+}
+
+#[cfg(test)]
+mod worker_spawn_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn serial_start_worker_spawn_failure_closes_and_reaps_engine() {
+        let observed_pid = Arc::new(Mutex::new(None::<libc::pid_t>));
+        let pid_slot = observed_pid.clone();
+        let options = SerialOptions {
+            executable: "/bin/sh".into(),
+            checkpoint: "unused".into(),
+            context: 32768,
+            launcher: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"printf '{"event":"ready","context":32768}\n'; exec sleep 60"#.into(),
+            ]),
+            sink: Some(Arc::new(lines::CaptureSink::default())),
+            ..SerialOptions::default()
+        };
+        let result = EngineBackend::start_with_worker(options, |_shared, link, _done| {
+            *lock(&pid_slot) = link.pid().map(|p| p as libc::pid_t);
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        assert!(result.is_err(), "worker thread spawn error must fail EngineBackend::start");
+        let pid = lock(&observed_pid).expect("subprocess pid captured before worker spawn");
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid(WNOHANG) checks whether the subprocess was already reaped by closer.close().
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn serial_worker_panic_sets_fatal_notifies_waiting_job_and_signals_done() {
+        use super::super::testkit::request;
+
+        struct PanicOnSendLink;
+
+        impl EngineLink for PanicOnSendLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                panic!("injected serial worker panic");
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                Some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                Some(0)
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                true
+            }
+        }
+
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(lines::CaptureSink::default()),
+        ));
+        let link: Arc<dyn EngineLink> = Arc::new(PanicOnSendLink);
+        let worker_done = Arc::new(Event::new());
+        let job = serial_submit(&shared, &[1, 2], &request(2), &SubmitOptions::new()).expect("submit");
+
+        let shared_w = shared.clone();
+        let link_w = link.clone();
+        let done_w = worker_done.clone();
+        let handle = std::thread::spawn(move || {
+            serial_work(&shared_w, link_w.as_ref(), &done_w);
+        });
+
+        let done = worker_done.wait(2.0);
+        let fatal = shared.fatal();
+        let closed = shared.closed.is_set();
+        let ev = job.events.get_timeout(0.5);
+        shared.close_jobs();
+        let _ = handle.join();
+
+        assert!(done, "worker_done must be set when serial worker panics");
+        assert_eq!(fatal.as_deref(), Some(SERIAL_FAILED));
+        assert!(closed, "shared.closed must be set when serial worker panics");
+        let ev = ev.expect("waiting job must receive terminal error event");
+        assert_eq!(ev.get("event").and_then(Value::as_str), Some("error"));
+        assert_eq!(ev.get("error").and_then(Value::as_str), Some(SERIAL_FAILED));
+    }
+
+    #[test]
+    fn clean_serial_close_leaves_fatal_unset_and_logs_no_worker_error() {
+        use super::super::testkit::request;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingSerialLink {
+            sent: Event,
+            stopped: Event,
+            exited: AtomicBool,
+        }
+
+        impl EngineLink for BlockingSerialLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                self.sent.set();
+                Ok(())
+            }
+            fn recv(&self, timeout: f64) -> Option<Value> {
+                self.stopped.wait(timeout);
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                self.exited.load(Ordering::Acquire).then_some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                self.poll()
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                self.exited.store(true, Ordering::Release);
+                self.stopped.set();
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                true
+            }
+        }
+
+        let sink = Arc::new(lines::CaptureSink::default());
+        let shared = Arc::new(Shared::new(EngineConfig::default(), Arc::new(SystemClock), sink.clone()));
+        let link = Arc::new(BlockingSerialLink {
+            sent: Event::new(),
+            stopped: Event::new(),
+            exited: AtomicBool::new(false),
+        });
+        let closer = Closer::new(shared.clone(), link.clone());
+        let worker_done = Arc::new(Event::new());
+
+        let shared_w = shared.clone();
+        let link_w = link.clone();
+        let done_w = worker_done.clone();
+        let handle = std::thread::spawn(move || {
+            serial_work(&shared_w, link_w.as_ref(), &done_w);
+        });
+        *lock(&closer.worker) = Some(handle);
+
+        let _job = serial_submit(&shared, &[1, 2], &request(2), &SubmitOptions::new()).expect("submit");
+        assert!(link.sent.wait(2.0), "serial worker must send prompt before close");
+
+        closer.close().expect("clean serial close");
+        assert!(worker_done.wait(2.0), "serial worker must finish");
+        assert_eq!(shared.fatal(), None, "clean serial close must leave fatal unset");
+        assert!(
+            sink.bodies("crucible_worker_error").is_empty(),
+            "clean serial close must not emit crucible_worker_error"
+        );
     }
 }

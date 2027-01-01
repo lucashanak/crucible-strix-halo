@@ -1,9 +1,11 @@
 //! Extra scratch for a Qwen4 MoE or Flash-Next routing override. The reserve covers native K.
 use super::moe_fit::MoePack;
+use super::run::CTX_DEFAULT;
 use crate::request::MAX_THINK_MOE_TOP_K;
 use std::env;
 
 const PACKED: u64 = 32;
+const SCORE_ROWS: u64 = 2048;
 const JOB_ROWS: u64 = 8;
 const PHASE_ROWS: u64 = 512;
 const PHASE_PRIME_MAX_TOP_K: u64 = 12;
@@ -57,11 +59,30 @@ pub(super) fn launch_room(prefill: Option<i64>) -> u64 {
     Stage { launch: setting.as_deref(), ..Default::default() }.room_rows(grid).max(grid)
 }
 
+/// Match Engine::PagedCutBytes. Joined prefills keep one extra recurrent slab, shared across steps.
+pub(super) fn uses_paged_cut(prefill: Option<i64>) -> bool {
+    let setting = env::var("CRUCIBLE_PF_LAUNCH_ROWS").ok();
+    let stage = Stage { launch: setting.as_deref(), ..Default::default() };
+    let (_, join) = stage.launch_rows(prefill.unwrap_or(4096).clamp(0, 4096) as u64);
+    join > 0 && env::var("CRUCIBLE_EXACT").as_deref() != Ok("1") && env::var("CRUCIBLE_PAGED_CUT").as_deref() != Ok("0")
+}
+
+/// engine.hip `scores_`: one float for each 4-token block in a pass of up to 2048 rows. The reserve covers 256K.
+pub(super) fn score_growth_bytes(prefill: Option<i64>, ctx: i64) -> u64 {
+    let rows = launch_room(prefill).clamp(PACKED, SCORE_ROWS);
+    // PadLpddr5xFloatStride moves a power-of-two row off the memory bank conflict.
+    let row = |ctx: i64| {
+        let bytes = (ctx.max(0) as u64) / 4 * 4;
+        if bytes >= 4096 && bytes.is_power_of_two() { bytes + 256 } else { bytes }
+    };
+    rows * row(ctx).saturating_sub(row(CTX_DEFAULT))
+}
+
 impl Stage<'_> {
     // model/flashnext/prefill_launch.h: only the 4096-row grid merges by default.
-    fn room_rows(&self, grid: u64) -> u64 {
+    fn launch_rows(&self, grid: u64) -> (u64, u64) {
         if grid == 0 {
-            return 0;
+            return (0, 0);
         }
         if let Some(value) = self.launch.map(str::trim_start) {
             let unsigned = value.strip_prefix('+').unwrap_or(value);
@@ -69,14 +90,15 @@ impl Stage<'_> {
             // PrefillJoinSetting reads the number after the first '+', even a leading sign.
             let join = if value.starts_with('+') { launch } else { join };
             if let (Ok(rows), Ok(tail)) = (launch.parse::<u16>(), join.parse::<u16>()) {
-                return u64::from(rows) + u64::from(tail);
+                return (u64::from(rows), u64::from(tail));
             }
         }
-        if grid == 4096 {
-            16_384 + 3584
-        } else {
-            grid
-        }
+        if grid == 4096 { (16_384, 3584) } else { (grid, 0) }
+    }
+
+    fn room_rows(&self, grid: u64) -> u64 {
+        let (launch, join) = self.launch_rows(grid);
+        launch + join
     }
 
     fn extra(&self, prefill: Option<i64>, top_k: i64) -> u64 {
@@ -171,6 +193,19 @@ mod tests {
             prop_assert!(batch.extra(grid, k) >= serial.extra(grid, k) + plans);
             prop_assert!(batch.extra(grid, 32) >= batch.extra(grid, k));
         }
+    }
+
+    // Stride 65,600 floats at 256K and 262,208 floats at 1M, for min(room, 2048) rows.
+    #[test]
+    fn block_scores_charge_only_the_rows_and_context_above_256k() {
+        for ctx in [1, 32_768, 262_140, 262_144] {
+            assert_eq!(score_growth_bytes(None, ctx), 0);
+        }
+        assert_eq!(score_growth_bytes(None, 1_048_576), 2_148_007_936 - 537_395_200);
+        assert_eq!(score_growth_bytes(None, 524_288), 2048 * 262_144);
+        assert_eq!(score_growth_bytes(None, 1_000_003), 2048 * (1_000_000 - 262_400));
+        assert_eq!(score_growth_bytes(Some(512), 1_048_576), 512 * 786_432);
+        assert_eq!(score_growth_bytes(Some(0), 1_048_576), 32 * 786_432);
     }
 
     // CPU PlanAttention + PlanMoe with the engine's K-dependent scratch allocations.

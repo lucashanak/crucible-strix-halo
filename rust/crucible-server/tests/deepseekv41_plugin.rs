@@ -527,22 +527,8 @@ fn deepseekv41_live_dlopen_plugin_serve_line_link() {
         streams: 2,
         requested_prefill: Some(64),
         expected_contexts: vec![128, 128],
-        free_contexts: vec![],
-        requested_state_dir: None,
-        state_disk: false,
-        stage_job: false,
-        prefill_rows: None,
-        prefill_interleave: false,
-        prefill_batch: false,
-        prefill_batch_rows: None,
-        prefill_pack: None,
-        prefill_lane_batch: 0,
-        prefill_lane_gather: false,
-        prefill_short_pass: 0,
         requested_layout: (2, 128, 0),
-        short_streams: 0,
-        short_ctx: 0,
-        memory_fit: None,
+        ..ReadyCheck::default()
     };
     check.validate(&mut ecfg, &ready).expect("ReadyCheck::validate must accept live deepseekv41 ready event");
     assert_eq!(check.prefill_rows, Some(64));

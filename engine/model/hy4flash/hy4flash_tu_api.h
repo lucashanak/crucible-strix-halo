@@ -42,6 +42,11 @@ struct Hy4Pass {
 void RunHy4DeviceLinearTu(const Hy4DeviceLinear& linear, const float* src, int rows, int src_stride,
                           float* dst, int dst_stride, Hy4LinearScratch scratch, bool exact_mode, Hy4Stream stream);
 
+// Batched DFly2 draft linear: keeps GEMV reduction order (and split count of split_rows) for up to 32 rows/tile.
+void RunHy4DflyBatchLinearTu(const Hy4DeviceLinear& linear, const float* src, int rows, int src_stride,
+                             float* dst, int dst_stride, Hy4LinearScratch scratch, bool exact_mode, int split_rows,
+                             Hy4Stream stream);
+
 // Keep decode projections on GEMV even when two verification groups fit.
 void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
                         int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p);
@@ -78,6 +83,8 @@ void RunHy4MlaOutputTu(const Hy4DeviceAttention& attention, int layer, const Hy4
 
 // W2 may call this composite launch instead of the individual operations.
 // Execute iHC + attention + MLP for one target layer, after any Engram mix.
+// A long prefill pass must launch all layers in order: each layer also mixes
+// the streams for the next layer when no Engram update separates the two.
 void RunHy4LayerTu(const Hy4DeviceWeights& weights, int layer, const Hy4PrefillPolicy& policy, const Hy4Pass& pass);
 
 // W2: hy4flash_dfly2_kernels_tu.hip. The draft reads accepted target pages
@@ -103,6 +110,44 @@ void RunHy4DflyLayerTu(const Hy4DeviceDflyLayer& weights, int layer, const doubl
 void RunHy4DflyLogitCorrectionTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
                                  int slot, const Hy4DflyPass& pass);
 void RunHy4DflyProposeTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft, const Hy4DflyPass& pass);
+
+// Host-to-model request entry for uniform-depth batched DFly2 drafting.
+struct Hy4DflyBatchSlotReq {
+  int physical = 0;
+  int anchor = 0;
+  int limit = 0;
+};
+
+struct Hy4DflyBatchSlot {
+  int32_t physical = 0, seed_id = 0;
+  const int32_t* history_indices = nullptr;
+  const float* accepted_hidden = nullptr;
+  const int32_t *page_ids = nullptr, *pos_dev = nullptr;
+  const Hy4RotaryState* rotary = nullptr;
+  const Hy4FlashKvSegTables* tables = nullptr;
+  Hy4KvRow* draft_kv = nullptr;
+};
+
+// Uniform-depth batched DFly2 pass across S slots (rows = depth d <= kDflyMaxDraft).
+// Output proposals, confidence, and logits are laid out slot-major at [s * rows + r].
+struct Hy4DflyBatchPass {
+  int32_t slots = 0, rows = kDflyMaxDraft;
+  Hy4DflyBatchSlot slot[kMaxBatchSlots]{};
+  Hy4FlashKvPaging paging;
+  int32_t* proposals = nullptr;
+  float *confidence = nullptr, *logits = nullptr;
+  bool exact_mode = false, use_confidence = false;
+  Hy4Workspace workspace;
+  Hy4Stream stream = nullptr;
+};
+void RunHy4DflyFuse012BatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                              const Hy4DflyBatchPass& pass);
+void RunHy4DflyLayerBatchTu(const Hy4DeviceDflyLayer& weights, int layer, const double* inv_freq,
+                            const Hy4DflyBatchPass& pass);
+void RunHy4DflyLogitCorrectionBatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                                      int depth, const Hy4DflyBatchPass& pass);
+void RunHy4DflyProposeBatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                              const Hy4DflyBatchPass& pass);
 
 // Snapshot before the first write. committed_rows includes the anchor; zero
 // restores the initial state. Clear rejected KV rows and newly completed groups.

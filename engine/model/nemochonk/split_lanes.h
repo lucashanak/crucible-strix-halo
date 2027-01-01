@@ -99,7 +99,7 @@ inline size_t Network::RunPromptLanes(LaneCut cut, int m, int pos, kernels::nati
     lane.index = k;
     lane.base = k ? cut.row : 0;
     lane.rows = k ? m - cut.row : cut.row;  // lane A of a pack with the padding after its last prompt
-    lane.launch_pos = pos;
+    lane.launch_end = pos + m;
     lane.ends_prompt = LaneEndsPrompt(k, pack != nullptr);
     lane.note = {unsigned(k + 1), 1};
     lane.mid.row = LaneCheckpoint(mid.row, cut.row, k);

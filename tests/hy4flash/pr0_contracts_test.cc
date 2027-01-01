@@ -29,7 +29,8 @@ static_assert(!crucible::HeadScreenSupportsLinear(3072, 120832, 6, 2));
 static_assert(!crucible::HeadScreenSupportsLinear(3072, 120832, 5, 1));
 static_assert(!crucible::HeadScreenSupportsLinear(3072, 120704, 6, 1));
 static_assert(crucible::HeadScreenWeightBytes(3072, 120832) == 104398848);
-static_assert(crucible::HeadScreenScratchBytes(3072, 120832) == 2886656);
+static_assert(crucible::kHeadScreenMaxRows == 32);
+static_assert(crucible::HeadScreenScratchBytes(3072, 120832) == 5773312);
 
 static void Reject(auto fn) {
   try {
@@ -57,8 +58,11 @@ static void CheckWidths(const std::string& json) {
     assert(hy::CheckPackTensor(spec, actual) == k);
     if (k != 4) Reject([&] { hy::CheckTensor(spec, actual); });
   }
+  actual.shape[2] = 56;
+  assert(hy::CheckPackTensor(spec, actual) == 35);
+  Reject([&] { hy::CheckTensor(spec, actual); });
   for (auto shape : std::vector<hy::Shape>{{}, {192, 40}, {192, 40, 48, 1}, {192, 40, 32},
-                                            {192, 40, 56}, {192, 40, 144}, {191, 40, 64}, {192, 36, 64}}) {
+                                            {192, 40, 40}, {192, 40, 72}, {192, 40, 144}, {191, 40, 64}, {192, 36, 64}}) {
     actual.shape = shape;
     Reject([&] { hy::CheckPackTensor(spec, actual); });
   }
@@ -252,7 +256,7 @@ static void CheckArena() {
   assert(plan.fits() && plan.slab_bytes == 16106127360 && plan.segments == 64);
   assert(plan.slab_bytes + hy::kSwaRingBytes == 16123822080);
   assert(plan.slot_bytes == 17860352 && plan.rollback_bytes == 442368);
-  assert(plan.screen_bytes == 107285504 && plan.engram_gpu_bytes == 0);
+  assert(plan.screen_bytes == 110172160 && plan.engram_gpu_bytes == 0);
   assert(plan.staging_bytes == (96u << 20) && plan.cache_bytes == (256u << 20));
   assert(plan.uma_bytes == plan.resident_bytes + plan.screen_bytes + plan.workspace.total_bytes +
          plan.cache_bytes + plan.staging_bytes + (6ull << 30));
@@ -271,6 +275,7 @@ static void CheckArena() {
            {8, 99100241286, 100298312072}, {16, 99254527366, 100452598152}}}) {
     r.slots = int(slots);
     r.context_tokens = hy::kMaxContext / r.slots;
+    r.pooled_tokens = hy::kMaxContext;
     r.draft_bytes = hy::kExl3DraftBytes;
     plan = hy::PlanArena(r);
     assert(plan.fits() && plan.resident_bytes == exl3);
@@ -283,6 +288,9 @@ static void CheckArena() {
   r.context_tokens /= 4;
   r.draft_bytes = hy::kExl3DraftBytes;
   r.pooled_tokens = 0;
+  plan = hy::PlanArena(r);
+  assert(plan.fits() && plan.segments == 16);
+  r.pooled_tokens = 4 * hy::kMaxContext;
   plan = hy::PlanArena(r);
   assert(!plan.fits() && !plan.refusal.empty());
   assert(plan.weights_bytes + plan.slab_bytes == 147263304902ull && plan.resident_bytes == 147572909446ull);
@@ -366,7 +374,10 @@ static void CheckLayouts() {
   assert(shape.front_s == 1 && shape.logical_out == 120832 && shape.exl3_k == 6);
   const auto kva = hy::Hy4Exl3Shape(3072, 576, 8);
   assert(kva.out_dim == 640 && kva.logical_out == 576);
-  Reject([] { hy::Hy4Exl3Shape(3072, 576, 35); });
+  const auto k35 = hy::Hy4Exl3Shape(1536, 1536, 35);
+  assert(k35.exl3_k == 35 && k35.front_s == 0);
+  Reject([] { hy::Hy4Exl3Shape(3072, 576, 25); });
+  Reject([] { hy::Hy4Exl3Shape(3072, 576, 45); });
   Reject([] { hy::Hy4Exl3Shape(3072, 576, 3, 32); });
   hy::Hy4DecodeGraphKey key{.allocation_id = 1, .index_limit = 4096};
   auto other = key;
@@ -443,7 +454,7 @@ static void CheckPolicy() {
   for (int rows : {1, 8, 16, 63, 64, 127, 128, 255, 256, 1023, 1024, 4096}) {
     const auto p = hy::PlanPrefill(rows, 2048, true, false);
     assert(p.pass_wait == (rows >= 256) && p.engram_ahead == (rows >= 128 ? 512 : 0));
-    assert(p.route_height == (rows < 1024 ? 32 : 128));
+    assert(p.route_height == (rows < 64 ? 8 : 128));
     assert(p.expanded_flash == (rows >= 64));
     assert(!hy::PlanPrefill(rows, 2049, true, false).expanded_flash);
     assert(hy::PlanPrefill(rows, 2049, false, false).expanded_flash == (rows >= 64));

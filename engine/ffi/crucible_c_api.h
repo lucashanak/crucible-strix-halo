@@ -10,9 +10,9 @@
  *   below the version 1 layout or above the size this library knows returns CRUCIBLE_E_ABI (fail closed). The
  *   structs have no tail padding. The library writes only struct_size bytes of an output struct.
  * - Events reach the callback synchronously, on the calling thread, during the call. Pointers inside an event are
- *   valid only during the callback. The callback must not call into this ABI (CRUCIBLE_E_REENTRANT, also for the
- *   get_info functions). The callback must not throw or unwind: if a C++ callback throws, the library still delivers
- *   every event of the call and then returns CRUCIBLE_E_UNKNOWN.
+ *   valid only during the callback. The callback must not call into this ABI (CRUCIBLE_E_REENTRANT, including
+ *   crucible_engine_load, crucible_serve_start, and the get_info functions). The callback must not throw or unwind: if
+ *   a C++ callback throws, the library still delivers every event of the call and then returns CRUCIBLE_E_UNKNOWN.
  * - An engine load has at most one session in ABI version 1 (the engine configures its serve slots once); a
  *   second crucible_session_create returns CRUCIBLE_E_BUSY. Free the session before its engine
  *   (crucible_engine_free returns CRUCIBLE_E_BUSY otherwise). After CRUCIBLE_E_POISONED, free both and load again.
@@ -28,9 +28,12 @@
  *     run out of device memory: after a failed load, prefer a new process.
  *   - Other internal checks of the engine (std::exit and std::abort on an invariant or a context overflow, and HIP
  *     errors on engine threads other than the caller's) still end the process.
- *   - crucible_engine_load sets HIP environment defaults (setenv of HSA_USERPTR_FOR_PAGED_MEM, HSA_USE_SVM and
- *     GPU_PINNED_MIN_XFER_SIZE; explicit values stay), and the engine reads CRUCIBLE_* variables during the load and
- *     crucible_session_create. Make these calls while no other thread reads or writes the environment.
+ *   - crucible_engine_load and crucible_serve_start apply HIP environment defaults (HSA_USERPTR_FOR_PAGED_MEM,
+ *     HSA_SVM_FOR_PAGED_MEM, HSA_USE_SVM and GPU_PINNED_MIN_XFER_SIZE). Explicit values stay.
+ *     Only a single-threaded process can call setenv here.
+ *     In a multi-threaded process, pre-set all four variables before starting threads or the call fails closed
+ *     (errno = EPERM). The engine also reads CRUCIBLE_* variables during load and crucible_session_create; do not
+ *     mutate the environment concurrently.
  */
 #ifndef CRUCIBLE_C_API_H
 #define CRUCIBLE_C_API_H
@@ -129,7 +132,7 @@ typedef enum crucible_event_kind {
   CRUCIBLE_EVENT_OPENED = 1,
   CRUCIBLE_EVENT_TOKEN = 2,
   CRUCIBLE_EVENT_DONE = 3,
-  CRUCIBLE_EVENT_ERROR = 4,    /* only this request ended (its slot is free); message is set */
+  CRUCIBLE_EVENT_ERROR = 4,    /* only this request ended (its slot is free; also used for KV-pool preemption pauses); message is set */
   CRUCIBLE_EVENT_PART_END = 5  /* interleaved prefill: the end of one verify pass's events */
 } crucible_event_kind_t;
 
@@ -209,9 +212,10 @@ int32_t crucible_session_close(crucible_session_t* session, uint64_t request_id)
  *   UTF-8 JSON and has a NUL after it; the pointer is valid only during the callback. The stderr text is the CLI's.
  * - Threads: the thread that calls crucible_serve_start owns the handle. A call from another thread returns
  *   CRUCIBLE_E_WRONG_THREAD. Stop the handle before the owner thread ends.
- * - The sink runs synchronously on the owner thread during start, command and stop. A serve-line call from inside the
- *   sink returns CRUCIBLE_E_REENTRANT. The sink must not throw or unwind: if a C++ sink throws, the library still
- *   delivers every line of the call, then returns CRUCIBLE_E_UNKNOWN, and the loop goes on.
+ * - The sink runs synchronously on the owner thread during start, command and stop. A serve-line call on the same
+ *   handle, crucible_serve_start, or crucible_engine_load from inside the sink returns CRUCIBLE_E_REENTRANT. The sink
+ *   must not throw or unwind: if a C++ sink throws, the library still delivers every line of the call, then returns
+ *   CRUCIBLE_E_UNKNOWN, and the loop goes on.
  * - Exit status: crucible_serve_start (on a failure) and crucible_serve_stop give the exit status that the CLI process
  *   would have had: 0, 1 (a poisoned session, or a device or load failure), 2 (a bad option, switch or start error),
  *   4 (admission refused: the sink got the admission_refused line, and the status is CRUCIBLE_E_REFUSED).
@@ -223,7 +227,7 @@ int32_t crucible_session_close(crucible_session_t* session, uint64_t request_id)
  *   host owns its signals and calls crucible_serve_stop to flush.
  * - The CPU fake library (tests only) relays the loop to a child process: crucible_serve_start has /bin/sh run the
  *   shell command in the variable FAKE_SERVE_COMMAND with the arguments serve CKPT ARGS..., for example
- *   FAKE_SERVE_COMMAND="python3 server/tests/fake_batch_engine.py". The child gets the environment of the host. Without
+ *   FAKE_SERVE_COMMAND="python3 tests/fake_batch_engine.py". The child gets the environment of the host. Without
  *   the variable the child exits 2 (CRUCIBLE_E_CONFIG). */
 typedef struct crucible_serve crucible_serve_t;
 

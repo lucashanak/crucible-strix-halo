@@ -1,18 +1,20 @@
-//! Nano Preview text protocol. The v15 tokenizer puts controls before the byte ranks.
+//! NemoChonk text protocol (Nano Preview and Flash). The v15 tokenizer puts controls before the byte ranks.
 //! Never scan content for delimiters: `[THINK]` in a document is not token 34.
 mod output;
 mod prompt;
 
 pub use output::{dropped_controls, Delta, Parser};
-pub use prompt::{prompt, prompt_with_replies, render, Segment};
+pub use prompt::{append_empty_think, prompt, prompt_with_replies, render, Segment};
 
-use crate::tiktoken::Tiktoken;
+use crate::fs_bounded::{
+    is_file_too_large, read_regular_file_bounded, MAX_CONFIG_BYTES, MAX_PARAMS_BYTES, MAX_TOKENIZER_JSON_BYTES,
+};
+use crate::tiktoken::{Tiktoken, MEAN_TOKEN_BYTES};
 use crate::{Error, Result};
 use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 pub const VOCAB: u32 = 262_144;
@@ -60,14 +62,86 @@ pub fn is_nano(root: &Path) -> bool {
     if !root.join("tekken.json").is_file() {
         return false;
     }
-    let Ok(f) = std::fs::File::open(root.join("params.json")) else { return false };
-    let Ok(p) = serde_json::from_reader::<_, serde_json::Value>(f.take(1 << 20)) else { return false };
+    let Ok(bytes) = read_regular_file_bounded(&root.join("params.json"), MAX_PARAMS_BYTES) else { return false };
+    let Ok(p) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
     p["dim"] == 3072
         && p["n_layers"] == 72
         && p["vocab_size"] == VOCAB
         && p["gdp"]["num_householder"] == 3
         && p["moe"]["num_experts"] == 512
         && p["converted"]["PackMxfp4RoutedExperts"] == true
+}
+
+/// The family name also identifies the nested text layout in HF configs.
+pub const FAMILY_NAME: &str = "nemochonk";
+
+/// The 92 sublayers of Flash: `M` GDP, `*` sparse attention, `E` MoE and `-` dense FFN.
+pub const FLASH_PATTERN: &str =
+    "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+
+/// The text fields of a Flash config: the root of `mistral_large5`, or `text_config` of `nemochonk`.
+fn flash_text_config(config: &serde_json::Value) -> Option<&serde_json::Value> {
+    match config["model_type"].as_str()? {
+        "mistral_large5" => Some(config),
+        FAMILY_NAME => Some(&config["text_config"]),
+        _ => None,
+    }
+}
+
+fn flash_config(root: &Path) -> std::result::Result<serde_json::Value, String> {
+    let bytes = read_regular_file_bounded(&root.join("config.json"), MAX_CONFIG_BYTES).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// True for an EXL3 pack of Flash 422B. Like [`is_nano`], this only names the model.
+pub fn is_flash(root: &Path) -> bool {
+    if !root.join("tekken.json").is_file() {
+        return false;
+    }
+    let Ok(config) = flash_config(root) else { return false };
+    flash_text_config(&config).is_some_and(|text| {
+        text["hidden_size"] == 5632
+            && text["vocab_size"] == VOCAB
+            && text["hybrid_layer_pattern"] == FLASH_PATTERN
+            && config["quantization_config"]["quant_method"] == "exl3"
+    })
+}
+
+/// Check the dimensions that set the KV and state sizes of Flash. The engine checks the complete schema.
+pub fn check_flash_config(root: &Path) -> std::result::Result<(), String> {
+    let fault = |why: String| format!("NemoChonk Flash config.json: {why}");
+    let config = flash_config(root).map_err(fault)?;
+    let text = flash_text_config(&config).ok_or_else(|| fault("unsupported model_type".into()))?;
+    for (key, want) in [("codebook", "mul1"), ("out_scales", "auto")] {
+        let value = &config["quantization_config"][key];
+        if value != want {
+            return Err(fault(format!("quantization_config.{key} is {value}, not {want:?}")));
+        }
+    }
+    for (flat, nested, want) in [
+        ("num_attention_heads", "num_attention_heads", 32),
+        ("num_key_value_heads", "num_key_value_heads", 1),
+        ("head_dim", "head_dim", 256),
+        ("max_position_embeddings", "max_position_embeddings", 1_048_576),
+        ("index_head_dim", "dsa_head_dim", 128),
+        ("linear_num_key_heads", "gdp_n_qk_heads", 40),
+        ("linear_num_value_heads", "gdp_n_v_heads", 40),
+        ("linear_key_head_dim", "gdp_qk_head_dim", 128),
+        ("linear_value_head_dim", "gdp_v_head_dim", 64),
+        ("linear_conv_kernel_dim", "gdp_conv_kernel_size", 4),
+        ("n_routed_experts", "moe_num_experts", 512),
+    ] {
+        let key = if config["model_type"] == FAMILY_NAME { nested } else { flat };
+        if text[key] != want {
+            return Err(fault(format!("{key} is {}, not {want}", text[key])));
+        }
+    }
+    Ok(())
+}
+
+/// True for each checkpoint that uses this protocol.
+pub fn is_nemochonk(root: &Path) -> bool {
+    is_nano(root) || is_flash(root)
 }
 
 #[derive(Deserialize)]
@@ -100,13 +174,13 @@ pub struct Tekken {
 impl Tekken {
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join("tekken.json");
-        let mut bytes = Vec::new();
-        std::fs::File::open(&path)
-            .and_then(|f| f.take((64 << 20) + 1).read_to_end(&mut bytes))
-            .map_err(|e| Error::io(&path, e))?;
-        if bytes.len() > 64 << 20 {
-            return Err(Error::Tokenizer("tekken.json exceeds 64 MiB".into()));
-        }
+        let bytes = read_regular_file_bounded(&path, MAX_TOKENIZER_JSON_BYTES).map_err(|e| {
+            if is_file_too_large(&e) {
+                Error::Tokenizer("tekken.json exceeds 64 MiB".into())
+            } else {
+                Error::io(&path, e)
+            }
+        })?;
         let data: File = serde_json::from_slice(&bytes).map_err(|e| Error::Tokenizer(format!("tekken.json: {e}")))?;
         let cfg = &data.config;
         let effort = &data.model_settings_builder["reasoning_effort"];
@@ -123,7 +197,7 @@ impl Tekken {
             || format!("{:x}", Sha256::digest(pattern.as_bytes()))
                 != "0305512d98da83b06fc2e2373d1608122f5ffcd4dd22a97ba3230fc6905cdee9"
         {
-            return Err(Error::Tokenizer("expected Nano Preview tekken.json v15 (n4-v6)".into()));
+            return Err(Error::Tokenizer("expected NemoChonk tekken.json v15 (n4-v6)".into()));
         }
         let mut specials = Vec::with_capacity(SPECIALS as usize);
         for token in data.special_tokens {
@@ -159,37 +233,45 @@ impl Tekken {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_on(0, text)
+    }
+
+    /// encode on a worker of crate::parallel::map_ordered.
+    pub fn encode_on(&self, worker: usize, text: &str) -> Result<Vec<u32>> {
         if crate::surrogates::has_surrogate(text) {
             return Err(Error::Value("Invalid Unicode in prompt.".into()));
         }
         let mut ids = Vec::new();
-        self.bpe.encode_ordinary(text, &mut ids, true).map_err(|e| Error::Tokenizer(e.to_string()))?;
+        self.bpe.encode_ordinary(worker, text, &mut ids, true).map_err(|e| Error::Tokenizer(e.to_string()))?;
         Ok(ids)
     }
 
     pub fn encode_chat(&self, segments: &[Segment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        for segment in segments {
-            match segment {
-                Segment::Control(id) if control(*id).is_some() => ids.push(*id),
-                Segment::Control(_) => return Err(Error::Tokenizer("unknown prompt control".into())),
-                Segment::Text(s) => ids.extend(self.encode(s)?),
-            }
-        }
-        Ok(ids)
+        let encode = |worker: usize, segment: &Segment| match segment {
+            Segment::Control(id) if control(*id).is_some() => Ok(vec![*id]),
+            Segment::Control(_) => Err(Error::Tokenizer("unknown prompt control".into())),
+            Segment::Text(s) => self.encode_on(worker, s),
+        };
+        // The stand-ins of lone surrogates belong to this thread: another one does not see them.
+        let shared = crate::surrogates::active().is_none();
+        let bytes = |segment: &Segment| match segment {
+            Segment::Text(s) if shared => s.len(),
+            _ => 0,
+        };
+        Ok(crate::parallel::map_ordered(segments, bytes, encode)?.concat())
     }
 
-    pub fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
+    pub fn token_bytes(&self, id: u32) -> Result<&[u8]> {
         if let Some(s) = self.specials.get(id as usize) {
-            return Ok(s.as_bytes().to_vec());
+            return Ok(s.as_bytes());
         }
         self.bpe.token_bytes(id).ok_or_else(|| Error::Tokenizer(format!("invalid Tekken ID: {id}")))
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(ids.len() * MEAN_TOKEN_BYTES);
         for &id in ids {
-            bytes.extend(self.token_bytes(id)?);
+            bytes.extend_from_slice(self.token_bytes(id)?);
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }

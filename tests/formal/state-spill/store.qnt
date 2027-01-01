@@ -1,5 +1,5 @@
 // The paged KV spill store inside one engine: the controller thread, the worker thread, a kill and a restart.
-// Code at 4ea1f8d: engine/runtime/kv_spill_io.h (IO) and engine/runtime/kv_spill_policy.h (PO).
+// Code at e4dc421: engine/runtime/kv_spill_io.h (IO) and engine/runtime/kv_spill_policy.h (PO).
 // One action is one critical section (mu_ or disk_mu_) or one system call on a page file. The tags [P..] name the platform
 // rules that platform_probe.py checks. siblings.qnt has the folders of other engines, so siblings_->Bytes() is 0 here.
 module store {
@@ -37,7 +37,7 @@ module store {
   // The controller
   var c: Reader
   var nextId: int                   // the id of the next job; the job keeps its RAM page until the completion is drained
-  var freed: Set[int]             // jobs whose page went back to the pool (CompleteSpill, kv_page_pool.h:1002-1023)
+  var freed: Set[int]             // jobs whose page went back to the pool (CompleteSpill, kv_page_pool.h:1004-1025)
   var ckpt: str                   // an off-grid checkpoint on key A: "none", "check" (the next prune looks), "clean"
   // Ghosts
   var live: Set[str]              // written, recorded, and since then not evicted by the cap and not bad on the disk
@@ -106,9 +106,9 @@ module store {
     c' = { pc: "open", key: k, got: "", changed: false },
     up' = up, queue' = queue, w' = w, lru' = lru, done' = done, nextId' = nextId, freed' = freed, ckpt' = ckpt, keepDisk, keepGhosts,
   }
-  // Step 2, ReadVerifiedFile with no lock (IO:1201, IO:1258-1284). The openat decides: the fd keeps this inode through a later
-  // rename or unlink [P4, P8]. A missing or bad file fails; SHA-256 finds each changed byte (IO:1278-1281).
-  // With F6, transient errors give Unread rather than GoneOrWrong (IO:1262-1269).
+  // Step 2 at 0cbe605: ReadVerifiedFile runs outside disk_mu_ (IO:1338-1368). The checked openat descriptor
+  // retains the inode through a rename or unlink [P4, P8]. The private buffer lease spans verification and copy.
+  // Fixed I/O and buffered retry use that descriptor. A lost completion gives Unread. Only good bytes pass SHA-256.
   action readFile(error: bool): bool = all {
     up, c.pc == "open",
     error implies (READ_CAN_FAIL and file.get(c.key) == "good"),

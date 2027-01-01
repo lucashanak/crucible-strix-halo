@@ -46,11 +46,11 @@ set(NEMO_SPLIT_LIVE "${CMAKE_BINARY_DIR}/bin/nemochonk_split_live")
 add_custom_command(OUTPUT "${NEMO_SPLIT_LIVE}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-          "${NEMO_SPLIT_LIVE_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS}
+          "${NEMO_SPLIT_LIVE_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SCALAR_OBJS} ${NEMO_SPLIT_OBJS}
           -Wl,--start-group "$<TARGET_FILE:crucible_host>" "$<TARGET_FILE:crucible_constraint>"
           "$<TARGET_FILE:crucible_xgr_core>" -Wl,--end-group
           ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_SPLIT_LIVE}"
-  DEPENDS "${NEMO_SPLIT_LIVE_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SPLIT_OBJS} crucible_host crucible_constraint crucible_xgr_core
+  DEPENDS "${NEMO_SPLIT_LIVE_OBJ}" "${NEMO_DFLASH2}" ${NEMO_SCALAR_OBJS} ${NEMO_SPLIT_OBJS} crucible_host crucible_constraint crucible_xgr_core
   VERBATIM)
 add_custom_target(nemochonk_split_live DEPENDS "${NEMO_SPLIT_LIVE}")
 add_test(NAME nemo_lanes_window_selftest

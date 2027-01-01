@@ -3,16 +3,18 @@
 //! the address of the schema value, which lives as long as the budget (the request's tool definitions), and on a
 //! fixed number for the values that CPython keeps as one object (True, False, None, the small ints): see [ident].
 use super::{dict_get, py_items, ToolError, ToolResult, EMPTY_DICT, TRUE};
+use crate::fold_hasher::FoldHasher;
 use crate::value::{py_cmp_num, py_eq, Value};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 /// schema_limits.py (v0.42.11).
-pub const MAX_SCHEMA_WORK: i64 = 65536;
+pub const MAX_SCHEMA_WORK: i64 = 262144;
 pub const MAX_SCHEMA_DEPTH: usize = 64;
-pub const MAX_SCHEMA_NODES: usize = 16384;
+pub const MAX_SCHEMA_NODES: usize = 65536;
 pub const MAX_GRAMMAR_SCHEMA_WORK: i64 = 16384;
 pub const MAX_GRAMMAR_SCHEMA_NODES: usize = 4096;
-pub const MAX_SCHEMA_BYTES: usize = 128 * 1024;
+pub const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 pub const MAX_SCHEMA_REFERENCES: usize = 512;
 pub const MAX_REFERENCE_CHAIN: usize = 32;
 const JSON_DEPTH: usize = 64;
@@ -55,13 +57,12 @@ impl TypeSet {
 
 type PairKey = (usize, usize);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum PathItem {
-    Key(String),
-    Index(usize),
-}
+// Within one matches() call the input is an immutable tree. Its nodes have distinct addresses,
+// even for equal small integers. A new scope separates calls that reuse the same storage.
+type MatchKey = (usize, usize, u64, usize);
 
-type MatchKey = (usize, usize, u64, Vec<PathItem>);
+/// The keys hold addresses, counters and the few fixed numbers of [ident], never client text: no secret seed.
+type AddressHashes = BuildHasherDefault<FoldHasher>;
 
 fn addr(v: &Value) -> usize {
     v as *const Value as usize
@@ -93,12 +94,12 @@ pub struct WorkBudget {
     bytes: usize,
     references: usize,
     instance: u64,
-    schema_cache: HashMap<PairKey, usize>,
-    types_cache: HashMap<PairKey, (TypeSet, usize)>,
-    matches_cache: HashMap<MatchKey, (bool, usize)>,
-    schema_active: HashSet<PairKey>,
-    types_active: HashSet<PairKey>,
-    matches_active: HashSet<MatchKey>,
+    schema_cache: HashMap<PairKey, usize, AddressHashes>,
+    types_cache: HashMap<PairKey, (TypeSet, usize), AddressHashes>,
+    matches_cache: HashMap<MatchKey, (bool, usize), AddressHashes>,
+    schema_active: HashSet<PairKey, AddressHashes>,
+    types_active: HashSet<PairKey, AddressHashes>,
+    matches_active: HashSet<MatchKey, AddressHashes>,
     frames: Vec<[usize; 2]>,
 }
 
@@ -149,12 +150,12 @@ impl WorkBudget {
             bytes: 0,
             references: 0,
             instance: 0,
-            schema_cache: HashMap::new(),
-            types_cache: HashMap::new(),
-            matches_cache: HashMap::new(),
-            schema_active: HashSet::new(),
-            types_active: HashSet::new(),
-            matches_active: HashSet::new(),
+            schema_cache: HashMap::default(),
+            types_cache: HashMap::default(),
+            matches_cache: HashMap::default(),
+            schema_active: HashSet::default(),
+            types_active: HashSet::default(),
+            matches_active: HashSet::default(),
             frames: Vec::new(),
         }
     }
@@ -217,12 +218,12 @@ impl WorkBudget {
                 _ => {}
             }
         }
-        let text = crate::pyjson::dumps_compact(schema).map_err(|e| ToolError::Value(e.to_string()))?;
-        if crate::surrogates::has_surrogate(&text) {
+        let bytes = crate::pyjson::compact_len(schema).map_err(|e| ToolError::Value(e.to_string()))?;
+        if crate::surrogates::active().is_some() && holds_surrogate(schema) {
             // A lone surrogate of the request body: .encode("utf-8") raises UnicodeEncodeError (a ValueError).
             return Err(ToolError::Value("'utf-8' codec can't encode a surrogate: surrogates not allowed".into()));
         }
-        self.bytes += text.len();
+        self.bytes += bytes;
         if self.bytes > MAX_SCHEMA_BYTES {
             return Err(limit_error(&format!("MAX_SCHEMA_BYTES = {MAX_SCHEMA_BYTES} (bytes of compact UTF-8 JSON).")));
         }
@@ -294,7 +295,7 @@ impl WorkBudget {
             self.visit(depth + height)?;
             return Ok(result);
         }
-        if !self.matches_active.insert(key.clone()) {
+        if !self.matches_active.insert(key) {
             return Err(ToolError::Value("cyclic schema references are not supported".into()));
         }
         self.frames.push([depth, depth]);
@@ -304,6 +305,48 @@ impl WorkBudget {
         let result = result?;
         self.matches_cache.insert(key, (result, frame[1] - depth));
         Ok(result)
+    }
+}
+
+/// True when a text or a key of the value has a lone surrogate. The walk keeps its own stack, so a deep value cannot
+/// overflow the stack of the thread.
+fn holds_surrogate(value: &Value) -> bool {
+    use crate::surrogates::has_surrogate;
+    let mut pending = Vec::with_capacity(crate::pyjson::WALK_CAPACITY);
+    pending.push(value);
+    while let Some(value) = pending.pop() {
+        let found = match value {
+            Value::Str(text) => has_surrogate(text),
+            Value::List(items) => {
+                pending.extend(items);
+                false
+            }
+            Value::Dict(map) => {
+                if map.keys().any(|key| has_surrogate(key)) {
+                    return true;
+                }
+                pending.extend(map.values());
+                false
+            }
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Follow one unescaped JSON Pointer token. Only arrays require an index (RFC 6901, section 4).
+pub fn pointer_child<'a>(node: &'a Value, token: &str) -> Option<&'a Value> {
+    match node {
+        Value::Dict(fields) => fields.get(token),
+        Value::List(items) => match token.as_bytes() {
+            b"0" => items.first(),
+            [b'1'..=b'9', ..] => items.get(token.parse::<usize>().ok()?),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -321,10 +364,7 @@ pub fn resolve<'a>(schema: &'a Value, root: &'a Value, depth: usize, b: &mut Wor
     for part in reference[2..].split('/') {
         b.visit(0)?;
         let key = part.replace("~1", "/").replace("~0", "~");
-        match target.as_dict().and_then(|d| d.get(&key)) {
-            Some(next) => target = next,
-            None => return Err(ToolError::Value("a local schema reference is missing".into())),
-        }
+        target = pointer_child(target, &key).ok_or_else(|| value_error("a local schema reference is missing"))?;
     }
     resolve(target, root, depth + 1, b)
 }
@@ -389,6 +429,11 @@ fn validate_schema_node(schema: &Value, root: &Value, depth: usize, b: &mut Work
         None => {}
         Some(Value::List(items)) => children.extend(items),
         Some(item) => children.push(item),
+    }
+    match d.get("prefixItems") {
+        None => {}
+        Some(Value::List(items)) => children.extend(items),
+        Some(_) => return Err(value_error("schema prefixItems must be a list of schemas")),
     }
     for child in children {
         check_schema(child, root, depth + 1, b)?;
@@ -501,7 +546,7 @@ fn compare(a: &Value, b: &Value, test: fn(std::cmp::Ordering) -> bool) -> ToolRe
 /// tool_schema.matches: true when the value matches the schema (the subset of JSON schema that the server checks).
 pub fn matches(value: &Value, schema: &Value, root: &Value, b: &mut WorkBudget) -> ToolResult<bool> {
     let scope = b.new_instance();
-    matches_at(value, schema, root, 0, b, scope, &[])
+    matches_at(value, schema, root, 0, b, scope)
 }
 
 fn matches_at(
@@ -511,10 +556,11 @@ fn matches_at(
     depth: usize,
     b: &mut WorkBudget,
     scope: u64,
-    path: &[PathItem],
 ) -> ToolResult<bool> {
-    let key = (ident(root), ident(schema), scope, path.to_vec());
-    b.memo_matches(key, depth, |b| match_schema_node(value, schema, root, depth, b, scope, path))
+    // Recursion only borrows value itself or a child from its list or dict. Do not use
+    // ident(value): its shared scalar IDs would merge paths and change work accounting.
+    let key = (ident(root), ident(schema), scope, addr(value));
+    b.memo_matches(key, depth, |b| match_schema_node(value, schema, root, depth, b, scope))
 }
 
 /// matches() of a schema that only lives during the call: resolve gives the value back, which is not a schema.
@@ -524,8 +570,6 @@ fn matches_temporary(depth: usize, b: &mut WorkBudget) -> ToolResult<bool> {
     Err(ToolError::Value("a schema must be an object or boolean".into()))
 }
 
-// The arguments of the original's matches() plus the result rule; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
 fn match_parts(
     value: &Value,
     parts: &Value,
@@ -533,14 +577,13 @@ fn match_parts(
     depth: usize,
     b: &mut WorkBudget,
     scope: u64,
-    path: &[PathItem],
     mut on_result: impl FnMut(bool) -> Option<bool>,
 ) -> ToolResult<Option<bool>> {
     let items = py_items(parts)?;
     let borrowed = matches!(items, std::borrow::Cow::Borrowed(_));
     for part in items.iter() {
         let result = if borrowed {
-            matches_at(value, part, root, depth + 1, b, scope, path)?
+            matches_at(value, part, root, depth + 1, b, scope)?
         } else {
             matches_temporary(depth + 1, b)?
         };
@@ -558,7 +601,6 @@ fn match_schema_node(
     depth: usize,
     b: &mut WorkBudget,
     scope: u64,
-    path: &[PathItem],
 ) -> ToolResult<bool> {
     let schema = resolve(schema, root, 0, b)?;
     let d = match schema {
@@ -589,20 +631,20 @@ fn match_schema_node(
         }
     }
     if let Some(parts) = d.get("anyOf") {
-        let hit = match_parts(value, parts, root, depth, b, scope, path, |r| r.then_some(true))?;
+        let hit = match_parts(value, parts, root, depth, b, scope, |r| r.then_some(true))?;
         if hit.is_none() {
             return Ok(false);
         }
     }
     if let Some(parts) = d.get("allOf") {
-        let miss = match_parts(value, parts, root, depth, b, scope, path, |r| (!r).then_some(false))?;
+        let miss = match_parts(value, parts, root, depth, b, scope, |r| (!r).then_some(false))?;
         if miss.is_some() {
             return Ok(false);
         }
     }
     if let Some(parts) = d.get("oneOf") {
         let mut count = 0;
-        match_parts(value, parts, root, depth, b, scope, path, |r| {
+        match_parts(value, parts, root, depth, b, scope, |r| {
             count += usize::from(r);
             None
         })?;
@@ -611,13 +653,13 @@ fn match_schema_node(
         }
     }
     if let Some(not) = d.get("not") {
-        if matches_at(value, not, root, depth + 1, b, scope, path)? {
+        if matches_at(value, not, root, depth + 1, b, scope)? {
             return Ok(false);
         }
     }
     match value {
-        Value::Dict(_) => object_matches(value, schema, root, depth, b, scope, path),
-        Value::List(_) => array_matches(value, schema, root, depth, b, scope, path),
+        Value::Dict(_) => object_matches(value, schema, root, depth, b, scope),
+        Value::List(_) => array_matches(value, schema, root, depth, b, scope),
         Value::Str(s) => string_matches(s, schema),
         Value::Int(_) | Value::Big(_) | Value::Float(_) => number_matches(value, schema),
         _ => Ok(true),
@@ -631,7 +673,6 @@ fn object_matches(
     depth: usize,
     b: &mut WorkBudget,
     scope: u64,
-    path: &[PathItem],
 ) -> ToolResult<bool> {
     let Value::Dict(object) = value else { unreachable!("object_matches takes a dict") };
     let empty_list = Value::List(Vec::new());
@@ -648,9 +689,7 @@ fn object_matches(
     let additional = dict_get(schema, "additionalProperties", &TRUE)?;
     for (key, item) in object {
         let child = dict_get(properties, key, additional)?;
-        let mut child_path = path.to_vec();
-        child_path.push(PathItem::Key(key.clone()));
-        if !matches_at(item, child, root, depth + 1, b, scope, &child_path)? {
+        if !matches_at(item, child, root, depth + 1, b, scope)? {
             return Ok(false);
         }
     }
@@ -669,7 +708,6 @@ fn array_matches(
     depth: usize,
     b: &mut WorkBudget,
     scope: u64,
-    path: &[PathItem],
 ) -> ToolResult<bool> {
     let Value::List(list) = value else { unreachable!("array_matches takes a list") };
     let len = Value::Int(list.len() as i64);
@@ -690,9 +728,7 @@ fn array_matches(
         } else {
             items
         };
-        let mut child_path = path.to_vec();
-        child_path.push(PathItem::Index(index));
-        if !matches_at(item, child, root, depth + 1, b, scope, &child_path)? {
+        if !matches_at(item, child, root, depth + 1, b, scope)? {
             return Ok(false);
         }
     }
@@ -829,6 +865,59 @@ mod tests {
     }
 
     #[test]
+    fn match_cache_has_fixed_size_keys_for_a_long_const_path() {
+        // Fail before matching if keys can own path buffers again.
+        const { assert!(!std::mem::needs_drop::<MatchKey>()) }
+        let key = "k".repeat(120_000);
+        let zeros = ["0"; 1000].join(",");
+        let parts = ["{}"; 15].join(",");
+        let text = format!(
+            r#"{{"const":{{"{key}":[{zeros}]}},"additionalProperties":{{"type":"array","items":{{"allOf":[{parts}]}}}}}}"#
+        );
+        assert_eq!(text.len(), 122_121);
+        let root = v(&text);
+        let mut rest = root.as_dict().unwrap().clone();
+        let input = rest.shift_remove("const").unwrap();
+        let mut budget = WorkBudget::new();
+        assert!(matches(&input, &Value::Dict(rest), &root, &mut budget).unwrap());
+        // Equal small integers still occupy different paths. Each gets the item and all 15 branches.
+        assert_eq!(budget.matches_cache.len(), 2 + 1000 * 16);
+        assert!(budget.matches_active.is_empty());
+        let bytes = budget.matches_cache.capacity() * size_of::<(MatchKey, (bool, usize))>();
+        assert!(bytes < 2 * 1024 * 1024, "{bytes} bytes of cache entries");
+    }
+
+    #[test]
+    fn local_references_select_array_elements() {
+        let root = v(r##"{"type":"object","properties":{
+            "value":{"anyOf":[{"type":"string"},{"type":"integer"}]},
+            "copy":{"$ref":"#/properties/value/anyOf/0"}
+        }}"##);
+        let mut b = WorkBudget::new();
+        check_schema(&root, &root, 0, &mut b).unwrap();
+        assert!(matches(&v(r#"{"copy":"abc"}"#), &root, &root, &mut b).unwrap());
+        assert!(!matches(&v(r#"{"copy":42}"#), &root, &root, &mut b).unwrap());
+    }
+
+    #[test]
+    fn array_indices_and_object_keys_can_alternate() {
+        let root = v(r##"{"$defs":{"01":{"anyOf":[false,{"properties":{"a/b~":{"type":"integer"}}}]}}}"##);
+        let link = v(r##"{"$ref":"#/$defs/01/anyOf/1/properties/a~1b~0"}"##);
+        let target = resolve(&link, &root, 0, &mut WorkBudget::new()).unwrap();
+        assert_eq!(target.get("type").and_then(Value::as_str), Some("integer"));
+    }
+
+    #[test]
+    fn array_references_require_an_in_bounds_decimal_index() {
+        let root = v(r#"{"anyOf":[true,false]}"#);
+        for index in ["", "00", "01", "+1", "-0", "-", " 0", "1a", "１", "2", "18446744073709551616"] {
+            let link = v(&format!(r##"{{"$ref":"#/anyOf/{index}"}}"##));
+            let err = resolve(&link, &root, 0, &mut WorkBudget::new()).unwrap_err();
+            assert_eq!(err, ToolError::Value("a local schema reference is missing".into()), "{index:?}");
+        }
+    }
+
+    #[test]
     fn types_and_matches_follow_the_python_rules() {
         let root = v(r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/n"}},"required":["a"],
             "$defs":{"n":{"type":["integer","null"],"minimum":1}}}"##);
@@ -849,16 +938,16 @@ mod tests {
     #[test]
     fn inspect_and_check_schema_count_as_python() {
         let cases = [
-            (r#"{"type":"object","properties":{"a":true,"b":true,"c":false}}"#, 65525, 65517, 11, 60, 0),
+            (r#"{"type":"object","properties":{"a":true,"b":true,"c":false}}"#, 262133, 262125, 11, 60, 0),
             (
                 r##"{"type":"object","properties":{"v":{"$ref":"#/$defs/d"}},"$defs":{"d":{"anyOf":[{"type":"integer"},{"type":"string"}]}}}"##,
-                65515,
-                65479,
+                262123,
+                262087,
                 21,
                 120,
                 1,
             ),
-            (r#"{"items":[true,{"type":"array","items":true}],"not":true}"#, 65525, 65512, 11, 57, 0),
+            (r#"{"items":[true,{"type":"array","items":true}],"not":true}"#, 262133, 262120, 11, 57, 0),
         ];
         for (text, after_inspect, after_check, nodes, bytes, refs) in cases {
             let schema = v(text);
@@ -928,7 +1017,7 @@ mod tests {
         );
         let wide = v(&format!(r#"{{"description":"{}"}}"#, "x".repeat(MAX_SCHEMA_BYTES)));
         let error = WorkBudget::new().inspect(&wide).unwrap_err();
-        assert!(error.to_string().contains("MAX_SCHEMA_BYTES = 131072 (bytes of compact UTF-8 JSON)."));
+        assert!(error.to_string().contains("MAX_SCHEMA_BYTES = 524288 (bytes of compact UTF-8 JSON)."));
         let props: Vec<String> = (0..=MAX_GRAMMAR_SCHEMA_NODES / 2).map(|i| format!(r#""p{i}":true"#)).collect();
         let many = v(&format!(r#"{{"properties":{{{}}}}}"#, props.join(",")));
         let mut grammar = WorkBudget::with_limits(
@@ -1007,5 +1096,67 @@ mod tests {
         assert!(json_value(&deep(64), false, 1).is_ok());
         assert!(json_value(&deep(65), false, 1).is_err());
         assert!(json_value(&deep(65), false, 0).is_ok());
+    }
+
+    #[test]
+    fn prefix_items_subtrees_are_validated() {
+        for bad in [
+            r#"{"type": "array", "items": true, "prefixItems": [{"type": [["x"]]}]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": [1]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": [{"minItems": -1}]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": [{"$ref": "external.json"}]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": 42}"#,
+            r#"{"type": "array", "items": true, "prefixItems": "bad"}"#,
+        ] {
+            let schema = v(bad);
+            let err = check_schema(&schema, &schema, 0, &mut WorkBudget::new()).expect_err("invalid prefixItems");
+            assert!(matches!(err, ToolError::Value(_) | ToolError::Type(_)), "{bad}: {err}");
+            assert!(!is_schema_limit(&err), "{bad}: {err}");
+        }
+        let good = v(r#"{"type": "array", "items": true, "prefixItems": [{"type": "string"}, {"type": "integer"}]}"#);
+        assert!(check_schema(&good, &good, 0, &mut WorkBudget::new()).is_ok());
+    }
+
+    /// The deepest value that pyjson reads needs no more stack than a flat one.
+    #[test]
+    fn a_surrogate_in_the_deepest_value_is_found_with_a_small_stack() {
+        use crate::{properties::with_small_stack, surrogates};
+        const LEVELS: usize = 900;
+        let base = surrogates::candidates().next().unwrap();
+        let lone = surrogates::stand_in(0xd800, base);
+        for (text, expected) in [(String::from("a"), false), (lone.to_string(), true)] {
+            let list = v(&format!(r#"{}"{text}"{}"#, "[".repeat(LEVELS), "]".repeat(LEVELS)));
+            let dict = v(&format!(r#"{}"{text}"{}"#, r#"{"k":"#.repeat(LEVELS), "}".repeat(LEVELS)));
+            for value in [list, dict] {
+                let found = with_small_stack(|| {
+                    surrogates::set(Some(base));
+                    holds_surrogate(&value)
+                });
+                assert_eq!(found, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_schema_with_a_lone_surrogate_is_refused_and_its_bytes_are_those_of_the_text() {
+        use crate::surrogates;
+        let _scope = surrogates::Scope::request();
+        let base = surrogates::candidates().next().unwrap();
+        let lone = surrogates::stand_in(0xd800, base);
+        let with = |text: &str| pyjson::loads(&format!(r#"{{"enum": [1, -2.5, "é\n"], "description": "{text}"}}"#)).unwrap();
+        let texts = [with("a"), with(&lone.to_string()), Value::Dict([(lone.to_string(), Value::Bool(true))].into_iter().collect())];
+        for active in [None, Some(base)] {
+            surrogates::set(active);
+            for (i, schema) in texts.iter().enumerate() {
+                let mut budget = WorkBudget::new();
+                let result = budget.inspect(schema);
+                if active.is_some() && i > 0 {
+                    assert!(matches!(result, Err(ToolError::Value(m)) if m.contains("surrogates not allowed")));
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(budget.counters().2, pyjson::dumps_compact(schema).unwrap().len());
+                }
+            }
+        }
     }
 }

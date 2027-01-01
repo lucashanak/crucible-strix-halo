@@ -24,7 +24,9 @@
 
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
+#include "../../runtime/pixel_staging.h"
 #include "../../runtime/sha256.h"
+#include "../../runtime/vision_token_cache.h"
 #include "config.h"
 #include "pack_reader.h"
 
@@ -97,16 +99,15 @@ inline std::string ComputeDsv41ImageDigest(int height, int width, const uint8_t*
 }
 
 // Error messages omit filesystem paths so internal paths never leak to clients or logs.
-// O_NONBLOCK prevents a FIFO (named pipe) from blocking the serve loop before S_ISREG rejects it.
+// OpenBelowStaging confines reads to staging roots without following intermediate symlinks or blocking on FIFOs.
 inline int OpenDsv41ImageFile(const Dsv41ImageInput& image) {
-  const int fd = ::open(image.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) throw std::runtime_error("deepseekv41 vision: an image file could not be opened");
   struct stat info {};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || static_cast<size_t>(info.st_size) != image.Bytes()) {
-    ::close(fd);
+  st::FdGuard file = crucible::OpenBelowStaging(image.path, &info);
+  if (file.Get() < 0) throw std::runtime_error("deepseekv41 vision: an image file could not be opened");
+  if (info.st_size < 0 || static_cast<size_t>(info.st_size) != image.Bytes()) {
     throw std::runtime_error("deepseekv41 vision: an image file is not a regular file of height * width * 3 bytes");
   }
-  return fd;
+  return file.Release();
 }
 
 inline void CheckDsv41ImageFile(const Dsv41ImageInput& image) { ::close(OpenDsv41ImageFile(image)); }
@@ -277,6 +278,9 @@ inline void CheckDsv41Images(std::span<const Dsv41ImageInput> images, std::span<
     if (img.path.empty() || img.path.front() != '/' || img.path.size() > kDsv41MaxImagePath ||
         img.path.find('\0') != std::string::npos) {
       throw std::runtime_error("deepseekv41 vision: image path must be absolute and at most 4096 bytes");
+    }
+    if (!crucible::SplitStagingPath(img.path)) {
+      throw std::runtime_error("deepseekv41 vision: an image file could not be opened");
     }
     if (!IsHex64(img.digest)) {
       throw std::runtime_error("deepseekv41 vision: image digest must be 64 hex characters");
@@ -746,12 +750,27 @@ inline std::vector<float> BuildDsv41ImageSpanEmbedsHost(const DeepseekV41HostVis
   return span;
 }
 
-// Holds the encoded LLM embeddings for one active prompt image (freed once prefill passes `end`).
-struct Dsv41EncodedImageSpan {
-  int offset = 0;
-  int end = 0;
-  std::vector<float> embeds;  // [(end - offset) * text_hidden_size]
-};
+using Dsv41EncodedImageSpan = VisionTokenSpan;
+
+inline void EncodeDsv41ChunkImages(auto& sl, const DeepseekV41Config& cfg, size_t start, size_t end,
+                                   VisionTokenCache& cache, std::string_view pack, bool exact, uint64_t& calls,
+                                   auto encode) {
+  for (size_t i = 0; i < sl.images.size(); ++i) {
+    const auto& img = sl.images[i];
+    const int stop = img.End(cfg.vision);
+    if (size_t(img.offset) >= end || size_t(stop) <= start || sl.encoded_image_flags[i]) continue;
+    const auto rgb = i < sl.staged_images.size() ? ConsumeDsv41StagedImage(sl.staged_images[i], img)
+                                                 : ReadDsv41ImagePixels(img);
+    const auto key = VisionTokenKey::FromRgb(pack, exact ? "dsv41:align3-v1:exact" : "dsv41:align3-v1",
+                                             img.height, img.width, rgb, sl.req.tenant);
+    BindVisionSpan(cache, key, sl.req.cache_control, sl.images, sl.encoded_spans, i, stop, cfg.geom.hidden_size, [&] {
+      auto rows = encode(img, rgb.data());
+      ++calls;
+      return rows;
+    });
+    sl.encoded_image_flags[i] = 1u;
+  }
+}
 
 // Slices encoded image spans into local chunk row overrides for [chunk_off, chunk_off + chunk_len).
 inline void CollectDsv41ChunkOverrides(std::span<const Dsv41EncodedImageSpan> spans, size_t chunk_off, size_t chunk_len,
@@ -763,12 +782,10 @@ inline void CollectDsv41ChunkOverrides(std::span<const Dsv41EncodedImageSpan> sp
   for (const auto& sp : spans) {
     const size_t s = std::max(chunk_off, static_cast<size_t>(sp.offset));
     const size_t e = std::min(chunk_end, static_cast<size_t>(sp.end));
-    for (size_t pos = s; pos < e; ++pos) {
-      const size_t local_in_img = pos - static_cast<size_t>(sp.offset);
-      out_rows.push_back(static_cast<int>(pos - chunk_off));
-      const float* src = sp.embeds.data() + local_in_img * static_cast<size_t>(hidden_size);
-      out_embeds.insert(out_embeds.end(), src, src + hidden_size);
-    }
+    if (s >= e) continue;
+    if (!sp.rows || hidden_size <= 0) throw std::invalid_argument("invalid DeepSeek vision rows");
+    sp.rows->AppendTo(out_embeds, (s - size_t(sp.offset)) * size_t(hidden_size), (e - s) * size_t(hidden_size));
+    for (size_t pos = s; pos < e; ++pos) out_rows.push_back(static_cast<int>(pos - chunk_off));
   }
 }
 

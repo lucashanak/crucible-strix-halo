@@ -20,10 +20,11 @@ void BatchPrefixCacheT<E>::Release(int slot, bool resumed) {
   const size_t evictions = cache_.Evictions();
   const auto base = Base(slot);
   const auto share = Share(sequence, held->state, bytes, base);
-  const bool saved = cache_.CaptureTail(held->key, Policy(held->tenant), bytes, HostAvailable(),
+  const bool saved = cache_.CaptureTail(held->key, Policy(held->tenant), bytes, SaveAvailable(),
                                         [&] { return SaveSlot(sequence, held->state, stk, carry, base); },
                                         held->trusted || resumed, held->guarded, false, held->hist, share);
-  if (!saved) cache_.NoteRefused(held->key, Policy(held->tenant), held->state.length);  // the tail's prompt is its turn's start
+  // the tail's prompt is its turn's start
+  const uint64_t lost = saved ? 0 : cache_.NoteRefused(held->key, Policy(held->tenant), held->state.length);
   const auto status = cache_.Status();
   std::fprintf(stderr, "session_replay spill slot=%d tokens=%zu replay=%d resumed=%d saved=%d refused=%s evicted=%zu "
                "bytes=%zu cache_bytes=%zu copy_bytes=%zu shared_bytes=%zu seconds=%.6f\n", slot, held->state.length,
@@ -48,7 +49,7 @@ void BatchPrefixCacheT<E>::Release(int slot, bool resumed) {
     const auto spill = crucible::PlanReleaseSpill(resumed, true, plan.bytes, kLazyMinBytes);
     if (spill.lazy) {
       const bool queued = Direct(slot, held->key, Policy(held->tenant), held->state.length, held->guarded, bytes, share,
-                                 [&] { return SaveLazy(slot, sequence, held->state, stk, carry, plan); }, plan.bytes);
+                                 lost, [&] { return SaveLazy(slot, sequence, held->state, stk, carry, plan); }, plan.bytes);
       if (queued) fork_base_ = slot;
       if (spill.drain_seconds > 0 && queued) {
         const double waited = crucible::GenerationNow();
@@ -61,7 +62,7 @@ void BatchPrefixCacheT<E>::Release(int slot, bool resumed) {
     }
   }
   const bool queued = Direct(slot, held->key, Policy(held->tenant), held->state.length, held->guarded, bytes, share,
-                             [&] { return SaveSlot(sequence, held->state, stk, carry, base); });
+                             lost, [&] { return SaveSlot(sequence, held->state, stk, carry, base); });
   if (queued) fork_base_ = slot;
   released(queued ? "disk_queued" : resumed ? "resident" : "lost");
 }
@@ -93,8 +94,8 @@ bool BatchPrefixCacheT<E>::KeepFrontier(const crucible::ServeRequest& r, size_t 
     if (frontier.retention != crucible::CacheRetention::Session || !crucible::SlotFrontierGrid(cursor, rows_))
       return false;
     if (MtpHistory(r) && mtp_->Live(Slot(), cursor)) return false;
-    const auto key = Key(r, r.ids);
-    const std::span<const int> below(key.data(), cursor);
+    std::vector<int> storage;
+    const auto below = crucible::BatchPromptKey(r, cursor, storage);
     // Asked before the marks below, as Capture asks it before Admit.
     const crucible::SlotFrontier meta{size_t(r.cache_prefix_tokens), frontier.speculative,
                                       cache_.ProvenBelow(below, Policy(r.tenant))};
@@ -129,9 +130,9 @@ void BatchPrefixCacheT<E>::Handover(int slot, int index, const crucible::SlotChe
     if (!base.snapshot || base.rows <= length) bases_.Hold(slot, snapshot);
     return snapshot;
   };
-  const bool saved = cache_.Capture(point.key, Policy(point.tenant), frontier, bytes, HostAvailable(), save, point.hist,
+  const bool saved = cache_.Capture(point.key, Policy(point.tenant), frontier, bytes, SaveAvailable(), save, point.hist,
                                     share, point.frontier.proven);
-  if (!saved) cache_.NoteRefused(point.key, Policy(point.tenant), point.hist.size());
+  const uint64_t lost = saved ? 0 : cache_.NoteRefused(point.key, Policy(point.tenant), point.hist.size());
   // Numeric fields only (a test script sums them). copy_bytes: the bytes that the device copied (not the cache's copy class).
   // `request`: the open that wrote over the point (fix 2, item 10).
   std::fprintf(stderr, "slot_frontier_handover slot=%d tokens=%zu speculative=%d saved=%d evicted=%zu bytes=%zu "
@@ -139,7 +140,7 @@ void BatchPrefixCacheT<E>::Handover(int slot, int index, const crucible::SlotChe
                int(point.frontier.speculative), int(saved), cache_.Evictions() - evictions, bytes,
                saved ? bytes - SharedOf(share, bytes) : 0, saved ? SharedOf(share, bytes) : 0, cache_.Bytes(),
                crucible::GenerationNow() - start, static_cast<unsigned long long>(request_));
-  const bool queued = !saved && Direct(slot, point.key, Policy(point.tenant), length, false, bytes, share, save);
+  const bool queued = !saved && Direct(slot, point.key, Policy(point.tenant), length, false, bytes, share, lost, save);
   std::fputs(crucible::ReleaseLine("frontier", slot, length, saved ? "host" : queued ? "disk_queued" : "lost",
                                    saved ? "" : cache_.Status().last.refused, bytes, crucible::GenerationNow() - start,
                                    cache_.LineageOf(point.key, Policy(point.tenant))).c_str(), stderr);
@@ -176,14 +177,15 @@ void BatchPrefixCacheT<E>::Capture(const crucible::ServeRequest& r, size_t curso
       if (!base.snapshot || base.rows <= cursor) bases_.Hold(slot, snapshot);
       return snapshot;
     };
-    const auto key = Key(r, r.ids);
+    std::vector<int> storage;
+    const auto prefix = crucible::BatchPromptKey(r, cursor, storage);
+    const auto tokens = std::span<const int>(r.ids).first(cursor);
     const auto share = Share(sequence, state, bytes, base);
-    const bool saved = cache_.Capture(key, Policy(r.tenant), frontier, bytes, HostAvailable(), save, r.ids, share);
+    const bool saved = cache_.Capture(prefix, Policy(r.tenant), frontier, bytes, SaveAvailable(), save, tokens, share);
     if (!saved) {
-      const auto prefix = std::span<const int>(key).first(cursor);
-      cache_.NoteRefused(prefix, Policy(r.tenant));
+      const uint64_t lost = cache_.NoteRefused(prefix, Policy(r.tenant));
       if (frontier.retention == crucible::CacheRetention::Session && !frontier.speculative)
-        Direct(slot, prefix, Policy(r.tenant), cursor, false, bytes, share, save);
+        Direct(slot, prefix, Policy(r.tenant), cursor, false, bytes, share, lost, save);
     }
     // Eviction trace for the retention policy check.
     std::fprintf(stderr, "cache_capture tokens=%zu class=%s saved=%d evicted=%zu superseded_evicted=%zu cache_bytes=%zu\n",
@@ -238,10 +240,10 @@ std::optional<crucible::BatchResident> BatchPrefixCacheT<E>::Tail(const crucible
   auto key = Key(r, hist);
   const auto base = Base(slot);
   const auto share = Share(sequence, state, bytes, base);
-  const bool saved = cache_.CaptureTail(key, Policy(r.tenant), bytes, HostAvailable(),
+  const bool saved = cache_.CaptureTail(key, Policy(r.tenant), bytes, SaveAvailable(),
                                         [&] { return SaveSlot(sequence, state, stk, carry, base); },
                                         trusted, guarded, resident, hist, share, r.ids.size());
-  if (!saved) cache_.NoteRefused(key, Policy(r.tenant), r.ids.size());
+  const uint64_t lost = saved ? 0 : cache_.NoteRefused(key, Policy(r.tenant), r.ids.size());
   if (resident) {
     cache_.SetResident(source.slot, key, replay, Policy(r.tenant));
     held_.at(size_t(source.slot)) = Held{std::move(hist), std::move(key), state, trusted, guarded, r.tenant};
@@ -252,7 +254,7 @@ std::optional<crucible::BatchResident> BatchPrefixCacheT<E>::Tail(const crucible
                SharedOf(share, bytes), crucible::GenerationNow() - start);
   // A resident copy stays in its slot: Release saves it, or sends it to disk, when the slot needs the room.
   if (!saved && !resident)
-    Direct(slot, key, Policy(r.tenant), logical, guarded, bytes, share,
+    Direct(slot, key, Policy(r.tenant), logical, guarded, bytes, share, lost,
            [&] { return SaveSlot(sequence, state, stk, carry, base); });
   return crucible::BatchResident{logical, replay, guarded};
 }

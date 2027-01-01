@@ -129,6 +129,30 @@ class KvSegmentController {
         pool_(PoolConfig(config_)),
         admission_(pool_),
         checkpoints_(pool_, grid_checkpoint_bytes, cache_budget_bytes) {
+    pool_.SetCheckpointRetention([this](uint64_t id) {
+      using Retention = KvPagePool::CheckpointRetention;
+      return checkpoints_.FindGrid(id) ? Retention::Resident : Retention::Missing;
+    });
+    // A tail can acquire its page key after insertion. Read its current key and charge rather than
+    // keeping a second index that can go stale on replacement, pruning, or a disk reload.
+    pool_.SetTailCharge([this](const PageKey& key) {
+      KvPagePool::TailCharge cost;
+      for (const auto& entry : checkpoints_.OffGrid()) {
+        if (entry.last_full_key != key) continue;
+        cost.full_pages = entry.TokenCount() / kKvPageTokens;
+        ++cost.count;
+        cost.suffix_rows += entry.TokenCount() % kKvPageTokens;
+        cost.bytes += double(entry.charge);
+      }
+      return cost;
+    }, [this](KvPagePool::TailStates& states) {
+      states.reserve(checkpoints_.OffGridCount());
+      for (const auto& entry : checkpoints_.OffGrid()) {
+        if (entry.last_full_key) {
+          states.push_back({&*entry.last_full_key, entry.TokenCount() / kKvPageTokens, entry.Suffix()});
+        }
+      }
+    });
     NotePoolBytes();
     // GPU counters refresh on a background thread, never on the decode thread (#168).
     pressure_.StartGpuSampler();
@@ -279,8 +303,8 @@ class KvSegmentController {
     const auto shrink = pool_.BeginShrinkTailSegment(clk, allow_spill_cold && spill_store_ != nullptr, reason);
     if (!shrink.started) return false;
     retiring_from_pressure_ = (reason == ShrinkReason::Pressure);
-    // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
-    // are disjoint: a spill reads the retiring segment, and a move writes outside it.
+    // The pool has already moved the active pages and the kept cold pages. Copy and bind them before a disk write can fail.
+    // The two sets of pages are disjoint: a spill reads the retiring segment, and a move writes outside it.
     try {
       for (const auto& move : shrink.relocations) {
         storage_.CopyRelocatedPage(move.dst_page_id, move.src_page_id, int(move.rows));
@@ -310,6 +334,10 @@ class KvSegmentController {
       return;
     }
     pool_.ExpireColdPages(ElapsedSeconds());
+    if (const auto off_grid = spill_store_ ? std::nullopt : checkpoints_.OffGridNodes()) {
+      pool_.ExpireStrandedPages(ElapsedSeconds(), *off_grid,
+                                [this](uint64_t id) { return checkpoints_.FindGrid(id) != nullptr; });
+    }
     TouchHighUsageIfNeeded();
     if (!pool_.CanShrinkTailSegment()) return;
     const HostPressureSample ps = pressure_.ReadFresh();
@@ -339,7 +367,10 @@ class KvSegmentController {
   void DrainSpillCompletions() {
     if (spill_store_) {
       auto done = spill_store_->DrainCompleted();
-      if (!done.empty()) CompleteSpills(pool_, admission_, std::move(done), CheapClock());
+      if (!done.empty()) {
+        CompleteSpills(pool_, admission_, std::move(done), CheapClock(), &checkpoints_.InFlightUpgrades(),
+                       &checkpoints_.Upgraded(), &checkpoints_.Grid());
+      }
     }
     TryFinalizeRetiringSegment();
   }
@@ -394,17 +425,18 @@ class KvSegmentController {
                            std::span<const int> tokens, std::span<const TenantSpan> chain = {}) {
     if (keys.empty()) return;
     uint32_t parent = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
-    std::vector<uint8_t> payload(config_.page_payload_bytes);
+    nemochonk::KvPageSpillStore::PageReload reload(*spill_store_, keys, config_.page_payload_bytes);
     const PoolClock clk = CheapClock();
     for (size_t i = 0; i < keys.size(); ++i) {
       const size_t block = plan.matched_nodes.size() + i;
       // The restore evicts cold pages of other conversations at once, so grow a segment first while memory permits. The
       // cold pages of this prefix are no room for its next page.
       ExpandIfLow(1, uint32_t(plan.cold_matched_pages + i));
-      if (!spill_store_->TryReloadPage(keys[i], payload.data(), payload.size())) return;
+      const uint8_t* payload = reload.Next();
+      if (!payload) return;
       const auto restore = [&](int32_t pid) {
         checkpoints_.ReclaimEvicted(pool_);  // The allocation already evicted a leaf, even if the copy fails.
-        storage_.RestoreKvPage(pid, payload.data());
+        storage_.RestoreKvPage(pid, payload);
       };
       const StateTenant* parent_tenant = block ? &BlockTenant(tenant, chain, block - 1) : nullptr;
       if (!pool_.RestoreColdPageAfter(parent, keys[i], tokens.subspan(block * kKvPageTokens, kKvPageTokens), clk,
@@ -547,7 +579,8 @@ class KvSegmentController {
   }
 
   auto SpillWriter(PoolClock clk) {
-    return KvSpillWriter{pool_, *spill_store_, clk, storage_, checkpoints_.Grid(), &checkpoints_.Upgraded()};
+    return KvSpillWriter{pool_, *spill_store_, clk, storage_, checkpoints_.Grid(), &checkpoints_.Upgraded(),
+                         &checkpoints_.InFlightUpgrades()};
   }
   // Queues the evicted pages for the disk, then drops their checkpoints from the host, also when a write fails.
   size_t WriteEvictedPages(PoolClock clk) {

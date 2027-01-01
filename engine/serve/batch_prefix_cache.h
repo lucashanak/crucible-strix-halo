@@ -49,10 +49,11 @@ class BatchPrefixCacheT {
         checkpoint_bytes_(session_replay && checkpoints ? CheckpointBytes(engine, streams, budget) : 0),
         cut_bytes_(CutBytes(engine, budget - checkpoint_bytes_)),
         pd_(pd), pd_reserve_(PdReserve(engine, budget - checkpoint_bytes_ - cut_bytes_, pd)),
-        cache_(budget - checkpoint_bytes_ - cut_bytes_ - pd_reserve_.bytes, {}, size_t(std::max(streams, 1)), host_reserve, probation, 60.0 * idle_minutes),
-        rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows),
         // The snapshot format carries request stacks. spec=0 never reads them, so one zeroed pair serves all slots.
-        stk_(Zeros<float>(size_t(kMaxRows + 1) * kWide)), carry_(Zeros<float>(kWide)) {
+        stk_memory_(Zeros<float>(size_t(kMaxRows + 1) * kWide)), carry_memory_(Zeros<float>(kWide)),
+        stk_(stk_memory_.get()), carry_(carry_memory_.get()),
+        cache_(budget - checkpoint_bytes_ - cut_bytes_ - pd_reserve_.bytes, {}, size_t(std::max(streams, 1)), host_reserve, probation, 60.0 * idle_minutes),
+        rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows) {
     // Admission reserved the whole budget, so evicted snapshot chunks stay pinned for the next save, up to the cache's
     // own budget in all (the slot checkpoints are separate device memory).
     crucible::SnapshotChunkPool::Instance().SetPinnedLimit(cache_.Budget() + pd_reserve_.pinned);
@@ -113,6 +114,9 @@ class BatchPrefixCacheT {
   static uint64_t HostAvailable() {
     return crucible::AvailableHostMemory().value_or(0) + crucible::SnapshotChunkPool::Instance().IdleBytes();
   }
+  uint64_t UnallocatedReadBytes() const { return disk_ ? disk_->Disk().UnallocatedReadBytes() : 0; }
+  // Effective host memory for save admission after reserving pending unallocated disk reads.
+  uint64_t SaveAvailable() const { return crucible::SaveHostAvailable(HostAvailable(), UnallocatedReadBytes()); }
   // W1: every cache, slot and disk match takes the policy of one tenant. Each caller names its tenant source:
   // the request (r.tenant), the held tail (held->tenant) or the slot point (point.tenant).
   crucible::ConversationPolicy Policy(const crucible::StateTenant& tenant) const {
@@ -179,9 +183,10 @@ class BatchPrefixCacheT {
   static crucible::SharedSave Share(SequenceState& sequence, const crucible::ConversationResume& state, size_t bytes,
                                     const SaveBase& base) {
     const size_t rows = ConversationStateIO::Settled(state);
-    const size_t shared = ConversationStateIO::SharedBytes(sequence, rows, base);
+    std::vector<const void*> owners;
+    const size_t shared = ConversationStateIO::SharedBytes(sequence, rows, base, &owners);
     if (!shared || shared >= bytes) return {};
-    return {bytes - shared, ConversationStateIO::SharedOwners(sequence, rows, base)};
+    return {bytes - shared, std::move(owners)};
   }
   // The bytes that the save shares instead of a copy (the serve log's shared_bytes).
   static size_t SharedOf(const crucible::SharedSave& share, size_t bytes) {
@@ -244,7 +249,8 @@ class BatchPrefixCacheT {
   // The length that Restore would give this request, with no change to the cache (as Lookup).
   size_t Peek(const crucible::ServeRequest& r) const {
     if (r.cache_control != "auto" || r.ids.size() < 2) return 0;
-    const auto key = Key(r, r.ids);
+    std::vector<int> storage;
+    const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
     if (session_replay_)
       if (const size_t tail = cache_.PeekTail(key, Policy(r.tenant))) return tail;
     return cache_.PeekFind(key, Policy(r.tenant), size_t(r.cache_prefix_tokens), crucible::BatchRestoreLimit(r), rows_);
@@ -254,8 +260,8 @@ class BatchPrefixCacheT {
   }
   size_t DiskPeek(const crucible::ServeRequest& r) {
     if (!disk_ || r.cache_control != "auto" || r.ids.size() < 2) return 0;
-    const auto key = Key(r, r.ids);
-    return disk_->Peek(Query(r, key));
+    std::vector<int> storage;
+    return disk_->Peek(Query(r, crucible::BatchPromptKey(r, r.ids.size(), storage)));
   }
   // The stage reason when the disk refused a read-ahead point (MakeRoom "spill"): a non-fault budget word of the
   // checker where one fits.
@@ -265,20 +271,23 @@ class BatchPrefixCacheT {
     if (spill == "daily") return "daily";
     return "spill";
   }
-  // An open of `key` that did not restore its read-ahead point from disk (`restored`: what it restored). Counts only.
-  crucible::BatchRestore MissedReadAhead(std::span<const int> key, size_t restored) {
+  // An open of `(key, tenant)` that did not restore its read-ahead point from disk (`restored`: what it restored). Counts only.
+  crucible::BatchRestore MissedReadAhead(std::span<const int> key, const crucible::StateTenant& tenant,
+                                         size_t restored) {
     if (!disk_) return 0;
-    if (const auto [tag, tokens] = read_queue_.Missed(key); tag)
+    if (const auto [tag, tokens] = read_queue_.Missed(key, tenant); tag)
       std::fprintf(stderr, "state_disk read_ahead_miss tag=%llu tokens=%zu restored=%zu\n",
                    static_cast<unsigned long long>(tag), tokens, restored);
     return 0;
   }
   // MEDIUM-5 (BatchDiskTier::SpillDirect): the host cache refused this slot state, so it goes straight to
   // disk when the disk tier is on and host memory above the reserve holds its new bytes. Else it is lost, as before.
+  // `record`: the lost record of the refused save (BatchConversationCache::NoteRefused).
   // `lazy`: the bytes of the snapshot that `save` leaves on the device (0: all of it is copied to the host).
   template<class Save>
   bool Direct(int slot, std::span<const int> key, const crucible::ConversationPolicy& policy, size_t tokens,
-              bool guarded, size_t bytes, const crucible::SharedSave& share, Save save, size_t lazy = 0) {
+              bool guarded, size_t bytes, const crucible::SharedSave& share, uint64_t record, Save save,
+              size_t lazy = 0) {
     if (!disk_) return false;
     const size_t host = lazy ? bytes - lazy : share.host_bytes ? share.host_bytes : bytes;
     // Shadow mode (CRUCIBLE_LAZY_SHADOW) keeps an eager host copy of the lazy rows too: the room check counts it.
@@ -287,7 +296,7 @@ class BatchPrefixCacheT {
     // the room is MemAvailable above the floor and the direct margin (DirectRoom), no budget cap.
     const auto result = disk_->SpillDirect(key, policy, guarded, refused, bytes, need, cache_.DirectRoom(HostAvailable()), save,
                                        lazy ? host : 0);
-    cache_.NoteSpill(key, policy, result);  // the miss ledger: the record of the refused save learns the disk's answer
+    cache_.NoteSpill(key, policy, result, record);  // the miss ledger: the record of the refused save learns the disk's answer
     if (result.empty()) return false;
     // Numbers and fixed words only (the key and the tenant never go to a log line).
     std::fprintf(stderr, "state_disk direct slot=%d tokens=%zu bytes=%zu need=%zu result=%s reason=%s lazy=%zu host=%zu\n",
@@ -305,7 +314,9 @@ class BatchPrefixCacheT {
   // Whether Resume would restore a host tail instead of the slot's tail (FindTail and HostTailFirst, with no change
   // to the cache): then the open drops the slot's points, and the Frontier points go to the host first.
   bool ResumeHost(const crucible::ServeRequest& r, crucible::BatchResident resident) const {
-    const auto [length, replay] = cache_.PeekTailState(Key(r, r.ids), Policy(r.tenant));
+    std::vector<int> storage;
+    const auto [length, replay] =
+        cache_.PeekTailState(crucible::BatchPromptKey(r, r.ids.size(), storage), Policy(r.tenant));
     return length && crucible::HostTailFirst(length, replay, resident);
   }
   // HIGH-2: the open resumes from the slot's own Frontier point. The slot's tail is the output that the prompt left
@@ -351,7 +362,7 @@ class BatchPrefixCacheT {
   // batch_prefix_restore.h: what an open restores, from the host, the disk, a PD peer or another slot
   crucible::BatchRestore Restore(const crucible::ServeRequest& r,
                                  const std::shared_ptr<crucible::pd::Ready>& item = {});
-  crucible::BatchRestore Lookup(const crucible::ServeRequest& r, const std::vector<int>& key,
+  crucible::BatchRestore Lookup(const crucible::ServeRequest& r, std::span<const int> key,
                                 std::shared_ptr<const Entry>& entry);
   crucible::BatchRestore Resume(const crucible::ServeRequest& r, crucible::BatchResident resident);
   crucible::BatchRestore FrontierCopy(const crucible::ServeRequest& r, int from, int index,
@@ -391,6 +402,11 @@ class BatchPrefixCacheT {
   const size_t cut_bytes_;  // x4-tail: the cut buffer, 0 without joins
   const crucible::pd::Options pd_;
   const crucible::pd::Reserve pd_reserve_;
+  // The zeroed pair and its owners. They free it also when the constructor throws, and after the tiers below end.
+  struct FreeDevice { void operator()(float* buffer) const noexcept { HIP_OK_CLEANUP(hipFree(buffer)); } };
+  const std::unique_ptr<float, FreeDevice> stk_memory_, carry_memory_;
+  float* const stk_;
+  float* const carry_;
   std::vector<std::unique_ptr<SlotCheckpointIO::Buffer>> buffers_;
   std::unique_ptr<SlotCheckpointIO::Buffer> cut_;
   std::array<std::optional<Held>, kMaxStreams> held_;
@@ -409,8 +425,6 @@ class BatchPrefixCacheT {
   crucible::DurableMemo<crucible::StateTenant> durable_;  // the miss ledger's disk probes (hooks.durable)
   double drained_ = -1;   // the miss ledger: seconds that releases waited for the writer since the last open (hooks.drained)
   const int rows_;
-  float* const stk_;
-  float* const carry_;
   // Per-tier counters: Lookup counts the host and disk tiers, BatchSession the slot tier (slot_served).
   crucible::BatchCacheCounters counters_;
 };

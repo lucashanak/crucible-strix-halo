@@ -1,7 +1,7 @@
 {
   "spec": "toolLoopRetry.qnt",
   "quint": "0.33.1",
-  "syncCommit": "dd54c8d7a65133dd22aead6de623f836ce8fd116",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
   "invariants": [
     "leaseBalance",
     "noLeak",
@@ -166,7 +166,7 @@
     },
     {
       "name": "mutant-ignore-buffer",
-      "mirrors": "chat/tools/stream.rs:127 ignores the buffer list",
+      "mirrors": "chat/tools/stream.rs:128 ignores the buffer list",
       "replace": [
         {
           "from": "val live = s.mode == \"eager\"",
@@ -179,7 +179,7 @@
     },
     {
       "name": "mutant-no-close-delta",
-      "mirrors": "chat/tools/stream.rs:140 loses the complete call",
+      "mirrors": "chat/tools/stream.rs:141 loses the complete call",
       "replace": [
         {
           "from": "Set(\"buffered\", \"eager\").contains(s.mode)",
@@ -192,7 +192,7 @@
     },
     {
       "name": "mutant-guard-eager",
-      "mirrors": "response.rs:564 omits the call_parts increment",
+      "mirrors": "response.rs:571 omits the call_parts increment",
       "replace": [
         {
           "from": "guardActive and not(s.exposed)",
@@ -205,7 +205,7 @@
     },
     {
       "name": "mutant-guard-off",
-      "mirrors": "service.rs:606 ignores the guard switch",
+      "mirrors": "service.rs:712 ignores the guard switch",
       "replace": [
         {
           "from": "s.guard != \"off\" and s.guard != \"exact\"",
@@ -218,7 +218,7 @@
     },
     {
       "name": "mutant-guard-exact",
-      "mirrors": "service.rs:606 ignores exact mode",
+      "mirrors": "service.rs:712 ignores exact mode",
       "replace": [
         {
           "from": "s.guard != \"off\" and s.guard != \"exact\"",
@@ -348,7 +348,7 @@
     },
     {
       "name": "mutant-retry-again",
-      "mirrors": "handler.rs:1156-1161 calls retry_tool_call again after a failed probe",
+      "mirrors": "handler.rs:1177-1182 calls retry_tool_call again after a failed probe",
       "replace": [
         {
           "from": "phase: \"send\", second: reason",

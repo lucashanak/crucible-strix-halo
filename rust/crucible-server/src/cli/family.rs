@@ -185,7 +185,7 @@ pub enum PrefixAdmissionKind {
     GlmGrid,
     /// NemoChonk: share only explicit system/tools boundaries when host cache > 0.
     HostBoundaryOnly,
-    /// Paged QSA (Qwen4 MoE, Qwen4 dense, Flash-Next): 64-token grid, 256-token floor, disabled under exact mode.
+    /// Paged 64-token grid, 256-token floor, disabled under exact mode.
     PagedQsa,
 }
 
@@ -195,9 +195,9 @@ pub enum PackedRowCapPolicy {
     Standard,
     /// One anchor and up to seven DFly2-LC proposals per slot.
     Dfly,
-    /// Qwen4 MoE and Qwen4 dense scale packed pass rows linearly (`decoders * 4`, clamped to 16..=32).
+    /// Qwen4 MoE and Qwen4 dense use 8 rows at C=1..2, 24 at C=3, and `decoders * 4` clamped to 16..=32 from C=4.
     Qwen4Linear4x,
-    /// Flash-Next at `AR_DECODERS` decoders reaches full `PACKED_ROWS`.
+    /// Flash-Next widens to `DEFAULT_PACKED_ROWS` (16) at C=2..3 and reaches full `PACKED_ROWS` (32) at `AR_DECODERS`.
     FlashNextArFull,
 }
 
@@ -243,6 +243,8 @@ pub struct SchedFamilyPolicy {
     pub think_end_closes_tool: bool,
     /// Require the engine's `engram_token_map` handshake after `ready`.
     pub requires_engram_map: bool,
+    /// The plugin reports draft totals and emits a verified prefix per speculative step.
+    pub tally_accepted_prefix: bool,
     /// Validate NemoChonk Nano fixed ready layout invariants.
     pub validates_nano_ready_layout: bool,
     /// Trust engine-reported decode row counts on speculative verify passes.
@@ -278,7 +280,7 @@ pub enum StartupSetup {
 /// Per-family facts that `cli::run` needs to check the options of a start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartupPolicy {
-    /// `--trunk`, `--draft-overlay` and `--draft-overlay-sha256` apply.
+    /// `--trunk` applies.
     pub accepts_trunk_options: bool,
     /// `--hy4-engram` and `--hy4-view` apply to a K4-MC pack.
     pub accepts_pack_options: bool,
@@ -330,9 +332,12 @@ pub struct FamilyCapabilities {
     pub dflash_batch_only: bool,
     pub dflash_tree_max_streams: i64,
     pub supports_lora: bool,
+    pub supports_draft_overlay: bool,
     pub supports_ablate: bool,
     pub supports_startup_moe_override: bool,
     pub supports_kv_cache_quant: bool,
+    /// False when the plugin refuses `top_logprobs` in a request (UnsupportedFields in its backend header).
+    pub supports_logprobs: bool,
     pub supports_serial: bool,
     pub serial_sends_mtp_prefix: bool,
     pub supports_state_dir: bool,
@@ -381,9 +386,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: true,
         dflash_tree_max_streams: 8,
         supports_lora: false,
+        supports_draft_overlay: true,
         supports_ablate: true,
         supports_startup_moe_override: false,
         supports_kv_cache_quant: false,
+        supports_logprobs: true,
         supports_serial: false,
         serial_sends_mtp_prefix: false,
         supports_state_dir: true,
@@ -425,9 +432,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: false,
+        supports_draft_overlay: true,
         supports_ablate: false,
         supports_startup_moe_override: false,
         supports_kv_cache_quant: false,
+        supports_logprobs: true,
         supports_serial: true,
         serial_sends_mtp_prefix: false,
         supports_state_dir: true,
@@ -469,9 +478,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: false,
+        supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
         supports_kv_cache_quant: false,
+        supports_logprobs: false,
         supports_serial: true,
         serial_sends_mtp_prefix: false,
         supports_state_dir: true,
@@ -502,28 +513,29 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         engine_binary: formats::INKLING2_ENGINE_NAME,
         default_model_name: Some(formats::INKLING2_MODEL_NAME),
         catalog_alias: Some("inkling2"),
-        kv_pool: KvPoolKind::None,
-        // Snapshots of whole turns (engine/model/inkling2/prefix_cache.h).
+        kv_pool: KvPoolKind::AlwaysPaged,
         supports_conversation_cache: true,
         has_cache_at_zero: false,
-        host_reserve_without_cache: false,
+        host_reserve_without_cache: true,
         accepts_admission_reserve_mib: false,
         budget_reclaim_gib: 4,
-        step_down: StepDownOrder::None,
+        step_down: StepDownOrder::CacheFirst,
         supports_dflash: true,
         dflash_batch_only: true,
         dflash_tree_max_streams: 1,
         supports_lora: false,
+        supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
         supports_kv_cache_quant: false,
+        supports_logprobs: false,
         supports_serial: true,
         serial_sends_mtp_prefix: false,
-        supports_state_dir: false,
+        supports_state_dir: true,
         has_ple_table: false,
         auto_ple_host: false,
         prefix_vision_fault_with_family: false,
-        always_inject_host_reserve_with_cache: false,
+        always_inject_host_reserve_with_cache: true,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -547,27 +559,29 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         engine_binary: formats::MUSE_GLIMMER_ENGINE_NAME,
         default_model_name: Some(formats::MUSE_GLIMMER_MODEL_NAME),
         catalog_alias: Some("muse-glimmer"),
-        kv_pool: KvPoolKind::None,
+        kv_pool: KvPoolKind::AlwaysPaged,
         supports_conversation_cache: true,
         has_cache_at_zero: false,
-        host_reserve_without_cache: false,
+        host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
         budget_reclaim_gib: 4,
-        step_down: StepDownOrder::None,
+        step_down: StepDownOrder::CacheFirst,
         supports_dflash: true,
         dflash_batch_only: true,
         dflash_tree_max_streams: 8,
         supports_lora: false,
+        supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
         supports_kv_cache_quant: false,
+        supports_logprobs: false,
         supports_serial: true,
         serial_sends_mtp_prefix: false,
-        supports_state_dir: false,
+        supports_state_dir: true,
         has_ple_table: false,
         auto_ple_host: false,
         prefix_vision_fault_with_family: false,
-        always_inject_host_reserve_with_cache: false,
+        always_inject_host_reserve_with_cache: true,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -602,9 +616,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: false,
+        supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
         supports_kv_cache_quant: false,
+        supports_logprobs: true,
         supports_serial: false,
         serial_sends_mtp_prefix: false,
         supports_state_dir: true,
@@ -646,9 +662,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: false,
+        supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
         supports_kv_cache_quant: false,
+        supports_logprobs: true,
         supports_serial: false,
         serial_sends_mtp_prefix: false,
         supports_state_dir: false,
@@ -690,9 +708,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: false,
+        supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
         supports_kv_cache_quant: false,
+        supports_logprobs: true,
         supports_serial: true,
         serial_sends_mtp_prefix: true,
         supports_state_dir: true,
@@ -734,9 +754,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: true,
+        supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
         supports_kv_cache_quant: true,
+        supports_logprobs: true,
         supports_serial: true,
         serial_sends_mtp_prefix: true,
         supports_state_dir: true,
@@ -778,9 +800,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: true,
+        supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
         supports_kv_cache_quant: true,
+        supports_logprobs: true,
         supports_serial: true,
         serial_sends_mtp_prefix: true,
         supports_state_dir: true,
@@ -827,9 +851,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
         supports_lora: false,
+        supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
         supports_kv_cache_quant: false,
+        supports_logprobs: true,
         supports_serial: true,
         serial_sends_mtp_prefix: true,
         supports_state_dir: false,
@@ -925,6 +951,24 @@ impl FamilyId {
         })
     }
 
+    /// A paged batch has a bounded GPU step, not a bounded number of requests.
+    /// The loop adapter and split contexts select the static QSA backend.
+    pub(super) fn paged_step_width(self, loop_adapter: bool, short: i64, tree: bool) -> Option<i64> {
+        match self.caps().kv_pool {
+            KvPoolKind::None => return None,
+            KvPoolKind::QsaPaged if loop_adapter || short != 0 => return None,
+            _ => {}
+        }
+        Some(match self {
+            Self::NemoChonk | Self::Inkling | Self::MuseGlimmer if tree => self.caps().dflash_tree_max_streams,
+            Self::Inkling | Self::MuseGlimmer => super::memory_fit::MAX_BF16_LANES,
+            Self::DeepseekV41 | Self::Glm => 8,
+            Self::NemoChonk => super::nemochonk::MAX_STREAMS,
+            Self::Hy4Flash => super::memory_fit::hy4flash::MAX_SLOTS as i64,
+            _ => 16, // QSA: kMaxStreams in engine/gfx1151/limits.h
+        })
+    }
+
     /// Return the start facts of this family.
     pub const fn startup_policy(self) -> StartupPolicy {
         let base =
@@ -990,6 +1034,7 @@ impl FamilyId {
             tool_start_closes_thinking: false,
             think_end_closes_tool: false,
             requires_engram_map: false,
+            tally_accepted_prefix: false,
             validates_nano_ready_layout: false,
             uses_reported_decode_rows: false,
             single_pass_interleave_cap: None,
@@ -1025,6 +1070,7 @@ impl FamilyId {
                 supports_think_moe_override: true,
                 tool_start_closes_thinking: true,
                 requires_engram_map: true,
+                tally_accepted_prefix: true,
                 default_prefill: DefaultPrefill::ContextCap(4096),
                 ..base
             },
@@ -1036,11 +1082,13 @@ impl FamilyId {
             },
             Self::Inkling => SchedFamilyPolicy {
                 supports_think_moe_override: true,
+                prefix_admission: PrefixAdmissionKind::PagedQsa,
                 default_prefill: DefaultPrefill::RoutedFastOrExact,
                 ..base
             },
             Self::MuseGlimmer => SchedFamilyPolicy {
                 forwards_zero_conversation_cache: true,
+                prefix_admission: PrefixAdmissionKind::PagedQsa,
                 default_prefill: DefaultPrefill::ReportedFastOrExact,
                 ..base
             },
@@ -1093,8 +1141,8 @@ impl FamilyId {
             Self::NemoChonk => UmaPolicy { checks_startup_layout: false, ..base },
             Self::DeepseekV41 => UmaPolicy { sizing: UmaSizing::DeepseekV41, ..base },
             Self::Glm => UmaPolicy { sizing: UmaSizing::Glm, ..base },
-            Self::Inkling => UmaPolicy { sizing: UmaSizing::Inkling, has_kv_segment_floor: false, ..base },
-            Self::MuseGlimmer => UmaPolicy { sizing: UmaSizing::MuseGlimmer, has_kv_segment_floor: false, ..base },
+            Self::Inkling => UmaPolicy { sizing: UmaSizing::Inkling, ..base },
+            Self::MuseGlimmer => UmaPolicy { sizing: UmaSizing::MuseGlimmer, ..base },
             Self::Hy4Flash => UmaPolicy { sizing: UmaSizing::Hy4Flash, ..base },
             Self::Hy4 => UmaPolicy {
                 recommends_layout: false,
@@ -1158,6 +1206,10 @@ impl FamilyId {
         }
     }
 
+    pub const fn supports_dflash_adaptive(self) -> bool {
+        matches!(self, Self::MuseGlimmer)
+    }
+
     /// True for Qwen4 MoE and Qwen4 dense checkpoints.
     pub const fn is_qwen4(self) -> bool {
         matches!(self, Self::Qwen4Moe | Self::Qwen4Dense)
@@ -1211,7 +1263,7 @@ pub const GLM_BUDGET_RECLAIM_GIB: u64 = FamilyId::Glm.caps().budget_reclaim_gib;
 /// Detect the model family of `checkpoint` by parsing `config.json` (or K4-MC `config.k8.json`) once.
 ///
 /// Exact precedence order:
-/// 1. `NemoChonk` (`params.json`)
+/// 1. `NemoChonk` (`params.json` of Nano, or `config.json` of Flash)
 /// 2. `DeepseekV41`
 /// 3. `Glm`
 /// 4. `Inkling`
@@ -1223,14 +1275,21 @@ pub const GLM_BUDGET_RECLAIM_GIB: u64 = FamilyId::Glm.caps().budget_reclaim_gib;
 /// 10. `FlashNext`
 /// 11. `Unknown`
 pub fn detect_family(checkpoint: &Path) -> FamilyId {
-    if super::nemochonk::is_nano(checkpoint) {
+    if super::nemochonk::is_nemochonk(checkpoint) {
         return FamilyId::NemoChonk;
     }
     let cfg_path = formats::config_path(checkpoint, None);
-    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+    let Ok(raw) = crucible_chat::fs_bounded::read_regular_utf8_bounded(
+        &cfg_path,
+        crucible_chat::fs_bounded::MAX_CONFIG_BYTES,
+    ) else {
         return FamilyId::Unknown;
     };
-    let Ok(Value::Dict(config)) = pyjson::loads(&raw) else {
+    let Ok(Value::Dict(config)) = pyjson::loads_with_limits(
+        &raw,
+        pyjson::LoadOptions::default(),
+        crucible_chat::fs_bounded::CONFIG_JSON_LIMITS,
+    ) else {
         return FamilyId::Unknown;
     };
     let model_type = config.get("model_type").and_then(Value::as_str);
@@ -1361,7 +1420,7 @@ mod tests {
             assert_eq!(policy.sizing == UmaSizing::MuseGlimmer, id == MuseGlimmer, "{id:?}");
             assert_eq!(policy.recommends_layout, id != Hy4, "{id:?}");
             assert_eq!(policy.checks_startup_layout, !matches!(id, Hy4 | NemoChonk), "{id:?}");
-            assert_eq!(policy.has_kv_segment_floor, !matches!(id, Inkling | MuseGlimmer | Hy4), "{id:?}");
+            assert_eq!(policy.has_kv_segment_floor, id != Hy4, "{id:?}");
             let screened = id.caps().kv_pool == KvPoolKind::QsaPaged && id != Qwen4Dense;
             let hidden = screened.then_some(if id.is_qwen4() { 2048 } else { 2560 });
             assert_eq!(policy.qsa_head_screen_hidden, hidden, "{id:?}");

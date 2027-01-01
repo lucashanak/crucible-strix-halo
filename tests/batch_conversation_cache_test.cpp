@@ -1426,6 +1426,68 @@ static void SharedFloorTies() {
   }
 }
 
+// An image key differs from the snapshot tokens. Both must survive the request and read-ahead refusal.
+static void EvictionOwnership() {
+  for (bool image : {true, false}) {
+    Cache c(1, 1);
+    const auto tokens = Tokens(1, 521);
+    auto ids = tokens;
+    if (image) ids[17] = -1000;
+    const auto expected = std::vector<int>(ids.begin(), ids.begin() + 512);
+    const std::span<const int> raw = image ? std::span<const int>(tokens) : std::span<const int>(ids);
+    assert(c.cache.Capture(ids, c.policy, {512, CacheRetention::Session}, 64, uint64_t(9) << 30, [&] {
+      auto snapshot = std::make_shared<Snapshot>();
+      snapshot->hist.assign(raw.begin(), raw.begin() + 512);
+      snapshot->resume = BatchFrontierResume(512, 520);
+      return snapshot;
+    }, raw));
+    std::fill(ids.begin(), ids.end(), 0);
+    const int* stored = nullptr;
+    c.cache.ForEachEntry([&](std::span<const int> key, const auto&, const auto& entry, bool) {
+      assert(std::ranges::equal(key, expected));
+      stored = key.data();
+      assert((stored == entry->snapshot->hist.data()) == !image);
+    });
+    size_t calls = 0;
+    c.cache.SetSpill([&](std::span<const int> key, const auto&, const auto& entry, int, uint64_t) {
+      ++calls;
+      assert(key.data() == stored && std::ranges::equal(key, expected));
+      assert(std::equal(entry->snapshot->hist.begin(), entry->snapshot->hist.end(), tokens.begin()));
+      return false;
+    });
+    for (bool on_disk : {false, true}) {
+      const bool made_room = c.cache.MakeRoom(64, uint64_t(9) << 30, [](auto, const auto&) { return true; },
+          [&](auto key, const auto&, size_t bytes, bool spilled) {
+            assert(!spilled && bytes == 64 && key.data() == stored);
+            return on_disk;
+          });
+      assert(made_room == on_disk);
+    }
+    assert(calls == 2 && c.cache.LostRecords() == 0);
+  }
+}
+
+// Resume the fingerprint after the last compared grid block, including a partial or capped last block.
+static void SavedFingerprint() {
+  for (size_t length : {size_t(256), size_t(1048), size_t(524320)}) {
+    Cache c(1, 1, true);
+    auto key = Tokens(1, length + 1);
+    auto other = key;
+    other[length - 1]++;
+    c.cache.NoteStop(std::span<const int>(other).first(length), c.policy, length, 11, false);
+    assert(c.Capture(key, length, CacheRetention::Session));
+    c.cache.ForEachEntry([&](auto, const auto&, const auto& entry, bool) {
+      assert(entry->grid.size() == std::min<size_t>(2048, length / 256));
+    });
+    assert(c.Capture(Tokens(88, 25), 24, CacheRetention::Session));
+    assert(c.cache.LostRecords() == 2);
+    assert(c.cache.LedgerOf(key, c.policy).lost.shared == length);
+    c.cache.NoteStop(std::span<const int>(key).first(length), c.policy, length, 12, false);
+    assert(c.cache.LostRecords() == 2);  // A full recomputation must replace the same record.
+    assert(c.cache.LineageOf(key, c.policy) == 12);
+  }
+}
+
 // Review L4: a state larger than 64 Ki tokens is named too (the record keeps a fingerprint, never the key). The shared
 // length of a lost state is the whole length when the keys are equal, else the last grid point that matched.
 static void LostFingerprint() {
@@ -1443,6 +1505,66 @@ static void LostFingerprint() {
   const auto near = c.cache.Diagnose(forked, c.policy, 69999, 70000, 8, false);
   assert(std::string_view(near.miss) == "evicted" && near.shared == 39936);
   assert(std::string_view(near.outcome) == "prompt_differs");
+}
+
+// Random keys that share long starts: each search for the nearest state gives what a compare of every token gives, for
+// the states in the cache and for the lost ones (whole grid blocks, or the whole key).
+static void NearestStatesMatchFullCompare() {
+  constexpr size_t kGrid = 256;
+  const auto common = [](const std::vector<int>& a, const std::vector<int>& b) {
+    size_t i = 0;
+    while (i < std::min(a.size(), b.size()) && a[i] == b[i]) ++i;
+    return i;
+  };
+  for (uint32_t seed = 1; seed <= 12; ++seed) {
+    std::mt19937 rng(seed);
+    Cache c(2, 6);
+    std::vector<std::vector<int>> keys = {Tokens(1, 1200)}, saved;
+    const auto next_key = [&] {
+      auto key = keys[rng() % keys.size()];
+      const size_t keep = rng() % 3 ? (rng() % (key.size() / kGrid + 1)) * kGrid : rng() % (key.size() + 1);
+      key.resize(keep);
+      const size_t size = std::max<size_t>(16, rng() % 4 ? keep + rng() % 700 : 800);  // often the same length
+      while (key.size() < size) key.push_back(int(rng() % 5));
+      return key;
+    };
+    for (int step = 0; step < 150; ++step) {
+      auto key = next_key();
+      if (keys.size() < 40) keys.push_back(key);
+      const size_t length = key.size() / 8 * 8;
+      if (rng() % 2) {
+        key.push_back(9);
+        if (c.Capture(key, length, rng() % 4 ? CacheRetention::Session : CacheRetention::Shared))
+          saved.push_back({key.begin(), key.begin() + length});
+      } else if (key.size() >= 16 && c.Tail(key, key.size())) {
+        saved.push_back(key);
+      }
+      const auto prompt = next_key();
+      std::vector<std::vector<int>> live;
+      c.cache.ForEachEntry([&](std::span<const int> ids, const ConversationPolicy&, const auto&, bool) {
+        live.emplace_back(ids.begin(), ids.end());
+      });
+      size_t host = 0;
+      for (const auto& ids : live) host = std::max(host, common(ids, prompt));
+      const auto tiers = c.cache.LedgerOf(prompt, c.policy);
+      assert(tiers.host.shared == host);
+      const auto near = c.cache.FindLongestPrefix(prompt, c.policy, 16);
+      assert((near ? common(near->hist, prompt) : 0) == (host >= 16 ? host : 0));
+      // A lost state is one that was saved and is not in the cache. The 64 newest records stay, so a longer match of the
+      // model is possible only for an older one.
+      size_t lost = 0;
+      for (const auto& ids : saved) {
+        if (std::find(live.begin(), live.end(), ids) != live.end()) continue;
+        const size_t shared = common(ids, prompt);
+        lost = std::max(lost, shared == ids.size() ? shared : shared / kGrid * kGrid);
+      }
+      const auto seen = c.cache.Diagnose(prompt, c.policy, 0, prompt.size(), 8, true);
+      assert(tiers.lost.shared <= lost && seen.shared == std::max(host, tiers.lost.shared));
+      bool held = false;
+      for (const auto& ids : live) held |= ids == prompt;
+      if (!held) assert(!c.cache.Proven(prompt, c.policy) && !c.cache.HoldsTail(prompt, c.policy, 0));
+    }
+  }
 }
 
 // Review L9: only a save that the host had room to keep but did not take is a loss. A refused state of the whole prompt
@@ -1626,7 +1748,32 @@ static void SameTurnSharedFrontier() {
   assert(roomy.Hit(ids) == 8);
 }
 
+// Security review M-3: the age of a lost record comes from a file. An infinite age or a NaN is not an age: the list ends
+// there, so no time of the cache becomes infinite.
+static void LedgerAgeIsFinite() {
+  const auto ids = Tokens(1, 40);
+  Cache source;
+  source.cache.NoteStop(ids, source.policy, ids.size(), 1, true);
+  const auto bytes = source.cache.LedgerBytes();
+  // The magic (8 bytes), two counts (u64, u32), then of the first record: three bytes and three u64 before the age.
+  const size_t at = 8 + 12 + 3 + 24;
+  assert(bytes.size() > at + sizeof(double));
+  const auto records = [&](double age) {
+    auto copy = bytes;
+    std::memcpy(copy.data() + at, &age, sizeof age);
+    Cache cache;
+    const size_t read = cache.cache.LoadLedgerBytes(copy, false);
+    assert(cache.cache.LostRecords() == read);
+    return read;
+  };
+  assert(records(0) == 1 && records(3600.5) == 1 && records(std::numeric_limits<double>::max()) == 1);
+  assert(records(-1) == 0 && records(-std::numeric_limits<double>::infinity()) == 0);
+  assert(records(std::numeric_limits<double>::infinity()) == 0);
+  assert(records(std::numeric_limits<double>::quiet_NaN()) == 0);
+}
+
 int main() {
+  LedgerAgeIsFinite();
   TightRestoreBudget();
   SameTurnSharedFrontier();
   AdvanceFrontierAtHostReserve();
@@ -1637,7 +1784,10 @@ int main() {
   LocalTenantUnchanged();
   Diagnosis();
   LatestRefusal();
+  EvictionOwnership();
+  SavedFingerprint();
   LostFingerprint();
+  NearestStatesMatchFullCompare();
   RefusalWords();
   NewestBound();
   SharedPrefixFloor();
@@ -1852,18 +2002,18 @@ int main() {
     cache.SetQueued([&] { return queued; });
     assert(cache.Capture(ids, policy, {16, CacheRetention::Session}, 64, memory, [&] { return snapshot(16); }));
     staged = 64;
-    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
-    assert(!cache.MakeRoom(65, memory, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(65, memory, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
     // Writer queue exceeding budget must not bypass budget enforcement for a normal read.
     staged = 0;
     queued = 256;
-    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
     queued = 0;
     // Also verify UINT64_MAX available does not wrap unsigned addition in refusal classification.
-    assert(!cache.MakeRoom(96, UINT64_MAX, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(96, UINT64_MAX, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
 
     // Shared frontier (100 B) + evictable Session tail (200 B) under budget=400 B (room=300 B).

@@ -3,17 +3,40 @@
 The engine license is Apache-2.0 ([LICENSE](../LICENSE), [NOTICE](../NOTICE)).
 Dependency licenses and model licenses remain separate.
 This inventory is not legal advice or a complete source-origin audit.
+See [docs/README.md](README.md) for the full documentation index and [BUILD.md](BUILD.md) for build details.
+
+## Vendored libraries
+
+This repository vendors one third-party C++ library under `third_party/` (see [third_party/README.md](../third_party/README.md) and [NOTICE](../NOTICE)):
+
+| Component | Version and location | Use | Principal license |
+|---|---|---|---|
+| XGrammar | v0.2.9 (commit `8f9a1279`), `third_party/xgrammar/` | Structured output grammars and token masks | Apache-2.0 (`third_party/xgrammar/LICENSE`, `third_party/xgrammar/NOTICE`) |
+| PicoJSON (bundled in XGrammar) | `third_party/xgrammar/3rdparty/picojson/picojson.h` | JSON parsing inside XGrammar | BSD-2-Clause |
+| DLPack (bundled in XGrammar) | `third_party/xgrammar/3rdparty/dlpack/` | Tensor header definitions for XGrammar | Apache-2.0 (`third_party/xgrammar/3rdparty/dlpack/LICENSE`) |
+
+All files under `third_party/xgrammar/` match upstream commit `8f9a1279fdbed47739bd75b4099d1d059a1ce3e0` byte for byte.
+The build applies [local patches](../third_party/README.md#local-patches-logging-and-updates) to copies of `cpp/json_schema_converter.cc`, `cpp/grammar_matcher.cc`, `cpp/grammar_functor.cc`, `cpp/compiled_grammar.cc`, `cpp/grammar_parser.cc`, `cpp/grammar_compiler.cc`, `cpp/tokenizer_info.cc`, `cpp/structural_tag.cc`, and `cpp/grammar_printer.cc`.
+Patches `0003` through `0006` backport and adapt upstream `mlc-ai/xgrammar` PRs `#1084`, `#1196`, `#1199`, and `#1231` (Apache-2.0).
+Patches `0007` through `0012` backport and adapt these upstream `mlc-ai/xgrammar` changes (Apache-2.0):
+
+| Patch | Upstream PR | Commits |
+|---|---|---|
+| `0007` | [`#1091`](https://github.com/mlc-ai/xgrammar/pull/1091) | `57aff571a1a0fc32a9374d89062630e153ffd0cb` |
+| `0008` | [`#1136`](https://github.com/mlc-ai/xgrammar/pull/1136); `SerializeConfiguration` is also in [`#1084`](https://github.com/mlc-ai/xgrammar/pull/1084) | `0d77f8293ae6506939f81df4e06bdd683a01f025`, `3162db38f23b3d3b463f6ea7a6372895b8423723` (`SerializeConfiguration`) |
+| `0009` | [`#1006`](https://github.com/mlc-ai/xgrammar/pull/1006) | `44bd13795e6209f5ef364034be4b487d5355451d`, merged as `1adf8ea699469f624be2a23887de11e5b919178e` |
+| `0010` | [`#1052`](https://github.com/mlc-ai/xgrammar/pull/1052) | `4cc82fa5de9df47c664bc2d58f260aadff85db20`, `3c80206a78edc9c88b42ca5b80e140f8d099f4fc` |
+| `0011` | [`#1069`](https://github.com/mlc-ai/xgrammar/pull/1069) | `1b1a44a63922c685881a8e2caf8775b9114d1b0a`, `466c8a214916c1def47d91ec5da09d9783f9d836`, merged as `d474cbc45c2f6c6212df50ee1b9bf259f9c29539` |
+| `0012` | [`#1108`](https://github.com/mlc-ai/xgrammar/pull/1108) | `fa88f9b02ec66998d5600ebe8dce1dd0f4f30109` |
 
 ## Reference implementation
 
-Crucible's EXL3 specification and CPU reference checks use ExLlamaV3 as a format reference.
-The verified upstream source is commit `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`.
+Crucible's EXL3 specification ([EXL3_FORMAT.md](EXL3_FORMAT.md)) and CPU reference checks use ExLlamaV3 as a format reference.
+The verified upstream sources are commit `d3739fd393337b1ff4d6c2a342b12f0c87a9592f` and tag `v1.7.6` (half-integer EXL3 and Hy4.1-flash / DFly2 architecture references).
 Its [license is MIT](https://github.com/turboderp-org/exllamav3/blob/d3739fd393337b1ff4d6c2a342b12f0c87a9592f/LICENSE).
 The optional tests extract selected upstream Python functions from a separate local clone.
 They do not download that clone during CPU CI.
 
-No separate vendored library tree was found in the inspected Crucible source.
-This does not establish that every implementation fragment is independently authored.
 Review source origins before distributing binaries.
 Preserve this upstream notice for any copied or substantially adapted ExLlamaV3 material. [NOTICE](../NOTICE) keeps it:
 
@@ -41,6 +64,33 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Clean-room ports, algorithmic references, and acknowledgements
+
+Crucible implements its C++/HIP kernels and Rust server under Apache-2.0.
+The following permissive open-source projects informed clean-room ports, kernel optimization techniques, mathematical references, or compatibility checks:
+
+| Upstream project | License | Areas informed in Crucible |
+|---|---|---|
+| [`gufo-org/gufo`](https://github.com/gufo-org/gufo) | MIT | `gfx1151` last-layer prefill pruning, HIP graph null-stream query, `permlanex16` bound-control fixes, 5 KiB stride padding, sampled/grammar head-support screening (`#2366`), persistent and sampled-threshold sparse indexers, and RDNA 3.5 WMMA/MALL optimization techniques (`#2426`, `#2429`, `optimize-kernel/tricks`) |
+| [`python-pillow/Pillow`](https://github.com/python-pillow/Pillow) and [`uploadcare/pillow-simd`](https://github.com/uploadcare/pillow-simd) | HPND / MIT-CMU | Clean-room Rust image decode, compositing, and fixed-point resampling parity in `rust/crucible-server/src/vision/pil/` and AVX2 resampling (`pillow-simd` PR `#163`) |
+| [`pnggroup/libpng`](https://github.com/pnggroup/libpng), [`image-rs/image-png`](https://github.com/image-rs/image-png), and [`connorskees/simd-png`](https://github.com/connorskees/simd-png) | PNG Reference Library License v2 / Apache-2.0 / MIT | SIMD PNG row-unfilter techniques in `rust/crucible-server/src/vision/pil/unfilter.rs` (`image-png` PR `#539`) |
+| [`z-lab/dflash`](https://github.com/z-lab/dflash) and [`sgl-project/sglang`](https://github.com/sgl-project/sglang) | MIT / Apache-2.0 | DFlash2 architecture references (`sglang/srt/models/dflash.py`), single-render cache-prefix computation (`#11688`), batched tokenization (`#28744`), and fused vision/norm kernel patterns (`#46159`) |
+| [`vllm-project/vllm`](https://github.com/vllm-project/vllm) | Apache-2.0 | Prefix-caching design, persistent/fused MoE and norm kernel patterns, and candidate-only sparse indexer scheduling (`#25999`, `#45428`, `#51925`, `#62518`, `#70485`) |
+| [`flashinfer-ai/flashinfer`](https://github.com/flashinfer-ai/flashinfer) | Apache-2.0 | Packed BF16 WMMA producer-to-consumer layout (`#5529`) |
+| [`kvcache-ai/Mooncake`](https://github.com/kvcache-ai/Mooncake) | Apache-2.0 | Pipelined batched SSD KV page reload design (`engine/runtime/kv_read_ahead.h`) |
+| [`Dao-AILab/flash-attention`](https://github.com/Dao-AILab/flash-attention) | BSD-3-Clause | Cooperative attention tiling patterns (`#1236`) |
+| [`triton-lang/triton`](https://github.com/triton-lang/triton) and [`modular/modular`](https://github.com/modular/modular) | MIT / Apache-2.0 with LLVM Exceptions | Persistent matmul scheduling and RDNA matmul supertiling patterns (`amd_rdna/matmul.mojo`) |
+| [`ROCm/rocm-systems`](https://github.com/ROCm/rocm-systems) and [`ROCm/rocm-libraries`](https://github.com/ROCm/rocm-libraries) | MIT / Apache-2.0 | `hipHostRegister` MMU-notifier `mlock` behavior, `HSA_SVM_FOR_PAGED_MEM=0` guard (`#18127`, `#16457`), and gfx1151 kernel scheduling observations (`#10891`) |
+| [`ARM-software/optimized-routines`](https://github.com/ARM-software/optimized-routines) | MIT OR Apache-2.0 with LLVM Exceptions | Precomputed table-lookup `exp` design in `engine/runtime/shortlist_draw.h` |
+| [`openai/tiktoken`](https://github.com/openai/tiktoken), [`huggingface/tokenizers`](https://github.com/huggingface/tokenizers), and [`huggingface/transformers`](https://github.com/huggingface/transformers) | MIT / Apache-2.0 | BPE vocabulary and parallel-segment encoding (`tiktoken` `#551`, `tokenizers` `#2022`), and `qwen2_vl` `smart_resize` rules |
+| [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) | MIT | Compatible `timings` draft-counter JSON fields and MIT reference DRY repetition penalty formula |
+| [`unslothai/unsloth`](https://github.com/unslothai/unsloth), [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`scientist42-lab/strix-halo-silicon-atlas`](https://github.com/scientist42-lab/strix-halo-silicon-atlas), [`jhinpan/ROCmKernelWiki`](https://github.com/jhinpan/ROCmKernelWiki), and [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) | Apache-2.0 / MIT / CC0-1.0 | RDNA 3.5 cache/MALL measurements, kernel microarchitecture notes, and packed MoE/indexer scheduling references |
+
+The offline MXFP4 converter uses two Apache-2.0 format references:
+
+- [vLLM: packed weights and block scales](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/vllm/model_executor/layers/quantization/mxfp4.py#L232-L301) ([license](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/LICENSE)).
+- [SGLang: compressed tensor names](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/python/sglang/srt/models/kimi_k3.py#L4402-L4415) ([license](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/LICENSE)).
+
 ## External build and Python dependencies
 
 These packages are installed separately, not copied into this repository.
@@ -52,7 +102,8 @@ Preserve their full notices when distributing an environment or a linked binary.
 | ROCm HIP | GPU headers and runtime | MIT; inspect the selected ROCm distribution |
 | LLVM/Clang | HIP compilation | Apache-2.0 with LLVM exceptions |
 | GNU compiler runtime | Host C++ build | GPL with applicable runtime exceptions |
-| Python | Tools and local HTTP frontend | Python Software Foundation License |
+| Rust and Cargo | Zero-Python HTTP server (`build/crucible`) and `pd-prefill` binaries | MIT or Apache-2.0 (see `rust/Cargo.lock` for crate licenses) |
+| Python | CLI tools, offline references, and test suites | Python Software Foundation License |
 | NumPy | CPU numerical references | BSD-3-Clause, plus bundled notices |
 | PyTorch CPU | Optional synthetic codec checks and oracle | BSD-3-Clause, plus bundled notices |
 | safetensors | Python oracle weight access | Apache-2.0 |
@@ -66,7 +117,9 @@ Preserve their full notices when distributing an environment or a linked binary.
 Direct Python package metadata was checked in the release test environment on 2026-10-03.
 NumPy's wheel also declares 0BSD, MIT, Zlib, and CC0-1.0 terms.
 PyTorch's CPU wheel also declares Apache-2.0, LLVM exceptions, BSD-2-Clause, BSL-1.0, and MIT terms.
-Dependency resolution is not locked yet. Recheck the actual installed distributions before shipping an environment.
+Linux x86_64 Python 3.12 CI dependencies are hash-pinned in `.ci/requirements-cpu.txt` and `.ci/requirements-ref.txt`.
+CI installs those wheels with `--no-deps --only-binary=:all: --require-hashes`.
+Recheck the installed distributions in any custom environment before shipping it.
 This source release does not include model weights or a bundled Python environment.
 
 ## Model weights

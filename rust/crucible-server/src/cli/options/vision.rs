@@ -30,6 +30,18 @@ pub(super) fn vision_actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--vision-tower".into()],
+            dest: "vision_tower".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("FILE".into()),
+            help: Some("NemoChonk Flash: use this BF16 Pixtral tower. The default is vision-tower.safetensors in the checkpoint folder.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--vision-max-pixels".into()],
             dest: "vision_max_pixels".into(),
             kind: Kind::Store,
@@ -38,7 +50,7 @@ pub(super) fn vision_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Downscale larger images to this pixel count (default 2560*1440, as Halogen).".into()),
+            help: Some("Downscale larger images to this pixel count. Default: the limit of the model family (2560*1440 for Qwen4 and Flash-Next, 2048*2048 for DeepSeek-V4.1 and Hy4.1-flash, 1792*1792 for GLM-5.3 and Muse-Glimmer, 1540*1540 for NemoChonk).".into()),
             required: false,
         },
         Action {

@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 
+#include "../../engine/model/nemochonk/final_rows.h"
 #include "../../engine/model/nemochonk/prompt_hops.h"
 #include "../../engine/model/nemochonk/split_vision.h"
 
@@ -154,7 +155,7 @@ class Network {
     } guard{*this};
     kernels::native_wide::WideOutLayout joined{};
     const size_t start = cut ? RunPromptLanes(cut, m, pos, &joined) : 0;
-    CHECK(lane_ == &lanes_[0] && lane_->base == 0 && lane_->launch_pos == -1 && lane_->ends_prompt && !lane_->note.users);
+    CHECK(lane_ == &lanes_[0] && lane_->base == 0 && lane_->launch_end == 0 && lane_->ends_prompt && !lane_->note.users);
     kernels::native_wide::HeldUpdate held{};
     Fmt update_fmt = Fmt::kFp32;
     bool shortcut_panel = false;
@@ -310,9 +311,9 @@ class Network {
     });
   }
 
-  void Attend(int slot, int layer, int first, int pos, int rows, int launch_pos, bool index) {
+  void Attend(int slot, int layer, int first, int pos, int rows, int launch_end, bool index) {
     const int context = pos + rows;
-    const bool streamed = StreamedAttention(launch_pos < 0 ? pos : launch_pos, context, kWindow);
+    const bool streamed = final_rows::UseAttendNativeWide(true, std::max(context, launch_end), kWindow);
     if (layer == 0) paths.push_back(streamed);
     CHECK(context <= kCap);
     Enqueue(nullptr, [=, this] {
@@ -343,9 +344,9 @@ class Network {
     if (pack_) {
       // The index is needed for a prompt of its own above 2,048 tokens; the real pass writes it for all or none.
       for (size_t i = 0; i < pack_->prompts.size(); ++i)
-        Attend(pack_->prompts[i].slot, layer, pack_->plan.at[i], pack_->prompts[i].pos, pack_->plan.rows[i], -1, wide.dsa_q_norm);
+        Attend(pack_->prompts[i].slot, layer, pack_->plan.at[i], pack_->prompts[i].pos, pack_->plan.rows[i], 0, wide.dsa_q_norm);
     } else {
-      Attend(0, layer, 0, pos, m, lane_->launch_pos, wide.dsa_q_norm);
+      Attend(0, layer, 0, pos, m, lane_->launch_end, wide.dsa_q_norm);
     }
     Out(m, layer + 100, att_out);
     *fmt = Fmt::kBf16;
@@ -613,12 +614,11 @@ void TestCheckpointRows() {
 
 void TestAttentionPath() {
   for (const int pos : {0, 1, 10000, 16383, 16384}) {
-    const int m = 16384, b = CutLanes(m).row;
-    const bool whole = StreamedAttention(pos, pos + m, kWindow);
-    CHECK(whole == (pos == 16384));
-    CHECK(StreamedAttention(pos, pos + b, kWindow) == whole && StreamedAttention(pos, pos + m, kWindow) == whole);
+    const int m = 16384, b = CutLanes(m).row, end = pos + m;
+    const bool whole = final_rows::UseAttendNativeWide(true, end, kWindow);
+    CHECK(whole == (pos > 0));
+    CHECK(final_rows::UseAttendNativeWide(true, std::max(pos + b, end), kWindow) == whole);
   }
-  CHECK(!StreamedAttention(16384, 16384, 16384));
 }
 
 void TestGate() {
@@ -681,10 +681,11 @@ void TestSame() {
   for (const int m : {8193, 8194, 8250, 8319, 8320, 12000, 16384}) Same({{m}}, true);
   Same({{8192}}, true, "1,nlanes=2,copies=own,serial");
   for (int seed = 2; seed < 6; ++seed) Same({{8192}, {}, 0, seed}, true);
-  // The path of the attention: lane B of a prompt that goes on at 1 to 16,383 crosses 16,384.
-  for (const int pos : {1, 10000, 16383, 16384, 32768}) {
+  // The path of the attention follows the end of the launch: lane A of one that goes on at 1 to 16,383 ends below the
+  // window, and still takes the path of the whole.
+  for (const int pos : {0, 1, 10000, 16383, 16384, 32768}) {
     const Result two = Same({{16384}, {}, pos}, true);
-    CHECK(two.paths == std::vector<bool>({pos >= 16384, pos >= 16384}));
+    CHECK(two.paths == std::vector<bool>({pos > 0, pos > 0}));
   }
   Same({{8192}, {}, 10000}, true);  // lane B starts at 14,096 and ends above 16,384
 }

@@ -8,6 +8,8 @@
 #include <cstdio>
 #include "../layers/numerics.h"
 #include "../model/nemochonk/model.h"
+#include "nemochonk_memory.h"
+#include "../model/nemochonk/flash_vision.h"
 #include "../model/nemochonk/final_rows.h"
 #include "../model/nemochonk/dflash2_pack.h"
 #include "../model/nemochonk/schema.h"
@@ -44,23 +46,11 @@ namespace crucible::nemochonk {
 inline constexpr int kEos = 2, kEndInst = 4, kEndToolResults = 8;
 inline constexpr int kToolCalls = 9, kArgs = 32, kThinkStart = 34, kThinkEnd = 35;
 
-inline bool FitsNano(uint64_t need, uint64_t available, int reserve_mib) {
-  return reserve_mib >= 0 && available >= need && available-need >= (uint64_t(reserve_mib) << 20);
-}
-
-inline bool FitsSession(uint64_t extra, int cache_mib, uint64_t host, uint64_t device, int reserve_mib) {
-  const uint64_t cache=uint64_t(cache_mib)<<20;
-  return cache_mib>=0 && host>=cache && device>=extra && FitsNano(extra,host-cache,reserve_mib);
-}
-
 #ifdef __HIPCC__
-// nemochonk_backend.cc. Refuses a session that does not fit in unified memory and sizes its K/V pool. `need`: the device
-// memory of the slots beside the pool.
-void PlanUmaSession(const ffi::SessionConfig&, int cap, uint64_t need, int reserve_mib, NemoPagedOptions&);
-// The two-device split (CRUCIBLE_SPLIT). Declared before the network, so the runtime outlives it.
+// The two-device split (CRUCIBLE_SPLIT) of Nano. Declared before the network, so the runtime outlives it.
 struct NemoSplit {
-  explicit NemoSplit(const ffi::LoadConfig&);  // refuses, before the load, what the split does not support
-  // PlanUmaSession for two devices. The pool gets a fixed size.
+  explicit NemoSplit(const ffi::LoadConfig&, bool flash);  // refuses, before the load, what the split does not support
+  // The counterpart of FitsSession and PlanNemoPool for two devices. The pool gets a fixed size.
   void PlanSession(const ffi::SessionConfig&, int context, int cap, bool rebase, NemoPagedOptions&) const;
   std::unique_ptr<split::Runtime> runtime;  // null: integrated
   SplitLoad load;
@@ -72,13 +62,7 @@ class NemoSession final : public ffi::SessionBackend {
   using Events = ffi::Events;
   using Event = ffi::Event;
   using RouteHistory = NemoRouteHistory;
-  // A resumed request replays its tokens. Its state must come from the same history as before the pause.
-  struct PausedRoutes {
-    uint64_t id = 0;  // slot_generation of the paused event
-    std::vector<int> ids;
-    size_t start = 0;  // where the paused reply began
-    RouteHistory routes;
-  };
+  using PausedRoutes = NemoPausedRoutes;
   struct OffGridCheckpoint {
     StateTenant tenant{};
     // Set when the recurrent state includes routed rows. The pages follow this history, not the native chain.
@@ -201,7 +185,8 @@ class NemoSession final : public ffi::SessionBackend {
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
               ConstraintFactory constraints={}, NemoPagedOptions paged_opts={}, bool native_routes=false)
-      : model_(model), native_routes_(native_routes), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft),
+      : model_(model), layout_{model.IsFlash(),draft}, native_routes_(native_routes), cache_(model,cache_mib,resume,draft),
+        capacity_(capacity), draft_(draft),
         cache_budget_bytes_(size_t(std::max(0, cache_mib)) << 20), resume_(resume),
         constraints_(std::move(constraints)),
         prefill_checkpoint_interval_(paged_opts.prefill_checkpoint_interval) {
@@ -228,24 +213,24 @@ class NemoSession final : public ffi::SessionBackend {
         config.initial_segments = std::max<uint32_t>(min_s, actual_pages / pps);
         config.max_segments = max_s;
       } else {
-        const uint32_t req_pages = paged_opts.kv_pool_pages
-            ? paged_opts.kv_pool_pages
-            : std::max<uint32_t>(1, uint32_t(KvPagePool::PagesForTokens(size_t(capacity))) * uint32_t(slots));
+        // A fixed pool cannot expand. Give small contexts one segment for independent tails.
+        const uint32_t req_pages = paged_opts.kv_pool_pages ? paged_opts.kv_pool_pages
+            : std::max<uint32_t>(kKvDefaultPagesPerSegment, KvPagePool::PagesForTokens(size_t(capacity)));
         config.total_pages = model_.ConfigureKvPool(req_pages, slots, resume);
       }
       config.max_active_sequences = uint32_t(slots);
-      config.page_payload_bytes = kNemoPagePayloadBytes;
+      config.page_payload_bytes = layout_.PagePayload();
       if (!config.state_dir.empty()) config.spill_identity = model_.SpillIdentityKey(draft_);
-      kv_ = std::make_unique<KvController>(SegmentOps{this}, std::move(config), size_t(kNemoGdpCheckpointBytes),
+      kv_ = std::make_unique<KvController>(SegmentOps{this}, std::move(config), size_t(layout_.Checkpoint()),
                                            cache_budget_bytes_);
       kv_pool_ = &kv_->Pool();
       admission_ = &kv_->Admission();
       spill_store_ = kv_->SpillStore();
       paged_ = true;
       if (prefill_checkpoint_interval_ > 0) {
-        const size_t eff_budget = std::max<size_t>(cache_budget_bytes_, 4 * size_t(kNemoGdpCheckpointBytes));
+        const size_t eff_budget = std::max<size_t>(cache_budget_bytes_, 4 * size_t(layout_.Checkpoint()));
         const std::string budget_warn = FormatPrefillCheckpointBudgetWarning(
-            "nemochonk", capacity_, prefill_checkpoint_interval_, kNemoGdpCheckpointBytes, eff_budget);
+            "nemochonk", capacity_, prefill_checkpoint_interval_, layout_.Checkpoint(), eff_budget);
         if (!budget_warn.empty()) std::fprintf(stderr, "%s\n", budget_warn.c_str());
       }
     } else {
@@ -319,7 +304,7 @@ class NemoSession final : public ffi::SessionBackend {
                           .spilled_pages = s.spilled_pages,
                           .age_s = Seconds(s.opened_at)});
     }
-    return kv_->StatusJson({.reported_page_bytes = kNemoPageBudgetBytes, .psi_null_when_absent = false}, sessions,
+    return kv_->StatusJson({.reported_page_bytes = layout_.PageBudget(), .psi_null_when_absent = false}, sessions,
                            sessions.size());
   }
   size_t EnqueueProvenWriteThroughs(size_t max_pages = 64) {
@@ -370,7 +355,11 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void Close(uint64_t id) override {
     auto& s = Find(id);
-    Guard([&] { Release(s); return Events{}; });
+    Guard([&] {
+      if (s.progress.completion_tokens) RememberPause(s, /*explicit_only=*/true);
+      Release(s);
+      return Events{};
+    });
   }
   // Fast decode with the prompt-order rebase cannot publish an appended tail, so that mode keeps the replay path.
   bool SupportsAppend() const override { return !model_.NeedsRebase(); }
@@ -477,7 +466,8 @@ class NemoSession final : public ffi::SessionBackend {
     if (paged_) {
       const bool ok = kv_pool_->OpenSequenceWithPlan(
           next_gen, pool_tenant, r.ids, img_spans, kv_->NowClock(), next_admit_order, open_plan, nullptr,
-          match.tokens, /*canonicalize_unmatched=*/false, match.routes.Chain());
+          match.tokens, /*canonicalize_unmatched=*/false, match.routes.Chain(),
+          ClassifyPrefix(r.penalty_prompt, r.ids.size()));
       Checkpoints().ReclaimEvicted(*kv_pool_);
       if (!ok) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
@@ -742,9 +732,9 @@ class NemoSession final : public ffi::SessionBackend {
     Check(r.pause_at == 0 || (r.pause_at > 0 && r.pause_at < r.max_tokens && SupportsAppend()), "invalid pause_at");
     Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
           std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
-    const int max_spec = model_.HasDFlash() ? model_.DFlashMaxSpec() : kTreeDepth;
+    const int max_spec = model_.HasDFlash() ? model_.DFlashMaxSpec() : (layout_.flash ? 3 : kTreeDepth);
     Check(r.spec >= 0 && r.spec <= max_spec && (!r.spec || draft_ || model_.HasDFlash()),
-          model_.HasDFlash() ? "DFlash2 spec depth must be in [0,15]" : "MTP depth must be enabled and at most five");
+          model_.HasDFlash() ? "DFlash2 spec depth must be in [0,15]" : "MTP must be enabled and within the model depth limit");
     Admitted in{.route = PromptRouteFor(r)};
     Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
@@ -895,7 +885,7 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void CopyRecurrentState(int dst, int src) {
     if (model_.CopyGdpState(dst, src)) return;
-    std::vector<uint8_t> state(kNemoGdpCheckpointBytes);
+    std::vector<uint8_t> state(layout_.Checkpoint());
     model_.ExtractGdpCheckpoint(src, state.data());
     model_.RestoreGdpCheckpoint(dst, state.data());
   }
@@ -975,6 +965,15 @@ class NemoSession final : public ffi::SessionBackend {
   void NoteRoute(Slot& s, int row, bool routed) {
     if (s.reply_tenant && s.routes.Note(row, routed)) kv_pool_->SetSequenceChain(s.pool_seq_id, s.routes.Chain());
   }
+  void RememberPause(const Slot& s, bool explicit_only) {
+    const bool prefilled = size_t(s.cursor) >= s.request.ids.size();
+    if (!s.reply_tenant || !(prefilled || s.replay)) return;
+    const auto& ids = prefilled ? s.cache.ids : s.request.ids;
+    const size_t start = s.route.safe_prompt_tokens;
+    paused_routes_.push_front({s.progress.slot_generation, ids.size(), PausedRoutes::Digest(ids), explicit_only, start,
+                               s.replay ? *s.replay : s.routes.Prefix(start)});
+    if (paused_routes_.size() > kMaxPausedRoutes) paused_routes_.pop_back();
+  }
   // The server resubmits a paused request under a new request ID, with the prompt, the tokens so far and
   // think_moe_start. Two pauses can have equal tokens and different histories, so pause_id decides. A client
   // that does not send it gets the newest pause with these tokens.
@@ -982,8 +981,7 @@ class NemoSession final : public ffi::SessionBackend {
                                                      const PromptRoute& route) {
     if (route.safe_prompt_tokens == r.ids.size()) return paused_routes_.end();
     return std::find_if(paused_routes_.begin(), paused_routes_.end(), [&](const PausedRoutes& p) {
-      return (!r.pause_id || p.id == r.pause_id) && p.routes.route == reply_tenant && p.start == route.safe_prompt_tokens && p.ids.size() <= r.ids.size() &&
-             PrefixMatches(p.ids, r.ids);
+      return p.Matches(r.pause_id, reply_tenant, route.safe_prompt_tokens, r.ids);
     });
   }
   static void InvalidateLive(Slot& s) {
@@ -1104,7 +1102,7 @@ class NemoSession final : public ffi::SessionBackend {
   // An off-grid checkpoint of `tokens` tokens: its bytes, and the budget of the store for it.
   size_t OffGridCharge(size_t tokens) const noexcept {
     const int rem = int(tokens % kKvPageTokens);
-    return size_t(kNemoGdpCheckpointBytes) + (rem ? PartialTailBytes(int(tokens / kKvPageTokens), rem) : 0) +
+    return size_t(layout_.Checkpoint()) + (rem ? PartialTailBytes(int(tokens / kKvPageTokens), rem) : 0) +
            tokens * sizeof(int) + sizeof(OffGridCheckpoint);
   }
   size_t OffGridBudget(size_t charge) const noexcept {
@@ -1157,22 +1155,13 @@ class NemoSession final : public ffi::SessionBackend {
       auto chunk = prompt.subspan(s.cursor,end-s.cursor);
       const bool want_mtp = WantsMtp(s);
       const int want_logits = final && s.request.max_tokens ? 1 : 0;
-      if (!s.images.empty()) {
-        for (size_t i = 0; i < s.images.size(); ++i) {
-          const auto& img = s.images[i];
-          if (img.offset < end && img.End() > s.cursor && s.encoded_images[i].embeds.empty()) {
-            auto rgb = ConsumeStagedImage(s.staged_images[i], img);
-            auto embeds = model_.EncodeVisionImage(rgb.data(), img.height, img.width);
-            s.encoded_images[i] = {img.offset, img.End(), img.GridH(), img.GridW(), std::move(embeds)};
-          }
-        }
-      }
+      if (!s.images.empty()) flash_vision_.Bind(model_,s,end);
       auto run_span = [&](std::span<const int> span, int span_pos, int span_logits) {
         auto exec_prefill = [&] {
           if (!s.images.empty()) {
             std::vector<int> local_rows;
             std::vector<float> flat_embeds;
-            CollectChunkOverrides(s.encoded_images, span_pos, int(span.size()), local_rows, flat_embeds);
+            CollectChunkOverrides(s.encoded_images, span_pos, int(span.size()), local_rows, flat_embeds, layout_.Width());
             if (!local_rows.empty()) {
               model_.PrefillWithOverrides(span, span_pos, span_logits, want_mtp, local_rows, flat_embeds);
             } else {
@@ -1684,6 +1673,7 @@ class NemoSession final : public ffi::SessionBackend {
     return prefix.size() <= ids.size() && std::equal(prefix.begin(), prefix.end(), ids.begin());
   }
   size_t PartialTailBytes(int page_idx, int rem_tokens) const noexcept {
+    if (layout_.flash) return flash::State::PartialTailBytes(page_idx,rem_tokens,draft_);
     const int draft_cnt = draft_ ? (rem_tokens - (page_idx == 0 ? 1 : 0)) : 0;
     return size_t(rem_tokens) * size_t(kNemoTargetDsaLayers * (kNemoTargetDsaKvRowBytes + kNemoIndexKeyBytes)) +
            size_t(std::max(0, draft_cnt)) * size_t(kNemoMtpDraftKvRowBytes + kNemoIndexKeyBytes);
@@ -1893,9 +1883,9 @@ class NemoSession final : public ffi::SessionBackend {
         const auto image = ComputeBlockImageDigest(img_spans, b * kKvPageTokens, kKvPageTokens);
         const PageKey key{BlockTenant(tenant, chain, b), plan.matched_hashes[b], image};
         std::vector<uint8_t> bytes;
-        if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, kNemoGdpCheckpointBytes)) continue;
+        if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, layout_.Checkpoint())) continue;
         cid = Checkpoints().NextGridId();
-        if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), cid, kNemoGdpCheckpointBytes)) continue;
+        if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), cid, layout_.Checkpoint())) continue;
         Checkpoints().StoreGrid(cid, std::move(bytes), plan.matched_nodes[b], n);
       }
       best = {n, std::nullopt, cid, routes.Prefix(n), plan, true};
@@ -1933,6 +1923,7 @@ class NemoSession final : public ffi::SessionBackend {
         else model_.RestoreGdpCheckpoint(s.index, entry.data.data());
         Checkpoints().TouchGrid(found.full_cid);
       }
+      Checkpoints().MarkSharedGridPrefix(s.pool_seq_id, r.shared_prefix_tokens, match);
       if (s.cache.live) {
         s.cache.ids.assign(r.ids.begin(), r.ids.begin() + static_cast<std::ptrdiff_t>(match));
         s.cache.images = ExtractCachedImageMeta(s.images, match);
@@ -1954,13 +1945,7 @@ class NemoSession final : public ffi::SessionBackend {
     // A routed reply stays unpublished: the resumed request replays it from the prompt.
     // A pause during a replay keeps the history that the replay follows. A pause before the first token of a
     // fresh request needs none, because nothing was generated from it.
-    const size_t start = victim.route.safe_prompt_tokens;
-    const bool prefilled = size_t(victim.cursor) >= victim.request.ids.size();
-    if (victim.reply_tenant && (prefilled || victim.replay)) {
-      paused_routes_.push_front({victim.progress.slot_generation, prefilled ? victim.cache.ids : victim.request.ids, start,
-                                 victim.replay ? *victim.replay : victim.routes.Prefix(start)});
-      if (paused_routes_.size() > kMaxPausedRoutes) paused_routes_.pop_back();
-    }
+    RememberPause(victim, /*explicit_only=*/false);
     if (victim.pool_seq_opened) {
       if (!victim.route.Routed() && !model_.NeedsRebase() && victim.request.cache_control == "auto" &&
           (!draft_ || victim.request.spec > 0 || victim.cache.live)) {
@@ -2116,6 +2101,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (visible && c.tenant == tenant && c.ids.size() == ids.size() && PrefixMatches(c.ids, ids) &&
             CachedImageMetaEqualPrefix(c.images, meta, ids.size())) {
           c.branch_point = true;
+          if (prefix == r.shared_prefix_tokens) Checkpoints().MarkSharedOffGrid(c);
         }
       }
     }
@@ -2248,6 +2234,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (ClampCachedTokens(int(ids.size()), imgs) != int(ids.size())) return;
     auto meta = ExtractCachedImageMeta(imgs, ids.size());
     const size_t n = ids.size();
+    const bool shared = n == size_t(s.request.shared_prefix_tokens);
     const int rem = int(n % kKvPageTokens);
     kv_->PruneOrphans();
     RememberRoutes(routes);
@@ -2274,16 +2261,20 @@ class NemoSession final : public ffi::SessionBackend {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
       const size_t block_idx = n / kKvPageTokens - 1;
       const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx);
-      if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) return;
+      if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) {
+        if (shared) Checkpoints().MarkSharedGrid(existing->checkpoint_id);
+        return;
+      }
       std::vector<uint8_t> gdp = Checkpoints().TakeCheckpointBuffer();
       extract_gdp(gdp.data());
       // First, so that the new checkpoint takes the room of its own conversation and not of another one.
       if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, routes, ids, meta);
       const uint64_t cid = Checkpoints().NextGridId();
-      if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid)) {
+      if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid, layout_.Checkpoint())) {
         if (existing.has_value()) Checkpoints().EraseGrid(existing->checkpoint_id);
         Checkpoints().StoreGrid(cid, std::move(gdp), kv_pool_->SequenceBlockNode(s.pool_seq_id, block_idx), n);
         if (place >= 0) card_states_.Keep(place, Checkpoints().Grid().at(cid).record.id);
+        if (shared) Checkpoints().MarkSharedGrid(cid);
       }
       return;
     }
@@ -2296,7 +2287,7 @@ class NemoSession final : public ffi::SessionBackend {
     for (auto it = OffGrid().begin(); it != OffGrid().end(); ++it) {
       if (it->tenant == s.pool_tenant && it->routes == routes && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
           CachedImageMetaEqualPrefix(it->images, meta, n)) {
-        Checkpoints().TouchOffGrid(it);
+        Checkpoints().TouchOffGrid(it, shared);
         it->branch_point = it->branch_point || branch_point;
         if (!it->last_full_key.has_value() && n >= kKvPageTokens) {
           it->last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
@@ -2328,7 +2319,7 @@ class NemoSession final : public ffi::SessionBackend {
     ckpt.tail_bytes.resize(tail_bytes_len);
     ckpt.charge = charge;
     extract(ckpt, page_idx, rem);
-    Checkpoints().InsertOffGrid(std::move(ckpt));
+    Checkpoints().InsertOffGrid(std::move(ckpt), shared);
     if (place >= 0) card_states_.Keep(place, OffGrid().front().record.id);
   }
   bool AllTailPagesPrivate(uint64_t seq_id, size_t prompt_len) const {
@@ -2384,6 +2375,8 @@ class NemoSession final : public ffi::SessionBackend {
     model_.BindSlotPages(s.index, {});
   }
   Model& model_;
+  flash::VisionCache flash_vision_;
+  const NemoLayout layout_;
   CardStates card_states_{model_.CardStates()};
   const int prompt_rows_limit_ = NemoPromptRowsFromEnv(std::numeric_limits<int>::max());
   const bool native_routes_;  // two-device split: only the stock router runs
@@ -2404,7 +2397,8 @@ class NemoSession final : public ffi::SessionBackend {
   NemoPromptFifo* admission_ = nullptr;
   KvPageSpillStore* spill_store_ = nullptr;  // null without --state-dir
   // Both lists are bounded and hold no KV. Without an entry, a request reads the reply again.
-  static constexpr size_t kMaxRouteHistories = 1024, kMaxPausedRoutes = 32;
+  // Keep room for every choice of the default HTTP connection budget (256 connections, n <= 16).
+  static constexpr size_t kMaxRouteHistories = 1024, kMaxPausedRoutes = 256 * 16;
   std::list<RouteHistory> route_histories_;
   std::list<PausedRoutes> paused_routes_;
   struct LayerPauseState {
@@ -2500,25 +2494,20 @@ class NemoClaim {
   inline static std::atomic_flag loaded_{};
 };
 
-template<class Network> class NemoEngine final : public ffi::EngineBackend {
+template<class Network, bool Flash = false> class NemoEngine final : public ffi::EngineBackend {
  public:
   explicit NemoEngine(const ffi::LoadConfig& cfg)
       :
 #ifdef __HIPCC__
-        split_(cfg),
+        split_(cfg,Flash),
 #endif
-        context_(TwoDevices() ? cfg.context : AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision,cfg.dflash_dir)),
+        context_(TwoDevices() ? cfg.context : Admit(cfg)),
         reserve_mib_(cfg.host_reserve_mib),
-        draft_(cfg.dflash_dir.empty() ? cfg.mtp_window != 0 : false),
+        draft_(Draft(cfg)),
         constraints_(StartConstraintService([ckpt = cfg.checkpoint] {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
-#ifdef __HIPCC__
-        network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256,
-                 false,std::nullopt,false,false,split_.load) {
-#else
-        network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {
-#endif
+        network_(Create(cfg)) {
     if (!cfg.dflash_dir.empty()) {
       if (!cfg.draft_overlay.empty())
         throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk: --dflash cannot be combined with --draft-overlay");
@@ -2526,9 +2515,9 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     }
   }
   ffi::EngineInfo Info() const override {
-    return {kVocab,context_,kPrefillGrid,2,72,kWidth,false,network_.AblateRequestMode(),
+    return {kVocab,context_,kPrefillGrid,2,Flash ? 92 : 72,Flash ? flash::kDim : kWidth,false,network_.AblateRequestMode(),
             network_.HasVision(),network_.HasRouterBias(),network_.RouteDumpEnabled(),
-            network_.HasDFlash(),network_.DFlashMaxSpec(),TwoDevices()};
+            network_.HasDFlash(),Flash ? (draft_ ? 3 : 0) : network_.DFlashMaxSpec(),TwoDevices()};
   }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -2536,7 +2525,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid conversation cache budget");
     if (cfg.slots<1 || cfg.slots>kMaxSlots ||
         (!cfg.slot_contexts.empty() && cfg.slot_contexts.size()!=size_t(cfg.slots)))
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs one to sixteen slots");
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid NemoChonk batch width");
     const int cap = cfg.slot_contexts.empty() ? context_ : cfg.slot_contexts[0];
     if (cap<1 || cap>context_ || !std::all_of(cfg.slot_contexts.begin(),cfg.slot_contexts.end(),
                                              [cap](int n) { return n==cap; }))
@@ -2556,11 +2545,20 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
     paged_opts.prefill_checkpoint_interval = cfg.prefill_checkpoint_interval;
 #ifdef __HIPCC__
-    const auto need =
+    const auto need = Flash ? FlashSessionExtra(cap,cfg.slots,cfg.slot_resume,cfg.cache_mib) :
         AdditionalReservation(context_, cfg.slots, cfg.slot_resume && network_.NeedsRebase(), 0) +
         (network_.HasDFlash() ? NemoDFlashExtraSlotBytes(network_.DFlashKvBytesPerSlot(), cfg.slots) : 0ULL);
-    if (split_.runtime) split_.PlanSession(cfg, context_, cap, network_.NeedsRebase(), paged_opts);
-    else PlanUmaSession(cfg, cap, need, reserve_mib_, paged_opts);
+    if (split_.runtime) {
+      split_.PlanSession(cfg, context_, cap, network_.NeedsRebase(), paged_opts);
+    } else {
+      size_t available=0, total=0;
+      HIP_OK(hipMemGetInfo(&available,&total));
+      const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);
+      if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
+        throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for the workspace and cache");
+      if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0)
+        PlanNemoPool(cfg,cap,{Flash,draft_},need,host_avail,available,reserve_mib_,paged_opts);
+    }
 #endif
     auto session = std::make_unique<NemoSession>(
         network_,cap,draft_,cfg.cache_mib,cfg.slot_resume,cfg.slots,
@@ -2577,6 +2575,39 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     network_.CheckDevice();
   }
  private:
+  static bool Draft(const ffi::LoadConfig& cfg) {
+    if constexpr (Flash) {
+      return cfg.mtp_window != 0 && (!cfg.mtp_file.empty() ||
+          std::filesystem::is_regular_file(cfg.checkpoint+"/model-mtp.safetensors"));
+    }
+    return cfg.dflash_dir.empty() && cfg.mtp_window != 0;
+  }
+  // Reads draft_ and split_, which come before network_.
+  Network Create(const ffi::LoadConfig& cfg) const {
+    if constexpr (Flash) {
+      return Network(cfg.context,draft_,cfg.checkpoint,draft_,cfg.mtp_file,FlashTower(cfg));
+    } else {
+#ifdef __HIPCC__
+      return Network(cfg.checkpoint,cfg.context,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256,
+                     false,std::nullopt,false,false,split_.load);
+#else
+      return Network(cfg.checkpoint,cfg.context,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256);
+#endif
+    }
+  }
+  static int Admit(const ffi::LoadConfig& cfg) {
+    if constexpr (!Flash) return AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision,cfg.dflash_dir);
+    CheckFlashProfile();
+    if (!cfg.dflash_dir.empty() || !cfg.draft_overlay.empty() || (!cfg.mtp_file.empty() && !cfg.mtp_window))
+      throw ffi::Failure(CRUCIBLE_E_CONFIG,"Flash requires a native MTP sidecar without draft overlays");
+#ifdef __HIPCC__
+    flash::ParseConfig(ReadText(cfg.checkpoint+"/config.json"));
+    const uint64_t need = FlashStartupBytes(cfg,Draft(cfg));
+    if (!FitsNano(need,AvailableHostMemoryForStart().value_or(0),cfg.host_reserve_mib))
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"Flash needs more free host memory for this context");
+#endif
+    return cfg.context;
+  }
   static int AdmitContext(int context, [[maybe_unused]] int reserve_mib, [[maybe_unused]] bool vision,
                           [[maybe_unused]] const std::string& dflash_dir = {}) {
 #ifdef __HIPCC__

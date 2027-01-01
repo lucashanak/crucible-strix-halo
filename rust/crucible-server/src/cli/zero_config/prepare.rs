@@ -74,11 +74,10 @@ fn ensure_auto_mtp_patch(
 }
 
 struct ParsedPreFlight {
-    kv_idle_seconds: Option<f64>,
-    kv_cold_seconds: Option<f64>,
     kv_min_segments: u64,
-    prefill_checkpoint_interval: i64,
     dsv41_expert_stream: Option<Dsv41ExpertStream>,
+    draft_overlay: Option<PathBuf>,
+    lora: Option<uma_fit::lora::LoraFit>,
     window: i64,
     explicit_window: Option<i64>,
     explicit_margin: Option<i64>,
@@ -92,8 +91,8 @@ fn validate_parsed_preflight(
     family: FamilyId,
     caps: &FamilyCapabilities,
 ) -> Result<ParsedPreFlight, String> {
-    let (kv_idle_seconds, kv_cold_seconds, kv_min_segments) = parsed.kv_pool_controls()?;
-    let prefill_checkpoint_interval = parsed.prefill_checkpoint_interval()?;
+    let (_, _, kv_min_segments) = parsed.kv_pool_controls()?;
+    parsed.prefill_checkpoint_interval()?;
     let dsv41_expert_stream = if family == FamilyId::DeepseekV41 {
         let expert_store = match parsed.str("dsv41_expert_store") {
             Some(raw) => Some(resolve_cli_path(&raw)?),
@@ -129,6 +128,31 @@ fn validate_parsed_preflight(
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
         return Err(format!("--mtp-window must be in [0,{}]", crate::api::MAX_MTP_WINDOW));
     }
+    let (draft_overlay_path, overlay_valid) = match parsed.str("draft_overlay") {
+        Some(raw) if caps.supports_draft_overlay => {
+            let valid = !raw.is_empty() && raw.len() <= 4096 && !raw.chars().any(char::is_control);
+            let path = if valid { PathBuf::from(resolve_cli_path(&raw)?) } else { PathBuf::from(&raw) };
+            (Some(path), valid)
+        }
+        Some(raw) => (Some(PathBuf::from(raw)), true),
+        None => (None, true),
+    };
+    let exact = std::env::var("CRUCIBLE_EXACT").ok().as_deref().map(str::trim) == Some("1");
+    let (draft_overlay, _) = crate::cli::run::validate_draft_overlay_preflight(
+        family,
+        ckpt,
+        draft_overlay_path.as_deref(),
+        overlay_valid,
+        parsed.str("draft_overlay_sha256").as_deref(),
+        Some(window),
+        exact,
+    )?;
+    let lora = if let Some(raw) = parsed.str("lora") {
+        uma_fit::lora::validate_path(&raw)?;
+        Some(uma_fit::lora::inspect(Path::new(&resolve_cli_path(&raw)?), family)?)
+    } else {
+        None
+    };
     let explicit_margin = parsed.int("prompt_cache_ram_margin_gib");
     if explicit_margin.is_some_and(|g| !(0..=crate::sched::slot_lru::MAX_PROMPT_CACHE_RAM_MARGIN_GIB).contains(&g)) {
         return Err(format!(
@@ -140,9 +164,16 @@ fn validate_parsed_preflight(
     if explicit_mem_reserve_gib.is_some_and(|g| !(1..=128).contains(&g)) {
         return Err("--memory-reserve-gib must be in [1,128] GiB".into());
     }
+    if parsed.int("host_reserve_mib").is_some_and(|h| h < 0) {
+        return Err("--host-reserve-mib must be non-negative".into());
+    }
+    if parsed.int("conversation_cache_mib").is_some_and(|c| c < 0) {
+        return Err("--conversation-cache-mib must be non-negative".into());
+    }
     let mem_reserve_mib = explicit_mem_reserve_gib.map(|g| g * 1024);
     let vision_mode = options::VisionMode::from_args(parsed);
-    if vision_mode == options::VisionMode::On {
+    // --vision-tower gives the tower that the checkpoint folder does not have. The layout check reads it.
+    if vision_mode == options::VisionMode::On && parsed.str("vision_tower").is_none() {
         if let Some(fault) = formats::tower_fault(ckpt) {
             if caps.prefix_vision_fault_with_family {
                 return Err(format!("{} --vision: {fault}", family.display_name()));
@@ -151,11 +182,10 @@ fn validate_parsed_preflight(
         }
     }
     Ok(ParsedPreFlight {
-        kv_idle_seconds,
-        kv_cold_seconds,
         kv_min_segments,
-        prefill_checkpoint_interval,
         dsv41_expert_stream,
+        draft_overlay: draft_overlay.map(PathBuf::from),
+        lora,
         window,
         explicit_window,
         explicit_margin,
@@ -181,16 +211,17 @@ fn prepare_nemochonk_layout(
     }
     if !no_auto_fit {
         let mut layout = Vec::new();
-        let cache = nemochonk::DEFAULT_CACHE_MIB;
-        for (dest, value) in [("ctx", plan.ctx), ("streams", plan.streams), ("conversation_cache_mib", cache)] {
+        for (dest, value) in
+            [("ctx", plan.ctx), ("streams", plan.streams), ("conversation_cache_mib", plan.cache)]
+        {
             if parsed.get(dest).is_none() {
                 layout.extend([format!("--{}", dest.replace('_', "-")), value.to_string()]);
             }
         }
         out.splice(1..1, layout);
         notes.push(format!(
-            "crucible: NemoChonk Nano Preview, {} x {} positions, vision {}, {} estimated bytes before cache and reserve",
-            plan.streams,
+            "crucible: {}, {} context tokens, shared KV pool, vision {}, {} estimated bytes before cache and reserve",
+            if plan.flash.is_some() { "NemoChonk Flash" } else { "NemoChonk Nano Preview" },
             plan.ctx,
             if plan.vision { "on" } else { "off" },
             plan.device
@@ -206,13 +237,20 @@ fn normalize_explicit_flags(
 ) -> Result<PreFlightFlags, String> {
     // The native parser resolves abbreviations, repeated flags and Python integer syntax.
     let explicit_host = parsed.int("host_reserve_mib");
+    if explicit_host.is_some_and(|h| h < 0) {
+        return Err("--host-reserve-mib must be non-negative".into());
+    }
+    let explicit_cache = parsed.int("conversation_cache_mib");
+    if explicit_cache.is_some_and(|c| c < 0) {
+        return Err("--conversation-cache-mib must be non-negative".into());
+    }
     let explicit_adm = parsed.int("admission_reserve_mib");
     if explicit_adm.is_some_and(|a| !(1024..=1_048_576).contains(&a)) {
         return Err("--admission-reserve-mib must be in [1024,1048576] MiB".into());
     }
     flags.explicit_ctx = parsed.int("ctx");
     flags.explicit_streams = parsed.int("streams");
-    flags.explicit_cache_mib = parsed.int("conversation_cache_mib");
+    flags.explicit_cache_mib = explicit_cache;
     flags.explicit_host_reserve_mib = explicit_host.or(mem_reserve_mib);
     flags.explicit_uma_reserve_mib = match (explicit_host, explicit_adm, mem_reserve_mib) {
         (Some(h), Some(a), _) => Some(h.max(a)),
@@ -264,19 +302,19 @@ fn evaluate_auto_fit_attempt(
     static_backend: bool,
     full_paged: bool,
     full_cache: i64,
-    has_paged_controls: bool,
     try_vision: bool,
     vision_degraded: bool,
     can_degrade: bool,
 ) -> Result<AttemptOutcome, String> {
     let dtype = parsed.str("kv_cache_dtype");
-    let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(
+    let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run_with_overlay(
         ckpt,
         pf.window,
         dtype.as_deref(),
         moe_base,
         try_vision,
         pf.dsv41_expert_stream.as_ref(),
+        pf.draft_overlay.as_deref(),
     )
     .map_err(|e| e.to_string())?;
     let run = memory_fit::GlmRun {
@@ -285,52 +323,45 @@ fn evaluate_auto_fit_attempt(
         vision: try_vision,
         ..Default::default()
     };
-    let Some(mut rec) = uma_fit::recommend_with_run(
-        host,
-        &fp,
-        ple_host_active,
-        run,
-        moe,
-        flags.explicit_uma_reserve_mib,
-        full_cache,
-    ) else {
+    let paged_qsa = full_paged && flags.explicit_short_streams.unwrap_or(0) == 0;
+    let opts = uma_fit::RecommendRunOpts {
+        ple_host: ple_host_active, run, moe, reserve_override_mib: flags.explicit_uma_reserve_mib,
+        full_cache_mib: full_cache, paged_qsa,
+        require_host_cache: !fp.family.caps().has_cache_at_zero && super::uma_policy::requires_cache(parsed),
+    };
+    let Some(mut rec) = uma_fit::recommend_with_checkpoint(ckpt, host, &fp, opts) else {
         return Ok(AttemptOutcome::NoRecommendation);
     };
     let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
     let no_explicit_layout =
         !flags.has_streams && !flags.has_ctx && !flags.has_short_streams && !flags.has_short_ctx;
-    // Short QSA slots select a non-paged backend. Keep the full slots when paged controls are explicit.
-    if has_paged_controls && rec.short_streams > 0 && no_explicit_layout {
-        rec.streams -= rec.short_streams;
-        rec.short_streams = 0;
-        rec.short_ctx = 0;
-    }
     let inject_short = rec.short_streams > 0 && no_explicit_layout;
     let ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
     let kv_delta = uma_fit::kv_floor_delta(&fp, ctx, pf.kv_min_segments);
     let mut ple_margin_note = None;
     let short_streams = if inject_short { rec.short_streams } else { flags.explicit_short_streams.unwrap_or(0) };
     let is_qsa = fp.family.is_qsa() || fp.family == FamilyId::Unknown;
-    let paged_qsa = full_paged && short_streams == 0;
     let qsa = is_qsa.then(|| {
         rec.conversation_cache_mib = if short_streams == 0 { full_cache } else { CONVERSATION_CACHE_MIB_DEFAULT };
-        let mut need = uma_fit::QsaLayout {
-            streams: flags.explicit_streams.unwrap_or(rec.streams),
-            ctx,
-            short_streams,
-            short_ctx: if inject_short { rec.short_ctx } else { flags.explicit_short_ctx.unwrap_or(0) },
-            static_backend,
-            kv_min_segments: pf.kv_min_segments,
-            cache_mib: flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib),
-            reserve_mib: flags.explicit_uma_reserve_mib.unwrap_or(rec.host_reserve_mib),
-            ple_host_active,
-            vision: try_vision,
-        }
-        .budget(ckpt, &fp, storage, moe);
-        if ple_host_active && fp.ple_bytes > 0 {
-            ple_margin_note = apply_ple_margin(host, flags, pf.explicit_margin, paged_qsa, &mut rec, &mut need);
-        }
-        need
+        let price = |candidate: &mut uma_fit::UmaDefaults| {
+            let mut need = uma_fit::QsaLayout {
+                streams: flags.explicit_streams.unwrap_or(candidate.streams),
+                ctx: if inject_ctx { candidate.ctx } else { ctx },
+                short_streams,
+                short_ctx: if inject_short { candidate.short_ctx } else { flags.explicit_short_ctx.unwrap_or(0) },
+                static_backend,
+                kv_min_segments: pf.kv_min_segments,
+                cache_mib: flags.explicit_cache_mib.unwrap_or(candidate.conversation_cache_mib),
+                reserve_mib: flags.explicit_uma_reserve_mib.unwrap_or(candidate.host_reserve_mib),
+                ple_host_active,
+                vision: try_vision,
+            }.budget(ckpt, &fp, storage, moe);
+            if ple_host_active && fp.ple_bytes > 0 {
+                ple_margin_note = apply_ple_margin(host, flags, pf.explicit_margin, paged_qsa, candidate, &mut need);
+            }
+            need
+        };
+        super::uma_policy::price_qsa(host, &fp, &mut rec, flags, paged_qsa, price)
     });
     let fit = check_family_uma_fit(host, &fp, qsa, &moe, &mut rec, flags, parsed, run, inject_ctx, kv_delta);
     let prefill = if let FitCheck::Prefill(rows) = fit { Some(rows) } else { None };
@@ -362,6 +393,8 @@ fn resolve_auto_fit_layout(
 ) -> Result<Option<ResolvedAutoFit>, String> {
     let mut moe_base = MoeFit::resolve(parsed.int("moe_top_k"), parsed.int("prefill"), flags.has_dflash)
         .with_tree(parsed.flag("dflash_tree"));
+    moe_base.lora = pf.lora;
+    moe_base.kv_min_segments = pf.kv_min_segments;
     if caps.id.startup_policy().setup == StartupSetup::Dfly {
         moe_base.hy4flash = Some(formats::hy4flash_arena(ckpt, parsed, pf.window)?);
     }
@@ -382,10 +415,6 @@ fn resolve_auto_fit_layout(
     let attempts: &[bool] = if can_degrade { &[true, false] } else { &[initial_vision] };
     let full_paged = caps.kv_pool == KvPoolKind::QsaPaged && !static_backend;
     let full_cache = uma_fit::qsa_cache_mib(full_paged, parsed.str("pd_config").is_some());
-    let has_paged_controls = pf.kv_idle_seconds.is_some()
-        || pf.kv_cold_seconds.is_some()
-        || pf.kv_min_segments != 0
-        || pf.prefill_checkpoint_interval != 0;
 
     for (idx_try, &try_vision) in attempts.iter().enumerate() {
         match evaluate_auto_fit_attempt(
@@ -399,7 +428,6 @@ fn resolve_auto_fit_layout(
             static_backend,
             full_paged,
             full_cache,
-            has_paged_controls,
             try_vision,
             idx_try > 0,
             can_degrade,
@@ -434,9 +462,16 @@ fn inject_resolved_auto_fit(
     let chosen_reserve_mib = rec.host_reserve_mib;
     let mut injected: Vec<String> = Vec::new();
     let mut applied = Vec::new();
+    let paged_pool = match caps.kv_pool {
+        KvPoolKind::QsaPaged => paged_qsa,
+        KvPoolKind::AlwaysPaged => true,
+        KvPoolKind::None => false,
+    };
     if !flags.has_streams {
         injected.extend(["--streams".into(), rec.streams.to_string()]);
-        applied.push(format!("--streams {}", rec.streams));
+        if !paged_pool {
+            applied.push(format!("--streams {}", rec.streams));
+        }
     }
     // Do not lower --ctx below CTX_DEFAULT when the user explicitly passed --short-ctx.
     if inject_ctx {
@@ -452,11 +487,6 @@ fn inject_resolved_auto_fit(
         ]);
         applied.push(format!("--short-streams {} --short-ctx {}", rec.short_streams, rec.short_ctx));
     }
-    let paged_pool = match caps.kv_pool {
-        KvPoolKind::QsaPaged => paged_qsa,
-        KvPoolKind::AlwaysPaged => true,
-        KvPoolKind::None => false,
-    };
     if !flags.has_cache_mib {
         injected.extend(["--conversation-cache-mib".into(), chosen_cache_mib.to_string()]);
         applied.push(format!("--conversation-cache-mib {chosen_cache_mib}"));
@@ -485,6 +515,8 @@ fn inject_resolved_auto_fit(
     if !injected.is_empty() {
         let insert_pos = usize::from(!out.is_empty());
         out.splice(insert_pos..insert_pos, injected);
+    }
+    if !applied.is_empty() {
         let wt_gb = fp.weights_bytes as f64 / 1e9;
         notes.push(format!(
             "crucible: auto-fit ({}, weights {:.1} GB): {}",
@@ -551,11 +583,15 @@ pub(super) fn prepare_for_backend(
         return Ok(PreparedServe { argv: out, set_ple_host, notes });
     };
     let mut parsed = options::Args(parsed);
-    if family.startup_policy().setup == StartupSetup::Dfly || ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"]
-        .iter().any(|key| !parsed.get(key).is_none())
+    if parsed.normalize_streams(family, static_backend)? {
+        super::argv::drop_stream_hints(&mut out);
+    }
+    if family.startup_policy().setup == StartupSetup::Dfly
+        || ["mtp", "vision_tower", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier", "lora"]
+            .iter().any(|key| !parsed.get(key).is_none())
     {
         crate::cli::run::validate_family_flags(family, &parsed)?;
-        for key in ["mtp", "engram_dir"] {
+        for key in ["mtp", "vision_tower", "engram_dir"] {
             if let Some(raw) = parsed.str(key) {
                 parsed.set(key, crate::cli::argparse::Arg::Str(resolve_cli_path(&raw)?));
             }
@@ -583,4 +619,38 @@ pub(super) fn prepare_for_backend(
         out.insert(insert_pos, "--no-update-check".into());
     }
     Ok(PreparedServe { argv: out, set_ple_host, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::uma_fit::MemoryClass;
+    use crate::testkit::TestDir;
+
+    #[test]
+    fn cru_m6_prepare_serve_rejects_negative_host_reserve_and_cache_mib() {
+        let dir = TestDir::new("cru-m6-neg-mib");
+        dir.write("config.json", r#"{"model_type":"glm5_next"}"#);
+        dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":21474836480}}"#);
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let path = dir.0.to_str().unwrap();
+        for (flag, extra) in [
+            ("--host-reserve-mib", vec!["--host-reserve-mib", "-1"]),
+            ("--conversation-cache-mib", vec!["--conversation-cache-mib", "-1"]),
+            ("--host-reserve-mib", vec!["--no-auto-fit", "--host-reserve-mib", "-1"]),
+            ("--conversation-cache-mib", vec!["--no-auto-fit", "--conversation-cache-mib", "-1"]),
+        ] {
+            let mut argv = vec!["crucible".into(), "--offline".into(), "--no-state-dir".into(), path.into()];
+            argv.extend(extra.into_iter().map(String::from));
+            let err = prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default())
+                .expect_err(&format!("expected negative {flag} rejection for {argv:?}"));
+            assert!(err.contains(flag), "expected {flag} in error: {err}");
+        }
+    }
 }

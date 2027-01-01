@@ -117,6 +117,21 @@ const BETWEEN_TAGS: [&str; 8] = [
 const BODY_CLOSE_TAGS: [&str; 2] = [END_MESSAGE, EOS_TOKEN];
 const BODY_CLOSE_MAX_LEN: usize = if END_MESSAGE.len() > EOS_TOKEN.len() { END_MESSAGE.len() } else { EOS_TOKEN.len() };
 
+/// Start of a trailing incomplete special tag in truncated header prose, if one is at the end.
+fn partial_special_tag_start(text: &str) -> Option<usize> {
+    text.match_indices('<').find_map(|(index, _)| {
+        let suffix = &text[index..];
+        BETWEEN_TAGS.iter().any(|tag| tag.starts_with(suffix)).then_some(index)
+    })
+}
+
+/// Whether `text` could be a partial tool header name (`[A-Za-z0-9_.-]+`, up to `MAX_HEADER_NAME_BYTES`).
+fn is_plausible_header_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_HEADER_NAME_BYTES
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Look up an Inkling 2 special token's vocabulary ID.
 pub fn special_token_id(token: &str) -> Option<u32> {
     SPECIAL_IDS.iter().find_map(|&(name, id)| (name == token).then_some(id))
@@ -299,6 +314,7 @@ pub struct Inkling2StreamParser {
     /// group_text ends with a payload. A newline then separates the next payload.
     after_payload: bool,
     forms: CallForms,
+    ignore_eos: bool,
 }
 
 impl Default for Inkling2StreamParser {
@@ -324,11 +340,17 @@ impl Inkling2StreamParser {
             run_at: 0,
             after_payload: false,
             forms: CallForms::default(),
+            ignore_eos: false,
         }
     }
 
     pub fn with_forms(self, forms: CallForms) -> Self {
         Inkling2StreamParser { forms, ..self }
+    }
+
+    /// Keep the reply open after an end token. The text of the end marker from other tokens is then part of the output.
+    pub fn with_ignore_eos(self, ignore_eos: bool) -> Self {
+        Inkling2StreamParser { ignore_eos, ..self }
     }
 
     pub fn stopped(&self) -> bool {
@@ -348,15 +370,21 @@ impl Inkling2StreamParser {
     /// Feed a decoded text piece together with its optional vocabulary token ID.
     ///
     /// If `token_id == Some(EOS_TOKEN_ID)` (`200006`) and `text` does not already contain `<|content_model_end_sampling|>`,
-    /// EOS is injected so callers using `skip_special_tokens=true` still stop deterministically.
+    /// EOS is injected so callers using `skip_special_tokens=true` still stop deterministically. With `ignore_eos`, the
+    /// marker is removed instead. Text in front of it stays: it can be the rest of a UTF-8 character.
     pub fn feed_token(&mut self, token_id: Option<u32>, text: &str) -> Inkling2Delta {
         let mut delta = Inkling2Delta::default();
         if self.state == ParserState::Stopped {
             return delta;
         }
-        self.buf.push_str(text);
-        if token_id == Some(EOS_TOKEN_ID) && !text.contains(EOS_TOKEN) {
-            self.buf.push_str(EOS_TOKEN);
+        let is_eos = token_id == Some(EOS_TOKEN_ID);
+        if self.ignore_eos && is_eos {
+            self.buf.push_str(text.strip_suffix(EOS_TOKEN).unwrap_or(text));
+        } else {
+            self.buf.push_str(text);
+            if is_eos && !text.contains(EOS_TOKEN) {
+                self.buf.push_str(EOS_TOKEN);
+            }
         }
         self.pump(&mut delta);
         delta
@@ -377,8 +405,19 @@ impl Inkling2StreamParser {
                         self.reasoning_content.push_str(&remaining);
                         tail_reasoning.push_str(&remaining);
                     }
-                    // Between messages, pump retains only a possible header, never ordinary body text.
-                    ParserState::Between if truncated => {}
+                    // Between messages, pump retains a possible header or partial tag. On length truncation,
+                    // flush non-tag prose after a complete <|message_model|> header, hold plausible tool header
+                    // names, and never leak a partial tag.
+                    ParserState::Between if truncated => {
+                        if let Some(rest) = remaining.strip_prefix(MESSAGE_MODEL) {
+                            let end = partial_special_tag_start(rest).unwrap_or(rest.len());
+                            let prose = &rest[..end];
+                            if !prose.is_empty() && !is_plausible_header_name(prose) {
+                                self.keep_content(prose);
+                                tail_content.push_str(prose);
+                            }
+                        }
+                    }
                     ParserState::Between | ParserState::Content => {
                         self.keep_content(&remaining);
                         tail_content.push_str(&remaining);
@@ -462,11 +501,20 @@ impl Inkling2StreamParser {
         }
     }
 
+    /// The tags that end a message body.
+    fn body_close_tags(&self) -> &'static [&'static str] {
+        if self.ignore_eos {
+            &[END_MESSAGE]
+        } else {
+            &BODY_CLOSE_TAGS
+        }
+    }
+
     fn step_between(&mut self, delta: &mut Inkling2Delta) -> bool {
         if self.buf.is_empty() {
             return false;
         }
-        if self.buf.starts_with(EOS_TOKEN) {
+        if !self.ignore_eos && self.buf.starts_with(EOS_TOKEN) {
             self.stop_on_eos();
             return false;
         }
@@ -482,7 +530,8 @@ impl Inkling2StreamParser {
         if self.buf.starts_with(MESSAGE_MODEL) {
             return self.step_message_model_header(delta);
         }
-        if BETWEEN_TAGS.iter().any(|tag| tag.starts_with(self.buf.as_str())) {
+        let mut tags = BETWEEN_TAGS.iter().filter(|tag| !(self.ignore_eos && **tag == EOS_TOKEN));
+        if tags.any(|tag| tag.starts_with(self.buf.as_str())) {
             return false;
         }
         let first_len = self.buf.chars().next().map_or(0, char::len_utf8);
@@ -512,17 +561,26 @@ impl Inkling2StreamParser {
             self.enter_state(next_state);
             return true;
         }
-        if lt_idx == 0 && after.starts_with(EOS_TOKEN) {
+        let may_end = !self.ignore_eos && lt_idx == 0;
+        if may_end && after.starts_with(EOS_TOKEN) {
             self.stop_on_eos();
             return false;
         }
-        let partial_open =
-            CONTENT_OPEN_TAGS.iter().any(|tag| tag.starts_with(after)) || (lt_idx == 0 && EOS_TOKEN.starts_with(after));
+        let partial_open = CONTENT_OPEN_TAGS.iter().any(|tag| tag.starts_with(after))
+            || (may_end && EOS_TOKEN.starts_with(after))
+            || BETWEEN_TAGS.iter().any(|tag| tag.len() > after.len() && tag.starts_with(after));
         if partial_open {
             return false;
         }
-        // Not a valid content tag after `<|message_model|><name>`: emit header+name as plain content and rescan at `<`.
-        self.emit_content(delta, header_len + lt_idx);
+        // Not a valid content tag after `<|message_model|><name>`: strip `<|message_model|>` when the prefix
+        // is ordinary prose (non-empty and not a plausible tool header name), otherwise keep raw fallback.
+        let prefix = &rest[..lt_idx];
+        if !prefix.is_empty() && !is_plausible_header_name(prefix) {
+            self.buf.drain(..header_len);
+            self.emit_content(delta, lt_idx);
+        } else {
+            self.emit_content(delta, header_len + lt_idx);
+        }
         true
     }
 
@@ -530,7 +588,8 @@ impl Inkling2StreamParser {
         if self.buf.is_empty() {
             return false;
         }
-        if let Some((pos, tag)) = find_earliest(&self.buf, &BODY_CLOSE_TAGS) {
+        let close_tags = self.body_close_tags();
+        if let Some((pos, tag)) = find_earliest(&self.buf, close_tags) {
             if pos > 0 {
                 if is_thinking {
                     self.emit_reasoning(delta, pos);
@@ -546,7 +605,7 @@ impl Inkling2StreamParser {
             self.state = ParserState::Between;
             return true;
         }
-        let hold = held_suffix(&self.buf, &BODY_CLOSE_TAGS);
+        let hold = held_suffix(&self.buf, close_tags);
         let emit_len = self.buf.len() - hold;
         if emit_len > 0 {
             if is_thinking {
@@ -560,7 +619,7 @@ impl Inkling2StreamParser {
 
     fn step_tool_json(&mut self, delta: &mut Inkling2Delta) -> bool {
         let scan_start = self.tool_scan_from.min(self.buf.len());
-        let Some((rel_pos, tag)) = find_earliest(&self.buf[scan_start..], &BODY_CLOSE_TAGS) else {
+        let Some((rel_pos, tag)) = find_earliest(&self.buf[scan_start..], self.body_close_tags()) else {
             let mut next = self.buf.len().saturating_sub(BODY_CLOSE_MAX_LEN - 1);
             while next > 0 && !self.buf.is_char_boundary(next) {
                 next -= 1;

@@ -1,11 +1,12 @@
 // Changed in 2026 by the two-GPU split fork, not by the Crucible authors. See docs/SPLIT.md.
-//! Nano Preview admission for uniform slots. The four header hashes bind the memory plan to all 60,861
+//! Nano Preview admission for the shared KV pool. [`flash`] holds the Flash 422B plan.
+//! Four header hashes bind the Nano memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
 use super::family::FamilyId;
 use super::options::{Args, VisionMode};
 use super::uma_fit::{budget_for_family, reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
-pub use crucible_chat::nemochonk::is_nano;
+pub use crucible_chat::nemochonk::{is_flash, is_nano, is_nemochonk};
 use crucible_chat::{pyjson, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -41,6 +42,8 @@ const GDP_CHECKPOINT: u64 = 31_666_176;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
 mod draft_fit;
+pub mod flash;
+pub(super) const FAMILY: FamilyId = FamilyId::NemoChonk;
 const DFLASH_DEFAULT_GLOBAL_WINDOW: u64 = 4096;
 const DFLASH_MAX_CONFIG_BYTES: u64 = MIB;
 
@@ -81,20 +84,23 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
         return Err(format!("NemoChonk --dflash must be an existing directory: {}", dir.display()));
     }
     let cfg_path = dir.join("config.json");
-    let cfg_meta = std::fs::metadata(&cfg_path)
-        .map_err(|_| format!("NemoChonk --dflash {} has no config.json", dir.display()))?;
-    if !cfg_meta.is_file() || cfg_meta.len() == 0 || cfg_meta.len() > DFLASH_MAX_CONFIG_BYTES {
+    let text = crucible_chat::fs_bounded::read_regular_utf8_bounded(&cfg_path, DFLASH_MAX_CONFIG_BYTES)
+        .map_err(|e| format!("NemoChonk --dflash cannot read regular config.json: {e}"))?;
+    if text.is_empty() {
         return Err(format!("NemoChonk --dflash {} has an invalid config.json", dir.display()));
     }
     let st_path = dir.join("model.safetensors");
-    let st_meta = std::fs::metadata(&st_path)
-        .map_err(|_| format!("NemoChonk --dflash {} has no model.safetensors", dir.display()))?;
-    if !st_meta.is_file() || st_meta.len() == 0 {
+    let (_st_file, st_len) = crucible_chat::fs_bounded::open_regular_file(&st_path)
+        .map_err(|_| format!("NemoChonk --dflash {} has no regular model.safetensors", dir.display()))?;
+    if st_len == 0 {
         return Err(format!("NemoChonk --dflash {} has an empty model.safetensors", dir.display()));
     }
-    let text = std::fs::read_to_string(&cfg_path)
-        .map_err(|e| format!("NemoChonk --dflash cannot read config.json: {e}"))?;
-    let Value::Dict(root) = pyjson::loads(&text).map_err(|e| format!("NemoChonk --dflash invalid config.json: {e}"))? else {
+    let Value::Dict(root) = pyjson::loads_with_limits(
+        &text,
+        pyjson::LoadOptions::default(),
+        crucible_chat::fs_bounded::CONFIG_JSON_LIMITS,
+    )
+    .map_err(|e| format!("NemoChonk --dflash invalid config.json: {e}"))? else {
         return Err("NemoChonk --dflash config.json root must be a JSON object".into());
     };
     let arch_ok = root
@@ -180,7 +186,7 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
         inter: int_in(&root, "intermediate_size")?, block: block_size, rank, kernel,
         conv: 2 * kernel * (hidden / group), feature: taps * hidden,
     };
-    Ok(geometry.budget(kv_bytes_per_slot, st_meta.len(), exact_mode()?))
+    Ok(geometry.budget(kv_bytes_per_slot, st_len, exact_mode()?))
 }
 
 // Header size without length, payload size, and digest of the length and header.
@@ -193,9 +199,8 @@ const SHARDS: [(u64, u64, &str); 4] = [
 
 fn check_prefix(root: &Path, name: &str, length: u64, prefix: u64, digest: &str) -> Result<(), String> {
     let invalid = || format!("NemoChonk: missing, incomplete, or unsupported {name} (expected Nano Preview)");
-    let file = std::fs::File::open(root.join(name)).map_err(|_| invalid())?;
-    let metadata = file.metadata().map_err(|_| invalid())?;
-    if !metadata.is_file() || metadata.len() != length {
+    let (file, file_len) = crucible_chat::fs_bounded::open_regular_file(&root.join(name)).map_err(|_| invalid())?;
+    if file_len != length {
         return Err(invalid());
     }
     let mut hash = Sha256::new();
@@ -338,7 +343,7 @@ pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> R
 
 fn check_streams(streams: i64) -> Result<(), String> {
     if !(1..=MAX_STREAMS).contains(&streams) {
-        return Err(format!("NemoChonk needs --streams in 1..={MAX_STREAMS}."));
+        return Err("Invalid NemoChonk engine step width.".into());
     }
     Ok(())
 }
@@ -410,7 +415,7 @@ pub fn unified_kv_pool_pages(
 
 /// Return minimum device bytes before the host cache and reserve for default (`exact = false`) or
 /// uncompressed (`exact = true`, `CRUCIBLE_EXACT=1`) weight packing, with optional `--vision`.
-/// Unified dynamic paged KV pool shares physical pages across 1..16 streams without static per-slot waste.
+/// The engine step width determines the private workspace. All requests share the KV pages.
 pub fn admit_layout_for(
     host: &HostMemory,
     ctx: i64,
@@ -436,12 +441,6 @@ struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    fn available(&self) -> Result<u64, String> {
-        self.host.mem_available_kb
-            .and_then(|_| budget_for_family(self.host, FamilyId::NemoChonk))
-            .ok_or_else(|| "NemoChonk: cannot determine available UMA memory".into())
-    }
-
     fn check(&self, streams: i64, mode: AdmissionMode) -> Result<(UmaBudget, u64), String> {
         check_streams(streams)?;
         if !(0..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&self.cache_mib) {
@@ -481,7 +480,7 @@ impl Admission<'_> {
             cache: super::memory_fit::checkpoint_peak(self.cache_mib as u64 * MIB, GDP_CHECKPOINT)
                 + self.dflash.map_or(0, |df| df.snapshot_bytes()), reserve,
         };
-        let available = self.available()?;
+        let available = available_bytes(self.host)?;
         // LoadDFlash releases the FP32 host weights before CreateSession allocates the remaining slots.
         if let Some(df) = self.dflash {
             let load = base.saturating_add(df.load_bytes).saturating_add(reserve);
@@ -491,7 +490,7 @@ impl Admission<'_> {
             }
         }
         if need.total() > available {
-            let layout = format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}");
+            let layout = format!("NemoChonk UMA memory fit refused: --ctx {ctx}");
             return Err(need.refusal(&layout, available));
         }
         Ok((need, available))
@@ -580,7 +579,7 @@ impl Admission<'_> {
     /// The highest stream count that fits on both devices, and its device bytes. Without a reading of the card
     /// (`card_free` is None) only the host is checked here.
     fn select_split(&self, explicit: Option<i64>, card_free: Option<u64>, hot: u64, vision: bool) -> Result<(i64, u64), String> {
-        let host_free = self.available()?;
+        let host_free = available_bytes(self.host)?;
         let mut last_err = String::new();
         for streams in self.candidates(explicit) {
             let (card, host) = self.split_budgets(streams, hot, vision)?;
@@ -760,19 +759,18 @@ pub(super) struct Layout {
     pub device: u64,
     pub vision: bool,
     pub vision_degraded: bool,
+    /// The conversation cache for a start that does not set one.
+    pub cache: i64,
+    /// The draft and tower files of a Flash start.
+    pub flash: Option<flash::Sidecars>,
 }
 
 /// Target multi-stream default by host UMA memory class (auto-fitted downward on tight memory).
 pub fn default_streams_for_class(class: MemoryClass) -> i64 {
-    match class {
-        MemoryClass::Full128G => 8,
-        MemoryClass::Mid96G => 4,
-        MemoryClass::Low64G | MemoryClass::Small | MemoryClass::Unknown => 2,
-    }
+    class.step_width()
 }
 
-/// Choose the highest multi-stream count up to the host class target that fits UMA admission.
-/// Explicit `--streams` callers bypass this helper and fail closed on the exact requested count.
+/// Choose the widest engine step on the host class ladder that fits UMA admission.
 pub fn auto_fit_streams(
     host: &HostMemory,
     ctx: i64,
@@ -789,20 +787,14 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     preflight_with_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref(), SplitStart::from_env()?)
 }
 
-fn preflight_with_env(
-    root: &Path,
-    args: &Args,
-    host: &HostMemory,
-    trunk_env: Option<&std::ffi::OsStr>,
-    split: SplitStart,
-) -> Result<Layout, String> {
-    let explicit_streams = args.int("streams");
-    if let Some(s) = explicit_streams {
+/// Refuse the slot options that no NemoChonk engine has.
+fn check_slot_options(args: &Args) -> Result<(), String> {
+    if let Some(s) = args.int("streams") {
         check_streams(s)?;
     }
     super::run::validate_family_flags(FamilyId::NemoChonk, args)?;
     if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 {
-        return Err("NemoChonk requires equal batch slots. Do not use --serial or short slots.".into());
+        return Err("NemoChonk does not support --short-streams or --short-ctx.".into());
     }
     if args.int("slot_checkpoints").unwrap_or(0) != 0 {
         return Err("NemoChonk does not support --slot-checkpoints.".into());
@@ -821,6 +813,71 @@ fn preflight_with_env(
             return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
         }
     }
+    Ok(())
+}
+
+/// The memory to keep free, in MiB. DEFAULT applies without a reserve option.
+fn resolve_reserve(args: &Args, default: i64) -> Result<i64, String> {
+    let mem_reserve_mib = match args.int("memory_reserve_gib") {
+        Some(g) if (1..=128).contains(&g) => Some(g * 1024),
+        Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
+        None => None,
+    };
+    let explicit_host = args.int("host_reserve_mib");
+    let explicit_adm = args.int("admission_reserve_mib");
+    let host_reserve = explicit_host.or(mem_reserve_mib).unwrap_or(default);
+    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
+        return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
+    }
+    let admission_reserve = explicit_adm.or(mem_reserve_mib).unwrap_or(host_reserve);
+    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&admission_reserve) {
+        return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
+    }
+    // An explicit --admission-reserve-mib without --host-reserve-mib wins over --memory-reserve-gib or the default.
+    Ok(if explicit_adm.is_some() && explicit_host.is_none() {
+        admission_reserve
+    } else {
+        admission_reserve.max(host_reserve)
+    })
+}
+
+fn available_bytes(host: &HostMemory) -> Result<u64, String> {
+    host.mem_available_kb
+        .and_then(|_| budget_for_family(host, FAMILY))
+        .ok_or_else(|| "NemoChonk: cannot determine available UMA memory".into())
+}
+
+fn resolve_resume(args: &Args, cache_mib: i64) -> bool {
+    let replay = args.int("session_replay").unwrap_or(i64::from(cache_mib != 0));
+    args.int("slot_resume").unwrap_or(replay) != 0
+}
+
+fn resolve_vision_mode(args: &Args) -> VisionMode {
+    match VisionMode::from_args(args) {
+        VisionMode::Auto if super::options::vision_required_by_flags(args) => VisionMode::On,
+        mode => mode,
+    }
+}
+
+fn preflight_with_env(
+    root: &Path,
+    args: &Args,
+    host: &HostMemory,
+    trunk_env: Option<&std::ffi::OsStr>,
+    split: SplitStart,
+) -> Result<Layout, String> {
+    check_slot_options(args)?;
+    if is_flash(root) {
+        if split.mode != SplitMode::Off {
+            return Err("NemoChonk Flash does not support the two-device split (CRUCIBLE_SPLIT).".into());
+        }
+        return flash::preflight(root, args, host);
+    }
+    for key in ["mtp", "vision_tower"] {
+        if args.str(key).is_some() {
+            return Err(format!("--{} requires a NemoChonk Flash checkpoint, not Nano", key.replace('_', "-")));
+        }
+    }
     let dflash = if let Some(raw) = args.str("dflash") {
         if args.str("draft_overlay").is_some() {
             return Err("NemoChonk cannot combine --dflash with --draft-overlay.".into());
@@ -836,40 +893,12 @@ fn preflight_with_env(
         }
         None
     };
-    let mem_reserve_mib = match args.int("memory_reserve_gib") {
-        Some(g) if (1..=128).contains(&g) => Some(g * 1024),
-        Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
-        None => None,
-    };
-    // Unified dynamic paged KV pool shares physical pages across 1..16 streams without dividing ctx.
+    let reserve = resolve_reserve(args, reserve_mib_for_class(host.class))?;
+    // The context limit applies to each request, independent of the engine step width.
     let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT);
-    let explicit_host = args.int("host_reserve_mib");
-    let explicit_adm = args.int("admission_reserve_mib");
-    let host_reserve = explicit_host
-        .or(mem_reserve_mib)
-        .unwrap_or_else(|| reserve_mib_for_class(host.class));
-    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
-        return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
-    }
-    let admission_reserve = explicit_adm.or(mem_reserve_mib).unwrap_or(host_reserve);
-    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&admission_reserve) {
-        return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
-    }
-    // An explicit --admission-reserve-mib without --host-reserve-mib wins over --memory-reserve-gib or class default.
-    let reserve = if explicit_adm.is_some() && explicit_host.is_none() {
-        admission_reserve
-    } else {
-        admission_reserve.max(host_reserve)
-    };
     let cache = args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB);
-    let replay = args.int("session_replay").unwrap_or(i64::from(cache != 0));
-    let resume = args.int("slot_resume").unwrap_or(replay) != 0;
-    let mode = match super::options::VisionMode::from_args(args) {
-        super::options::VisionMode::Auto if super::options::vision_required_by_flags(args) => {
-            super::options::VisionMode::On
-        }
-        mode => mode,
-    };
+    let resume = resolve_resume(args, cache);
+    let mode = resolve_vision_mode(args);
     let (_, _, min_segments) = args.kv_pool_controls()?;
     let cli_trunk = args.str("trunk");
     let effective_trunk = cli_trunk.as_deref().map(std::ffi::OsStr::new).or(trunk_env);
@@ -887,14 +916,14 @@ fn preflight_with_env(
     };
     let (streams, device, vision, vision_degraded) = if split.mode == SplitMode::TwoGpu {
         let vision = mode == VisionMode::On;
-        let (streams, device) = fit.select_split(explicit_streams, split.card_free, split.hot, vision)?;
+        let (streams, device) = fit.select_split(args.int("streams"), split.card_free, split.hot, vision)?;
         (streams, device, vision, false)
     } else {
         // In loopback one device holds everything, as in the integrated run.
-        fit.select(explicit_streams, mode)?
+        fit.select(args.int("streams"), mode)?
     };
     check_snapshot(root)?;
-    Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
+    Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded, cache: DEFAULT_CACHE_MIB, flash: None })
 }
 
 pub fn admit_for_vision_mode(
@@ -1334,7 +1363,7 @@ mod tests {
         let pages_16_vis = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 16, true, 4096, DEFAULT_CACHE_MIB, mode_vis).unwrap();
         assert!(pages_16_vis * PAGE_BUDGET_BYTES >= 45 * (1u64 << 30), "expected >= 45 GiB for 16 streams + vision");
 
-        // 17 streams is rejected cleanly.
+        // The raw workspace estimator accepts engine widths only. The CLI handles larger legacy hints.
         assert!(unified_kv_pool_pages(&host_128, MAX_CONTEXT, 17, true, 4096, DEFAULT_CACHE_MIB, mode_text).is_err());
     }
 

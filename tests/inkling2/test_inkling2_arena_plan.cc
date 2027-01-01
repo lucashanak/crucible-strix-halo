@@ -43,6 +43,58 @@ static void TestMiniExl3Plan() {
               double(plan.arena2_small_embed) / double(1ULL << 20));
 }
 
+static void TestStaticLookahead() {
+  // Model the device arena with addresses only. Its upload order differs from the consume order.
+  struct Matrix {
+    int in_dim, out_dim, k;
+    const uint32_t* tiles;
+    const uint16_t* suh;
+    const uint16_t* svh;
+    bool IsExl3() const { return k && tiles; }
+  };
+  struct Layer { Matrix wq, wk, wv, wo, gate_attn, wr; };
+  constexpr auto g = kInkling2Mini;
+  constexpr uintptr_t base = 0x100000;
+  size_t used = 0;
+  auto matrix = [&](int in, int out) {
+    const auto* tiles = reinterpret_cast<const uint32_t*>(base + used);
+    used += Exl3MatrixBytes(in, out, 6);
+    return Matrix{in, out, 6, tiles, reinterpret_cast<const uint16_t*>(base + used - 2 * (in + out)),
+                  reinterpret_cast<const uint16_t*>(base + used - 2 * out)};
+  };
+  std::vector<Layer> layers(g.layers);
+  for (auto& l : layers) {
+    l = {matrix(2304, 3072), matrix(2304, 1024), matrix(2304, 1024),
+         matrix(3072, 2304), matrix(2304, 3072), matrix(2304, 384)};
+  }
+  auto plan = [&] { return PlanInkling2Lookahead(g, layers, reinterpret_cast<const uint8_t*>(base), used); };
+  const auto spans = plan();
+  assert(spans.size() == 48 * 6);
+  size_t pos = 0, index = 0;
+  for (const auto& step : g.BuildSchedule()) {
+    const auto& l = layers[step.phys];
+    for (const auto* m : {&l.wq, &l.wk, &l.wv, &l.wr, &l.gate_attn, &l.wo}) {
+      const auto& span = spans[index++];
+      assert(span.tiles == m->tiles && span.first == pos);
+      assert(span.bytes == Exl3MatrixBytes(m->in_dim, m->out_dim, 6));
+      pos += span.bytes;
+    }
+  }
+  assert(pos == 48 * 20178688u);
+  for (int i : {18, 30}) {
+    assert(spans[6 * i].tiles == spans[6 * 6].tiles);
+    assert(spans[6 * i].first > spans[6 * (i - 1)].first);
+  }
+  --used;
+  assert(plan().empty());  // Last scale would leave the arena.
+  ++used;
+  layers[7].wo.svh = layers[7].wv.svh;
+  assert(plan().empty());  // The helper needs contiguous tiles and scales.
+  layers[7].wo = layers[6].wo;
+  layers[7].wq.tiles = nullptr;
+  assert(plan().empty());
+}
+
 static void TestTinyDensePlan() {
   const auto plan = PlanInkling2DenseArenas(kInkling2Tiny);
   assert(plan.arena0_moe_layers.size() == 8);
@@ -224,6 +276,60 @@ static void TestKvFormatBytes() {
     assert(packed.kv_pool_bytes == bf16 && full.kv_pool_bytes == 2 * bf16);
     assert(packed.conv_pool_bytes == full.conv_pool_bytes);  // The convolution rings stay FP32.
   }
+}
+
+static void TestPagedStorage() {
+  const auto& g = kInkling2Mini;
+  for (auto format : {KvFormat::kBf16, KvFormat::kF32}) {
+    for (int ctx : {1, 63, 64, 65, 1024, 65536, 65537}) {
+      const auto dense = PlanInkling2StateBytes(g, ctx, format);
+      const auto paged = PlanInkling2StateBytes(g, ctx, format, true);
+      const size_t row = 1024 * KvElemBytes(format);
+      assert(paged.kv_pool_bytes == 80 * row * std::min(ctx, g.sliding_window));
+      assert(dense.kv_pool_bytes - paged.kv_pool_bytes == 16 * row * ctx);
+      assert(dense.conv_pool_bytes == paged.conv_pool_bytes);
+      assert(dense.page_table_bytes == 0);
+      assert(paged.page_table_bytes == ((ctx + 63) / 64 + 1) * sizeof(uint8_t*));
+    }
+  }
+}
+
+template <class Kv>
+static void TestPagedRows() {
+  constexpr int width = 7, visits = 8;
+  constexpr int plane = 64 * width, page = visits * 2 * plane;
+  std::vector<Kv> storage(4 * page);
+  uint8_t* table[4];
+  for (int i = 0; i < 4; ++i) table[i] = reinterpret_cast<uint8_t*>(storage.data() + i * page);
+  for (int visit = 0; visit < visits; ++visit) {
+    const KvPages pages{table, visit};
+    // Keep the same captured view through each remap, including a speculative overflow page.
+    for (int pass = 0; pass < 4; ++pass) {
+      std::rotate(table, table + 1, table + 4);
+      for (int pos = 0; pos < 256; ++pos) {
+        auto row = pages.Row<Kv>(nullptr, nullptr, pos, width);
+        const int physical = (pos / 64 + pass + 1) % 4;
+        Kv* expected = storage.data() + physical * page + visit * 2 * plane + (pos % 64) * width;
+        assert(row.k == expected && row.v == expected + plane);
+        row.k[width - 1] = Kv(pos);
+        row.v[0] = Kv(255 - pos);
+      }
+      for (int wave = 0; wave < 8; ++wave) {
+        for (int pk = wave; pk < 239;) {
+          const auto run = AttentionSpan(pk, 0, 239, 0, true, false, true);
+          assert(run.offset == pk && !run.staged && run.keys > 0);
+          const auto first = pages.Row<const Kv>(nullptr, nullptr, run.offset, width);
+          for (int i = 0; i < run.keys; ++i, pk += 8) {
+            assert(pk < 239 && pk / 64 == run.offset / 64);
+            assert(first.k[i * 8 * width + width - 1] == Kv(pk));
+            assert(first.v[i * 8 * width] == Kv(255 - pk));
+          }
+        }
+      }
+    }
+  }
+  const auto flat = KvPages{}.Row(storage.data(), storage.data() + page, 65, width);
+  assert(flat.k == storage.data() + 65 * width && flat.v == flat.k + page);
 }
 
 static void TestExl3ChunkRows() {
@@ -439,7 +545,30 @@ static void TestAttentionSpans() {
   }
 }
 
+// A producer stores four adjacent halves. The GEMM reads each 16-column fragment
+// from consecutive rows. A short final group has no room for padded rows.
+static void TestWmmaPackedRows() {
+  for (int rows = 1; rows <= 128; ++rows) {
+    const int tile = WmmaGroupRows(rows);
+    assert((tile == 32 || tile == 64 || tile == 128) && rows <= tile);
+    assert(tile == 32 || rows > tile / 2);
+    for (int width : {128, 1152, 2304, 3072}) {
+      for (int column = 0; column < width; column += 16) {
+        size_t next = size_t(column) * rows;
+        for (int row = 0; row < rows; ++row) {
+          for (int lane = 0; lane < 4; ++lane) {
+            assert(WmmaPackedOffset(row, column + 4 * lane, rows) == next);
+            next += 4;
+          }
+        }
+        assert(next <= size_t(rows) * width);
+      }
+    }
+  }
+}
+
 int main() {
+  TestWmmaPackedRows();
   // Two padded planes must fit in the idle gate/up allocation, including a partial batch.
   static_assert(SwaChunkPitch(1024, 65, 65 * 1088) == 1088);
   static_assert(SwaChunkPitch(1024, 65, 65 * 1088 - 1) == 1024);
@@ -449,6 +578,9 @@ int main() {
   static_assert(SwaChunkPitch(1 << 20, 1, 1 << 21) == 1 << 20);
   TestAttentionSpans();
   TestAttentionStorage();
+  TestPagedStorage();
+  TestPagedRows<uint16_t>();
+  TestPagedRows<float>();
   TestExpertGroupBounds();
   TestSplitVerifyShape();
   TestVerifySlotSplits();
@@ -460,6 +592,7 @@ int main() {
   TestExl3ChunkRows();
   TestPhaseRouteCapacity();
   TestMiniExl3Plan();
+  TestStaticLookahead();
   TestTinyDensePlan();
   TestRepackExl3Tiles();
   TestRound1OverflowAndBoundsRegressions();

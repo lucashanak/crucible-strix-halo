@@ -195,6 +195,29 @@ impl Args {
     pub fn int(&self, dest: &str) -> Option<i64> {
         self.get(dest).int()
     }
+    /// Resolve the legacy hint before either startup path sizes a workspace. An oversized hint
+    /// must not force the widest step: it can require more private MTP state than the host has.
+    /// Return true when zero-config must also remove the hint from the server command line.
+    pub(super) fn normalize_streams(
+        &mut self,
+        family: super::family::FamilyId,
+        loop_adapter: bool,
+    ) -> Result<bool, &'static str> {
+        let Some(n) = self.int("streams") else { return Ok(false) };
+        if self.flag("serial") {
+            return Err("--serial runs one request at a time; do not use it with --streams");
+        }
+        let width = family.paged_step_width(loop_adapter, self.int("short_streams").unwrap_or(0), self.flag("dflash_tree"));
+        match width {
+            Some(max) if n > max => {
+                self.set("streams", Arg::None);
+                Ok(true)
+            }
+            None if n > 16 => Err("Static backends require --streams in 1..16"),
+            _ => Ok(false),
+        }
+    }
+
     /// The idle delay, the age limit of cold pages (None: off) and the segment floor.
     pub(super) fn kv_pool_controls(&self) -> Result<(Option<f64>, Option<f64>, u64), &'static str> {
         let idle = self.get("kv_idle_shrink_seconds").float();
@@ -351,6 +374,20 @@ mod tests {
     }
 
     #[test]
+    fn paged_stream_hints_parse_positive_legacy_values_only() {
+        let p = parser("crucible", "test", 100);
+        let parse = |s: &str| p.parse_args(&["model".into(), "--streams".into(), s.into()]);
+        assert_eq!(Args(p.parse_args(&["model".into()]).unwrap()).int("streams"), None);
+        for (s, count) in [("1", 1), ("+17", 17), ("8_192", 8192), ("9223372036854775808", i64::MAX)] {
+            assert_eq!(Args(parse(s).unwrap()).int("streams"), Some(count));
+        }
+        for s in ["0", "-0", "-1", "1.5", "not-a-number"] {
+            assert!(parse(s).is_err(), "{s}");
+        }
+        assert!(help_of("streams").contains("does not limit"));
+    }
+
+    #[test]
     fn state_dir_help_distinguishes_paged_and_legacy_files() {
         let help = parser("crucible-server", "test", 80).format_help();
         let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -373,6 +410,42 @@ mod tests {
         let p = parser("crucible-server", "0.44.0", 80);
         let parsed = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("parse"));
         assert_eq!(parsed.int("mtp_window"), None);
+    }
+
+    fn help_of(dest: &str) -> String {
+        let actions = parser("crucible", "0", 100).actions;
+        actions.into_iter().find(|a| a.dest == dest).and_then(|a| a.help).unwrap_or_else(|| panic!("{dest} has no help"))
+    }
+
+    #[test]
+    fn the_vision_max_pixels_help_gives_the_default_of_each_family() {
+        use crate::cli::family::{FamilyId, VisionTemplate};
+        use std::collections::BTreeSet;
+        let help = help_of("vision_max_pixels");
+        let named: BTreeSet<i64> = help
+            .split(|c: char| !c.is_ascii_digit() && c != '*')
+            .filter_map(|word| word.split_once('*'))
+            .map(|(w, h)| w.parse::<i64>().unwrap() * h.parse::<i64>().unwrap())
+            .collect();
+        let templates = FamilyId::ALL.map(|id| id.caps().vision_template);
+        let defaults: BTreeSet<i64> = templates
+            .into_iter()
+            .filter(|template| *template != VisionTemplate::None)
+            .map(|template| template.vision_family().max_pixels)
+            .collect();
+        assert_eq!(named, defaults, "{help}");
+    }
+
+    #[test]
+    fn the_allowed_host_help_gives_the_default_list_of_a_server_without_a_key() {
+        let help = help_of("allowed_host");
+        let (_, default) = help.split_once("Default").expect("the help names the default");
+        for name in ["localhost", "127.0.0.1", "[::1]", "--host", "--api-key-file"] {
+            assert!(default.contains(name), "{name}: {help}");
+        }
+        assert!(!help.contains("CRUCIBLE_CONTAINER_OPEN_BIND"), "{help}");
+        assert!(help.contains("excluding 0.0.0.0 and ::"), "{help}");
+        assert!(help.ends_with("Default with --api-key-file is any Host."), "{help}");
     }
 
     #[test]

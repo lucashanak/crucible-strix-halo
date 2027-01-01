@@ -91,9 +91,9 @@ proptest! {
         structured in any::<bool>(),
     ) {
         let mut tools = vec![];
-        for (i, (explicit, bounded)) in flags.iter().enumerate() {
-            // The raw XML parameter format cannot encode a string length constraint.
-            let schema = if *bounded { j(r#"{"type":"string","maxLength":5}"#) } else { j(r#"{"type":"integer"}"#) };
+        for (i, (explicit, tagged)) in flags.iter().enumerate() {
+            // A raw XML parameter cannot hold the '<' that this pattern needs.
+            let schema = if *tagged { j(r#"{"type":"string","pattern":"^<a$"}"#) } else { j(r#"{"type":"integer"}"#) };
             let params = dict! {"type" => "object", "properties" => dict! {"x" => schema}};
             tools.push(Value::Dict(dict! {"type" => "function", "name" => format!("f{i}"), "parameters" => params,
                 "strict" => explicit.map(Value::Bool).unwrap_or(Value::Null)}));
@@ -105,16 +105,16 @@ proptest! {
         options.structured = structured;
         let request = validate_request(&chat, "chat", &options);
         // ANTHROPIC-04: engines without structured output skip grammar checks on strict tools.
-        if structured && flags.iter().any(|(flag, bounded)| flag == &Some(true) && *bounded) {
+        if structured && flags.iter().any(|(flag, tagged)| flag == &Some(true) && *tagged) {
             let err = request.unwrap_err();
             prop_assert_eq!(err.param.as_deref(), Some("tools"));
             prop_assert_eq!(err.status, 400);
         } else {
             let request = responses_strict::prompt_request(request.unwrap(), &api);
-            let prompt = request.render_tools.as_ref().unwrap_or(&request.tools);
+            let prompt = request.render_tools.as_deref().unwrap_or(&request.tools);
             prop_assert_eq!(prompt.len(), flags.len());
-            for (i, (flag, bounded)) in flags.iter().enumerate() {
-                prop_assert_eq!(strict(&request.tools[i]), Some(flag.unwrap_or(structured && !bounded)));
+            for (i, (flag, tagged)) in flags.iter().enumerate() {
+                prop_assert_eq!(strict(&request.tools[i]), Some(flag.unwrap_or(structured && !tagged)));
                 prop_assert_eq!(strict(&prompt[i]), if structured { None } else { *flag });
             }
         }
@@ -176,5 +176,51 @@ proptest! {
         for chat in [a, b] {
             assert_py_eq(chat.get("messages").unwrap(), &messages);
         }
+    }
+}
+
+#[test]
+fn strict_defaults_align_with_request_wide_tag_budget_and_envelope() {
+    let ref_params = |count: usize, target: Value| {
+        let names: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+        let props: crucible_server::Dict = names
+            .iter()
+            .map(|k| (k.clone(), Value::Dict(dict! {"$ref" => "#/$defs/a"})))
+            .collect();
+        Value::Dict(dict! {
+            "type" => "object", "properties" => props,
+            "required" => names.into_iter().map(Value::str).collect::<Vec<_>>(),
+            "$defs" => dict! {"a" => target},
+        })
+    };
+    let ipv6 = j(r#"{"type":"array","items":{"type":"string","format":"ipv6"}}"#);
+    // Parallel Qwen single unset tool with 17 $ref ipv6 fields falls back cleanly instead of HTTP 400.
+    let api = Value::Dict(dict! {
+        "input" => "hi",
+        "tools" => vec![Value::Dict(dict! {
+            "type" => "function", "name" => "f", "parameters" => ref_params(17, ipv6.clone()),
+        })],
+    });
+    let mut chat = responses_api::chat_body(&api).unwrap();
+    responses_strict::strict_default(&mut chat, true, None);
+    let req = validate_request(&chat, "chat", &opts("test")).unwrap();
+    assert_eq!(strict(&req.tools[0]), Some(false));
+
+    // Sequential multi-tool accumulation across Qwen, Hy4, and DeepSeek-V4.1.
+    let pair = Value::Dict(dict! {
+        "input" => "hi",
+        "parallel_tool_calls" => false,
+        "tools" => vec![
+            Value::Dict(dict! {"type" => "function", "name" => "f", "parameters" => ref_params(17, ipv6.clone())}),
+            Value::Dict(dict! {"type" => "function", "name" => "g", "parameters" => ref_params(16, ipv6)}),
+        ],
+    });
+    for form in [None, Some("hy4"), Some("deepseekv41")] {
+        let mut options = opts("test");
+        options.call_form = form.map(str::to_owned);
+        let mut chat = responses_api::chat_body(&pair).unwrap();
+        responses_strict::strict_default(&mut chat, true, form);
+        let req = validate_request(&chat, "chat", &options).unwrap();
+        assert_eq!((strict(&req.tools[0]), strict(&req.tools[1])), (Some(true), Some(false)), "{form:?}");
     }
 }

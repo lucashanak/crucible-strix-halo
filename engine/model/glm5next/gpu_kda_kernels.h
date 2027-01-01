@@ -6,6 +6,7 @@
 
 #include "../../gfx1151/common.h"
 #include "f16_tiles.h"
+#include "gpu_lane_ops.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -71,11 +72,11 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepKernel(
 // Optional snap0 captures post-step-0 conv_state and raw_qkv_dst captures raw inputs x[1..T-2] so partial rejection
 // at any step n in 1..14 reconstructs conv_state bit-identically with ZERO extra DRAM reads!
 // Grid: ceil(channels / 256) blocks, Block: 256 threads (SCRATCH=0).
-__global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
+__device__ __forceinline__ void Glm5NextKdaShortConvBody(
     const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
     const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
     float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc,
-    float* __restrict__ snap0 = nullptr, float* __restrict__ raw_qkv_dst = nullptr, size_t raw_qkv_stride_f = 0) {
+    float* __restrict__ snap0, float* __restrict__ raw_qkv_dst, size_t raw_qkv_stride_f) {
   const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (c >= channels || T <= 0 || kernel_size <= 0) return;
 
@@ -135,6 +136,15 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
       }
     }
   }
+}
+
+__global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
+    const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
+    const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
+    float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc,
+    float* __restrict__ snap0 = nullptr, float* __restrict__ raw_qkv_dst = nullptr, size_t raw_qkv_stride_f = 0) {
+  Glm5NextKdaShortConvBody(x_txc, conv_weight_cxk, conv_bias_c, T, channels, kernel_size, apply_silu, conv_state_k1xc,
+                           out_txc, snap0, raw_qkv_dst, raw_qkv_stride_f);
 }
 
 // Parallel 16-token-tiled fused ShortConv4 + SiLU + per-head Q/K L2-norm + sigmoid(beta) for KDA prefill (T >= 16)!
@@ -203,10 +213,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillKer
       }
       float aq = yq * yq;
       float ak = yk * yk;
-      for (int off = 16; off > 0; off >>= 1) {
-        aq += __shfl_xor(aq, off, 32);
-        ak += __shfl_xor(ak, off, 32);
-      }
+      aq = LaneSum(aq);
+      ak = LaneSum(ak);
       if (lane == 0) {
         s_rq[warp] = aq;
         s_rk[warp] = ak;
@@ -258,10 +266,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillKer
       aq = fmaf(yq, yq, aq);
       ak = fmaf(yk, yk, ak);
     }
-    for (int off = 16; off > 0; off >>= 1) {
-      aq += __shfl_xor(aq, off, 32);
-      ak += __shfl_xor(ak, off, 32);
-    }
+    aq = LaneSum(aq);
+    ak = LaneSum(ak);
     if (lane == 0) {
       s_rq[warp] = aq;
       s_rk[warp] = ak;
@@ -354,10 +360,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillBf1
     }
     float aq = yq * yq;
     float ak = yk * yk;
-    for (int off = 16; off > 0; off >>= 1) {
-      aq += __shfl_xor(aq, off, 32);
-      ak += __shfl_xor(ak, off, 32);
-    }
+    aq = LaneSum(aq);
+    ak = LaneSum(ak);
     if (lane == 0) {
       s_rq[warp] = aq;
       s_rk[warp] = ak;
@@ -602,12 +606,10 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFgaBProjF16Kernel(
       if (nt > 3) a3 = fmaf(w, x3[k], a3);
     }
   }
-  for (int off = 16; off > 0; off >>= 1) {
-    a0 += __shfl_xor(a0, off, 32);
-    if (nt > 1) a1 += __shfl_xor(a1, off, 32);
-    if (nt > 2) a2 += __shfl_xor(a2, off, 32);
-    if (nt > 3) a3 += __shfl_xor(a3, off, 32);
-  }
+  a0 = LaneSum(a0);
+  if (nt > 1) a1 = LaneSum(a1);
+  if (nt > 2) a2 = LaneSum(a2);
+  if (nt > 3) a3 = LaneSum(a3);
   if (lane == 0) {
     dst[static_cast<size_t>(t0) * static_cast<size_t>(out_dim) + static_cast<size_t>(local_o)] = a0;
     if (nt > 1) dst[static_cast<size_t>(t0 + 1) * static_cast<size_t>(out_dim) + static_cast<size_t>(local_o)] = a1;
@@ -666,8 +668,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaFgaBProjF16LdsKernel(
   for (int i = 0; i < NT_CAP; ++i) {
     if (i < nt) {
       float s = acc[i];
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+      s = LaneSum(s);
       if (lane == 0) {
         dst[static_cast<size_t>(t0 + i) * static_cast<size_t>(out_dim) + static_cast<size_t>(local_o)] = s;
       }
@@ -765,12 +766,10 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Kernel(
       if (nt > 3) a3 = fmaf(w, x3[k], a3);
     }
   }
-  for (int off = 16; off > 0; off >>= 1) {
-    a0 += __shfl_xor(a0, off, 32);
-    if (nt > 1) a1 += __shfl_xor(a1, off, 32);
-    if (nt > 2) a2 += __shfl_xor(a2, off, 32);
-    if (nt > 3) a3 += __shfl_xor(a3, off, 32);
-  }
+  a0 = LaneSum(a0);
+  if (nt > 1) a1 = LaneSum(a1);
+  if (nt > 2) a2 = LaneSum(a2);
+  if (nt > 3) a3 = LaneSum(a3);
   if (lane == 0) {
     if (is_g) {
       out_g_txkw[static_cast<size_t>(t0) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = a0;
@@ -843,7 +842,7 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Batch16Kernel(
   const float bias = is_g ? 0.0f : (dt_bias_per_head ? dt_bias_hxd[h] : dt_bias_hxd[o]);
   for (int i = 0; i < nt; ++i) {
     float s = acc[i];
-    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+    s = LaneSum(s);
     if (lane == 0) {
       const size_t dst_off = static_cast<size_t>(t0 + i) * static_cast<size_t>(kw) + static_cast<size_t>(o);
       if (is_g) {
@@ -914,10 +913,10 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Lds128Kernel(
       const float4 u1 = s_x[i * kStride4 + c4 + 1];
       float s = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, w23.y * u0.w)));
       s = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, s))));
-      s += __shfl_xor(s, 8, 16);
-      s += __shfl_xor(s, 4, 16);
-      s += __shfl_xor(s, 2, 16);
-      s += __shfl_xor(s, 1, 16);
+      s += LaneXor<8>(s);
+      s += LaneXor<4>(s);
+      s += LaneXor<2>(s);
+      s += LaneXor<1>(s);
       if (lane16 == 0) {
         const size_t dst_off = static_cast<size_t>(t0 + i) * static_cast<size_t>(kw) + static_cast<size_t>(o);
         if (is_g) {
@@ -1096,55 +1095,6 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillKernel(
       out_txhxd[row_off + j] = scale * out_acc;
     }
     __syncthreads();
-  }
-}
-
-// BF16-backed single-step KDA decode recurrence (halves KDA state footprint to 68 MiB/slot; SCRATCH=0).
-// Keeps LDS tiny (3 KiB) so 8 WGs/CU (32 waves/CU) hide DRAM latency while RDNA3.5 L1 caches S between passes.
-// Grid: n_heads blocks, Block: 128 threads.
-__global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
-    const float* __restrict__ q_hxd, const float* __restrict__ k_hxd,
-    const float* __restrict__ v_hxd, const float* __restrict__ log_decay_hxd,
-    const float* __restrict__ beta_h, int n_heads, int head_dim, float scale,
-    uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_hxd) {
-  const int h = static_cast<int>(blockIdx.x);
-  if (h >= n_heads || head_dim <= 0 || head_dim > kKdaMaxHeadDim) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
-  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
-
-  __shared__ float s_q[kKdaMaxHeadDim];
-  __shared__ float s_k[kKdaMaxHeadDim];
-  __shared__ float s_decay[kKdaMaxHeadDim];
-
-  for (int i = tid; i < head_dim; i += 128) {
-    s_q[i] = q_hxd[h_off + i];
-    s_k[i] = k_hxd[h_off + i];
-    s_decay[i] = expf(log_decay_hxd[h_off + i]);
-  }
-  __syncthreads();
-
-  const float beta = beta_h[h];
-  uint16_t* S = state_bf16_hxdxd + s_off;
-
-  for (int j = tid; j < head_dim; j += 128) {
-    float v_pred = 0.0f;
-    for (int i = 0; i < head_dim; ++i) {
-      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
-      v_pred = fmaf(s_k[i], decayed, v_pred);
-    }
-    const float delta = beta * (v_hxd[h_off + j] - v_pred);
-    float out_acc = 0.0f;
-    for (int i = 0; i < head_dim; ++i) {
-      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
-      const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
-      S[pos] = upd_b;
-      out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
-    }
-    out_hxd[h_off + j] = scale * out_acc;
   }
 }
 
@@ -1819,7 +1769,7 @@ __device__ __forceinline__ void Glm5NextKdaPrefillWyWmmaBf16Body(
             if (r < C) {
               const float4 v4 = reinterpret_cast<const float4*>(&s_out[rl * D])[lane];
               float sq = fmaf(v4.x, v4.x, fmaf(v4.y, v4.y, fmaf(v4.z, v4.z, v4.w * v4.w)));
-              for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+              sq = LaneSum(sq);
               const float inv = rsqrtf(sq * (1.0f / static_cast<float>(D)) + rms_eps);
               const size_t goff = tok_off(t0 + r) + static_cast<size_t>(lane * 4);
               const float4 g4 = load_g4(goff);
@@ -1963,7 +1913,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const uint32_t my = sl[i];
-      const uint32_t pt = __shfl_xor(my, 16, 32);
+      const uint32_t pt = LaneXor<16>(my);
       const uint32_t ev = half_w ? pt : my;
       const uint32_t od = half_w ? my : pt;
       bu[2 * i] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
@@ -2470,7 +2420,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaGateNormF16Kernel(
         static_cast<size_t>(tid);
     const float y = __half2float(in_y_f16_txhxd[off]);
     float sq = y * y;
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    sq = LaneSum(sq);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (tid == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / static_cast<float>(D)) + rms_eps);
@@ -2570,7 +2520,7 @@ __device__ __forceinline__ void Glm5NextKdaDecodeGateNormBf16Body(
     }
 
     float sq = (tid < head_dim) ? (out_v * out_v) : 0.0f;
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    sq = LaneSum(sq);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (tid == 0) {
@@ -2614,6 +2564,10 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
 
 constexpr int kGlm5NextKdaMaxBatchSlots = 8;
 struct Glm5NextKdaBatchSlotArgs {
+  float* conv_state[kGlm5NextKdaMaxBatchSlots];
+  float* conv_snap0[kGlm5NextKdaMaxBatchSlots];
+  float* raw_qkv_base[kGlm5NextKdaMaxBatchSlots];
+  size_t raw_qkv_stride_f[kGlm5NextKdaMaxBatchSlots];
   uint16_t* state_bf16[kGlm5NextKdaMaxBatchSlots];
   uint16_t* snap0[kGlm5NextKdaMaxBatchSlots];
   uint8_t* replay_base[kGlm5NextKdaMaxBatchSlots];
@@ -2622,6 +2576,20 @@ struct Glm5NextKdaBatchSlotArgs {
   int off[kGlm5NextKdaMaxBatchSlots];
   int tc[kGlm5NextKdaMaxBatchSlots];
 };
+
+// Batched causal depthwise short conv1d step/verify across B slots in ONE launch (grid (ceil(3*kw/256), B)).
+// Eliminates 34*(B-1) per-slot launches per batched step (0-ULP bit-exact). SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepBatchKernel(
+    const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
+    const float* __restrict__ conv_bias_c, Glm5NextKdaBatchSlotArgs args, int B, int channels, int kernel_size,
+    int apply_silu, float* __restrict__ out_txc) {
+  const int b = static_cast<int>(blockIdx.y);
+  if (b >= B || b >= kGlm5NextKdaMaxBatchSlots) return;
+  const size_t row_off = static_cast<size_t>(args.off[b]) * static_cast<size_t>(channels);
+  Glm5NextKdaShortConvBody(x_txc + row_off, conv_weight_cxk, conv_bias_c, args.tc[b], channels, kernel_size,
+                           apply_silu, args.conv_state[b], out_txc + row_off, args.conv_snap0[b],
+                           args.raw_qkv_base[b], args.raw_qkv_stride_f[b]);
+}
 
 __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBatchBf16Kernel(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,

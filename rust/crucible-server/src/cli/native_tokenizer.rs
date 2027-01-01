@@ -3,26 +3,37 @@
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
 mod breakpoints;
+mod cache_prefix;
+mod head;
+mod probe_chat;
+mod system_prompt;
 pub(super) mod pieces;
 mod replies;
-use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start, BREAKPOINT_SENTINEL};
+#[cfg(test)]
+use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start};
+use breakpoints::{cut_at_sentinel, ProbePass, BREAKPOINT_SENTINEL};
+use probe_chat::{advertised_tools, chat_messages, chat_tools, ProbeChat};
+use super::mtp_fetch::MAX_TOKENIZER_JSON_BYTES;
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
-use crate::request::{CacheBreakpoint, Request};
-use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
+#[cfg(test)]
+use crate::request::CacheBreakpoint;
+use crate::request::{Request, MAX_CACHE_BREAKPOINTS};
+use crate::sched::prefix_marks::PrefixMarks;
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
-use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
-use crucible_chat::content::{ContentEncoder, Restore};
+use crate::vision::{expand_pads, VisionFamily, VisionLayout, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
+use crucible_chat::content::{restored_len, ContentEncoder, Restore};
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::{inkling2, muse_glimmer, nemochonk};
-use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
+use crucible_chat::qwen4::{template_effort, with_tool_choice_instruction, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
 use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
-use crucible_chat::tokenizer::{Backend as SegBackend, SegmentTokenizer};
+use crucible_chat::tokenizer::{Backend as SegBackend, HfPair, SegmentTokenizer};
 use crucible_chat::tokenizers::Tokenizer as HfTokenizer;
 use crucible_chat::{Dict, Value};
-use pieces::PieceCache;
+use pieces::{nemo_text_bytes, PieceCache, PieceCaches};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,7 +41,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHARED_SENTINEL: &str = "\u{2063}crucible-shared-prefix\u{2063}";
 const BREAKPOINT_TOOL_NAME: &str = "__crucible_bp_sentinel__";
 const PREFILL_CHECKPOINT_GRID: usize = 64;
-const MAX_CACHE_BREAKPOINTS: usize = 16;
 const FLASH_STOP_IDS: [i64; 2] = [248046, 248044];
 const QWEN4_STOP_IDS: [i64; 2] = [248046, 248044];
 const HY4_STOP_IDS: [i64; 1] = [120025];
@@ -79,10 +89,12 @@ enum Kind {
         tokenizer: Box<crucible_chat::deepseekv41::DeepseekV41Tokenizer>,
     },
     Hf {
-        tokenizer: Box<HfTokenizer>,
+        /// Shared with content.
+        tokenizer: Arc<HfTokenizer>,
         template: Box<ChatTemplate>,
         content: Option<Box<ContentEncoder>>,
         plain_fallback: OnceLock<Box<HfTokenizer>>,
+        /// The source of plain_fallback. Empty with content.
         tokenizer_json: String,
         muse_replies: ReplyMemory<muse_glimmer::Recipient>,
     },
@@ -133,7 +145,17 @@ impl crucible_chat::content::EncodingCache for PieceCache {
     }
 }
 
+#[derive(Default)]
+struct TokenIdCache {
+    think_close: OnceLock<Result<Vec<i64>, String>>,
+    end_of_turn: Mutex<HashMap<i64, Vec<i64>>>,
+    generation: [OnceLock<Option<Vec<i64>>>; 2],
+}
+
+static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(8 << 20, "tokenizer input");
+
 pub struct NativeTokenizer {
+    input: &'static crate::service::ByteBudget,
     kind: Kind,
     qwen4: bool,
     hy4_plugin: Option<&'static str>,
@@ -145,10 +167,15 @@ pub struct NativeTokenizer {
     tool_seqs: [Option<Vec<i64>>; 2],
     turn_start: &'static str,
     vision: VisionFamily,
-    think_close: OnceLock<Result<Vec<i64>, String>>,
-    end_of_turn_cache: Mutex<HashMap<i64, Vec<i64>>>,
+    token_ids: TokenIdCache,
     prefix_marks_state: PrefixMarks,
-    pieces: Option<PieceCache>,
+    pieces: Option<PieceCaches>,
+    system_prompt: Option<String>,
+}
+
+fn parse_hf(tokenizer_json: &str) -> Result<Arc<HfTokenizer>, Raised> {
+    let parsed = tokenizer_json.parse::<HfTokenizer>();
+    parsed.map(Arc::new).map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))
 }
 
 fn segments_have_surrogate(segs: &[Segment]) -> bool {
@@ -218,6 +245,7 @@ impl NativeTokenizer {
         if family == "nemochonk" {
             let tokenizer = nemochonk::Tekken::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
             return Ok(NativeTokenizer {
+                input: &INPUT,
                 kind: Kind::NemoChonk { tokenizer: Box::new(tokenizer), replies: replies::memory() },
                 qwen4: false,
                 hy4_plugin: None,
@@ -229,10 +257,10 @@ impl NativeTokenizer {
                 tool_seqs: [None, None],
                 turn_start: "[INST]",
                 vision: NEMOCHONK_VISION,
-                think_close: OnceLock::new(),
-                end_of_turn_cache: Mutex::new(HashMap::new()),
+                token_ids: TokenIdCache::default(),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
+                system_prompt: None,
             });
         }
         if family == "qwen4" {
@@ -240,6 +268,7 @@ impl NativeTokenizer {
                 SegmentTokenizer::load(checkpoint, true).map_err(|e| Raised::native("ValueError", e.to_string()))?;
             let tool_ids = ["<tool_call>", "</tool_call>"].map(|s| segment.control_id(s).map(i64::from));
             return Ok(NativeTokenizer {
+                input: &INPUT,
                 kind: Kind::Qwen4 { segment: Box::new(segment), encoder: Qwen4ChatEncoder::default() },
                 tool_ids,
                 tool_seqs: [None, None],
@@ -251,10 +280,10 @@ impl NativeTokenizer {
                 think_end_id: Some(QWEN4_THINK_CLOSE_ID),
                 turn_start: QWEN4_IM_START,
                 vision: QWEN_VISION,
-                think_close: OnceLock::new(),
-                end_of_turn_cache: Mutex::new(HashMap::new()),
+                token_ids: TokenIdCache::default(),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
+                system_prompt: None,
             });
         }
         if family == "deepseekv41" {
@@ -302,6 +331,7 @@ impl NativeTokenizer {
                 [None, None]
             };
             return Ok(NativeTokenizer {
+                input: &INPUT,
                 kind: Kind::DeepseekV41 { tokenizer: Box::new(tokenizer) },
                 tool_ids,
                 tool_seqs,
@@ -313,17 +343,16 @@ impl NativeTokenizer {
                 think_end_id,
                 turn_start: crucible_chat::deepseekv41::USER,
                 vision,
-                think_close: OnceLock::new(),
-                end_of_turn_cache: Mutex::new(HashMap::new()),
+                token_ids: TokenIdCache::default(),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
+                system_prompt: None,
             });
         }
         let path = checkpoint.join("tokenizer.json");
-        let tokenizer_json = std::fs::read_to_string(&path)
+        let tokenizer_json = crucible_chat::fs_bounded::read_regular_utf8_bounded(&path, MAX_TOKENIZER_JSON_BYTES)
             .map_err(|e| Raised::native("FileNotFoundError", format!("{}: {e}", path.display())))?;
-        let tokenizer: HfTokenizer =
-            tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
+        let tokenizer = parse_hf(&tokenizer_json)?;
         let template = ChatTemplate::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
         let inkling = family == "inkling2";
         let muse = family == "muse_glimmer";
@@ -356,7 +385,7 @@ impl NativeTokenizer {
         });
         let content = if content_special_tokens == "text" {
             Some(Box::new(
-                ContentEncoder::new(&tokenizer_json, &to_u32(&stop_ids))
+                ContentEncoder::from_parsed(Arc::clone(&tokenizer), &tokenizer_json, &to_u32(&stop_ids))
                     .map_err(|e| Raised::native("ValueError", e.to_string()))?,
             ))
         } else {
@@ -391,12 +420,13 @@ impl NativeTokenizer {
             ));
         }
         Ok(NativeTokenizer {
+            input: &INPUT,
             kind: Kind::Hf {
-                tokenizer: Box::new(tokenizer),
+                tokenizer,
                 template: Box::new(template),
+                tokenizer_json: if content.is_none() { tokenizer_json } else { String::new() },
                 content,
                 plain_fallback: OnceLock::new(),
-                tokenizer_json,
                 muse_replies: replies::memory(),
             },
             qwen4: false,
@@ -419,26 +449,23 @@ impl NativeTokenizer {
                 QWEN4_IM_START
             },
             vision: super::family::VisionTemplate::from_name(family).vision_family(),
-            think_close: OnceLock::new(),
-            end_of_turn_cache: Mutex::new(HashMap::new()),
+            token_ids: TokenIdCache::default(),
             prefix_marks_state: PrefixMarks::new(),
             pieces: None,
+            system_prompt: None,
         })
     }
 
-    fn enable_piece_cache(&mut self) {
+    fn is_deterministic_tokenizer(&self) -> bool {
         use crucible_chat::tokenizers::ModelWrapper;
         // Never memoize a tokenizer that samples its merges.
-        let deterministic = self.hf_tokenizer().is_none_or(
+        self.hf_tokenizer().is_none_or(
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
-        );
-        // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
-        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. } | Kind::NemoChonk { .. });
-        self.pieces = (deterministic && (self.qwen4 || self.deepseekv41 || split)).then(PieceCache::default);
+        )
     }
 
     fn chat_cache(&self, request: &Request) -> Option<&PieceCache> {
-        self.pieces.as_ref().filter(|_| request.cache_control == "auto" && request.images.is_empty())
+        self.piece_caches(request).map(|caches| &caches.chats)
     }
 
     fn qwen4_ids(&self, request: &Request, segs: &[Segment]) -> crucible_chat::Result<Vec<i64>> {
@@ -446,65 +473,69 @@ impl NativeTokenizer {
         let Some(cache) = self.chat_cache(request) else {
             return encoder.to_tokens(segment, segs).map(to_i64);
         };
-        let mut ids = Vec::new();
-        for s in segs {
-            if let Some(hit) = cache.get(&s.text, s.allow_special) {
-                ids.extend(hit.iter().copied().map(i64::from));
-            } else {
-                let piece = segment.tokenize_segment(&s.text, s.allow_special)?;
-                cache.insert(&s.text, s.allow_special, &piece);
-                ids.extend(piece.into_iter().map(i64::from));
-            }
-        }
-        Ok(ids)
+        let segs: Vec<(&str, bool)> = segs.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        cache.encode_all(&segs, |missing| segment.tokenize_segments(missing))
     }
 
     fn tools_of(request: &Request) -> &[Value] {
         request.render_tools.as_deref().unwrap_or(&request.tools)
     }
 
+    fn qwen4_effort(request: &Request) -> &'static str {
+        let word = request.effort_word.as_deref().map(Value::str).unwrap_or(Value::Null);
+        template_effort(&Value::Bool(request.enable_thinking), &word, &Value::str(&request.reasoning_effort))
+    }
+
     fn qwen4_segments(
         &self,
         request: &Request,
         add_generation_prompt: bool,
-        messages: Option<&[Value]>,
+        probe: Option<&ProbeChat<'_>>,
+    ) -> Res<Vec<Segment>> {
+        self.qwen4_segments_with(request, add_generation_prompt, probe, self.system_prompt.as_deref())
+    }
+
+    fn qwen4_segments_with(
+        &self,
+        request: &Request,
+        add_generation_prompt: bool,
+        probe: Option<&ProbeChat<'_>>,
+        system_prompt: Option<&str>,
     ) -> Res<Vec<Segment>> {
         let Kind::Qwen4 { encoder, .. } = &self.kind else {
             return Err(Fail::unexpected("RuntimeError", "not a qwen4 tokenizer"));
         };
-        let msgs = messages.unwrap_or(&request.messages);
-        let tools = Value::List(Self::tools_of(request).to_vec());
-        let (prepared, available) =
-            prepare_chat_inputs(msgs, &tools, &request.tool_choice).map_err(|e| map_chat_err(e, request))?;
-        let effort_word = request.effort_word.as_deref().map(Value::str).unwrap_or(Value::Null);
-        let effort = template_effort(
-            &Value::Bool(request.enable_thinking),
-            &effort_word,
-            &Value::str(&request.reasoning_effort),
-        );
+        let msgs = chat_messages(request, probe, system_prompt);
+        let prepared = with_tool_choice_instruction(msgs, &request.tool_choice, Cow::Owned)
+            .map_err(|e| map_chat_err(e, request))?;
         let opts = EncodeOptions {
             add_generation_prompt,
-            reasoning_effort: Value::str(effort),
+            reasoning_effort: Value::str(Self::qwen4_effort(request)),
             preserve_thinking: request.preserve_thinking.map(Value::Bool).unwrap_or(Value::Null),
             ..EncodeOptions::default()
         };
-        encoder.encode(&prepared, &available, &opts).map_err(|e| map_chat_err(e, request))
+        encoder.encode_messages(&prepared, advertised_tools(request, probe), &opts).map_err(|e| map_chat_err(e, request))
     }
 
     fn deepseekv41_segments(
         &self,
         request: &Request,
         add_generation_prompt: bool,
-        messages: Option<&[Value]>,
+        probe: Option<&ProbeChat<'_>>,
     ) -> Res<Vec<crucible_chat::deepseekv41::Segment>> {
-        let msgs = messages.unwrap_or(&request.messages);
-        let tools = Value::List(Self::tools_of(request).to_vec());
-        let (prepared, available) =
-            prepare_chat_inputs(msgs, &tools, &request.tool_choice).map_err(|e| map_chat_err(e, request))?;
-        let avail_tools = match available {
-            Value::List(list) => list,
-            _ => Vec::new(),
-        };
+        self.deepseekv41_segments_with(request, add_generation_prompt, probe, self.system_prompt.as_deref())
+    }
+
+    fn deepseekv41_segments_with(
+        &self,
+        request: &Request,
+        add_generation_prompt: bool,
+        probe: Option<&ProbeChat<'_>>,
+        system_prompt: Option<&str>,
+    ) -> Res<Vec<crucible_chat::deepseekv41::Segment>> {
+        let msgs = chat_messages(request, probe, system_prompt);
+        let prepared = with_tool_choice_instruction(msgs, &request.tool_choice, Cow::Owned)
+            .map_err(|e| map_chat_err(e, request))?;
         let (thinking, budget) = crucible_chat::deepseekv41::resolve_thinking_controls(
             request.enable_thinking,
             request.effort_word.as_deref(),
@@ -513,7 +544,7 @@ impl NativeTokenizer {
         .map_err(|e| map_chat_err(e, request))?;
         let close_early = add_generation_prompt && thinking && request.in_thinking == Some(false);
         let opts = crucible_chat::deepseekv41::PromptOptions {
-            tools: avail_tools,
+            tools: Cow::Borrowed(advertised_tools(request, probe)),
             response_format: None,
             thinking,
             budget,
@@ -546,46 +577,54 @@ impl NativeTokenizer {
         let Some(cache) = self.chat_cache(request) else {
             return tokenizer.encode_segments(segs).map(to_i64);
         };
-        let mut ids = Vec::new();
-        for s in segs {
-            if let Some(hit) = cache.get(&s.text, s.allow_special) {
-                ids.extend(hit.iter().copied().map(i64::from));
-            } else {
-                let piece = tokenizer.tokenize_segment(&s.text, s.allow_special)?;
-                cache.insert(&s.text, s.allow_special, &piece);
-                ids.extend(piece.into_iter().map(i64::from));
-            }
-        }
-        Ok(ids)
+        let segs: Vec<(&str, bool)> = segs.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        cache.encode_all(&segs, |missing| tokenizer.tokenize_segments(missing))
     }
 
     fn render_prompt_parts(
         &self,
         request: &Request,
         add_generation_prompt: bool,
-        messages: Option<&[Value]>,
+        probe: Option<&ProbeChat<'_>>,
+    ) -> Res<(String, Restore)> {
+        self.render_prompt_parts_with(request, add_generation_prompt, probe, self.system_prompt.as_deref())
+    }
+
+    fn render_prompt_parts_with(
+        &self,
+        request: &Request,
+        add_generation_prompt: bool,
+        probe: Option<&ProbeChat<'_>>,
+        system_prompt: Option<&str>,
     ) -> Res<(String, Restore)> {
         if let Kind::NemoChonk { replies, .. } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
+            let segments = self.nemochonk_prompt_segments_with(
+                replies,
+                request,
+                add_generation_prompt,
+                probe,
+                system_prompt,
+            )?;
             return Ok((nemochonk::render(&segments), BTreeMap::new()));
         }
         if self.qwen4 {
-            let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
+            let segs = self.qwen4_segments_with(request, add_generation_prompt, probe, system_prompt)?;
             let text: String = segs.iter().map(|s| s.text.as_str()).collect();
             return Ok((text, BTreeMap::new()));
         }
         if self.deepseekv41 {
-            let segs = self.deepseekv41_segments(request, add_generation_prompt, messages)?;
+            let segs = self.deepseekv41_segments_with(request, add_generation_prompt, probe, system_prompt)?;
             let text: String = segs.iter().map(|s| s.text.as_str()).collect();
             return Ok((text, BTreeMap::new()));
         }
         let Kind::Hf { template, content, .. } = &self.kind else { unreachable!() };
         // Before escape: the memory has the text that the client got.
-        let msgs = self.split_replies(messages.unwrap_or(&request.messages), request);
-        let tools = Self::tools_of(request);
+        let msgs = chat_messages(request, probe, system_prompt);
+        let msgs = self.split_replies(msgs, request);
+        let tools = chat_tools(request, probe);
         let (msgs_owned, tools_owned, restore) = match content {
             Some(c) => c.escape(&msgs, tools).map_err(|e| map_chat_err(e, request))?,
-            None => (msgs.to_vec(), tools.to_vec(), BTreeMap::new()),
+            None => (msgs.into_iter().map(Cow::into_owned).collect(), tools.to_vec(), BTreeMap::new()),
         };
         let opts = RenderOptions {
             enable_thinking: request.enable_thinking,
@@ -597,7 +636,7 @@ impl NativeTokenizer {
             effort_word: request.effort_word.clone(),
         };
         let mut text = template
-            .render_with_vision(&msgs_owned, &opts, self.glm5next && !request.images.is_empty())
+            .render_owned(msgs_owned, &opts, self.glm5next && !request.images.is_empty())
             .map_err(|e| map_chat_err(e, request))?;
         if self.glm5next && add_generation_prompt && request.in_thinking == Some(false) {
             text.push_str(THINK_END_TAG);
@@ -610,6 +649,15 @@ impl NativeTokenizer {
     }
 
     fn encode_pieces(&self, text: &str, restore: &Restore, cache: Option<&PieceCache>) -> Result<Vec<i64>, String> {
+        self.encode_pieces_with(text, restore, cache.map(|c| c as &dyn crucible_chat::content::EncodingCache))
+    }
+
+    fn encode_pieces_with(
+        &self,
+        text: &str,
+        restore: &Restore,
+        cache: Option<&dyn crucible_chat::content::EncodingCache>,
+    ) -> Result<Vec<i64>, String> {
         if has_surrogate(text) || restore_has_surrogate(restore) {
             return Err("lone surrogate in prompt".into());
         }
@@ -620,11 +668,11 @@ impl NativeTokenizer {
                 tokenizer.tokenize_segment(text, true).map(to_i64).map_err(|e| e.to_string())
             }
             Kind::Hf { tokenizer, content, .. } => match content {
-                Some(c) => c
-                    .encode_with_cache(text, restore, cache.map(|c| c as &dyn crucible_chat::content::EncodingCache))
-                    .map(to_i64)
-                    .map_err(|e| e.to_string()),
-                None => tokenizer.encode(text, false).map(|e| to_i64(e.get_ids().to_vec())).map_err(|e| e.to_string()),
+                Some(c) => c.encode_with_cache(text, restore, cache).map(to_i64).map_err(|e| e.to_string()),
+                None => HfPair::encode(tokenizer, text).map(to_i64).map_err(|e| match e {
+                    crucible_chat::Error::Tokenizer(text) => text,
+                    other => other.to_string(),
+                }),
             },
         }
     }
@@ -633,28 +681,32 @@ impl NativeTokenizer {
         &self,
         request: &Request,
         add_generation_prompt: bool,
-        messages: Option<&[Value]>,
+        probe: Option<&ProbeChat<'_>>,
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
+            let segments = self.nemochonk_prompt_segments(replies, request, add_generation_prompt, probe)?;
+            let _permit = self.admit_encoding(nemo_text_bytes(&segments))?;
             return PieceCache::encode_nemochonk(self.chat_cache(request), tokenizer, &segments, has_surrogate)
                 .map_err(|e| map_chat_err(e, request));
         }
         if self.qwen4 {
-            let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
+            let segs = self.qwen4_segments(request, add_generation_prompt, probe)?;
             if segments_have_surrogate(&segs) {
                 return Err(tokenize_err(request));
             }
+            let _permit = self.admit_encoding(segs.iter().map(|s| s.text.len()).sum())?;
             return self.qwen4_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
         if self.deepseekv41 {
-            let segs = self.deepseekv41_segments(request, add_generation_prompt, messages)?;
+            let segs = self.deepseekv41_segments(request, add_generation_prompt, probe)?;
             if segs.iter().any(|s| has_surrogate(&s.text)) {
                 return Err(tokenize_err(request));
             }
+            let _permit = self.admit_encoding(segs.iter().map(|s| s.text.len()).sum())?;
             return self.deepseekv41_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
-        let (text, restore) = self.render_prompt_parts(request, add_generation_prompt, messages)?;
+        let (text, restore) = self.render_prompt_parts(request, add_generation_prompt, probe)?;
+        let _permit = self.admit_encoding(restored_len(&text, &restore))?;
         self.encode_pieces(&text, &restore, self.chat_cache(request)).map_err(|_| tokenize_err(request))
     }
 
@@ -684,241 +736,78 @@ impl NativeTokenizer {
         expand_pads(&prefix, &request.images[..count], &self.vision).ok().map(|(ids, _)| ids)
     }
 
-    fn encode_probe_full(
+    /// The IDs of a probe chat, of the text before its sentinel when it has one.
+    fn encode_probe(
         &self,
         request: &Request,
-        probe_msgs: &[Value],
-        probe_tools: Option<&[Value]>,
+        probe: &ProbeChat<'_>,
+        sentinel: Option<&str>,
+        pass: &ProbePass<'_>,
     ) -> Option<Vec<i64>> {
-        let owned;
-        let req = match probe_tools {
-            Some(tools) => {
-                let mut r = request.clone();
-                r.tools = tools.to_vec();
-                r.render_tools = Some(tools.to_vec());
-                owned = r;
-                &owned
-            }
-            None => request,
-        };
-        let raw = self.encode_chat_ids(req, false, Some(probe_msgs)).ok()?;
-        self.expand_prefix_images(request, raw)
-    }
-
-    fn encode_prefix_before_sentinel(
-        &self,
-        request: &Request,
-        probe_msgs: &[Value],
-        probe_tools: Option<&[Value]>,
-        sentinel: &str,
-    ) -> Option<Vec<i64>> {
-        let owned;
-        let req = match probe_tools {
-            Some(tools) => {
-                let mut r = request.clone();
-                r.tools = tools.to_vec();
-                r.render_tools = Some(tools.to_vec());
-                owned = r;
-                &owned
-            }
-            None => request,
-        };
+        let memo = pass.memo.as_ref();
+        let probe = Some(probe);
         let raw = match &self.kind {
             Kind::NemoChonk { tokenizer, replies } => {
-                let segs = Self::nemochonk_segments(replies, req, false, Some(probe_msgs)).ok()?;
-                let mut found: Option<(usize, usize)> = None;
-                for (i, s) in segs.iter().enumerate() {
-                    if let nemochonk::Segment::Text(t) = s {
-                        if let Some(pos) = t.find(sentinel) {
-                            if found.is_some() || t[pos + sentinel.len()..].contains(sentinel) {
-                                return None;
-                            }
-                            found = Some((i, pos));
-                        }
-                    }
+                let mut segs = self.nemochonk_prompt_segments(replies, request, false, probe).ok()?;
+                if let Some(sentinel) = sentinel {
+                    cut_at_sentinel(
+                        &mut segs,
+                        sentinel,
+                        |s| match s {
+                            nemochonk::Segment::Text(text) => Some(text),
+                            nemochonk::Segment::Control(_) => None,
+                        },
+                        |s| match s {
+                            nemochonk::Segment::Text(text) => Some(text.to_mut()),
+                            nemochonk::Segment::Control(_) => None,
+                        },
+                    )?;
                 }
-                let (idx, pos) = found?;
-                let mut prefix_segs = Vec::with_capacity(idx + 1);
-                for s in &segs[..idx] {
-                    match s {
-                        nemochonk::Segment::Control(id) => prefix_segs.push(nemochonk::Segment::Control(*id)),
-                        nemochonk::Segment::Text(t) => prefix_segs.push(nemochonk::Segment::Text(t.clone())),
-                    }
-                }
-                if let nemochonk::Segment::Text(t) = &segs[idx] {
-                    if pos > 0 {
-                        prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
-                    }
-                }
-                PieceCache::encode_nemochonk(self.chat_cache(req), tokenizer, &prefix_segs, has_surrogate).ok()?
+                let _slot = pass.claim(nemo_text_bytes(&segs))?;
+                self.encode_nemochonk_probe(request, tokenizer, &segs, memo).ok()?
             }
             Kind::Qwen4 { .. } => {
-                let segs = self.qwen4_segments(req, false, Some(probe_msgs)).ok()?;
-                let mut found: Option<(usize, usize)> = None;
-                for (i, s) in segs.iter().enumerate() {
-                    if let Some(pos) = s.text.find(sentinel) {
-                        if found.is_some() || s.text[pos + sentinel.len()..].contains(sentinel) {
-                            return None;
-                        }
-                        found = Some((i, pos));
-                    }
+                let mut segs = self.qwen4_segments(request, false, probe).ok()?;
+                if let Some(sentinel) = sentinel {
+                    cut_at_sentinel(&mut segs, sentinel, |s| Some(&s.text), |s| Some(s.text.to_mut()))?;
                 }
-                let (idx, pos) = found?;
-                let mut prefix_segs = segs[..idx].to_vec();
-                if pos > 0 {
-                    prefix_segs.push(Segment {
-                        text: segs[idx].text[..pos].to_string(),
-                        ..segs[idx].clone()
-                    });
-                }
-                if segments_have_surrogate(&prefix_segs) {
+                if segments_have_surrogate(&segs) {
                     return None;
                 }
-                self.qwen4_ids(req, &prefix_segs).ok()?
+                let _slot = pass.claim(segs.iter().map(|s| s.text.len()).sum())?;
+                self.encode_qwen4_probe(request, &segs, memo).ok()?
             }
             Kind::DeepseekV41 { .. } => {
-                let segs = self.deepseekv41_segments(req, false, Some(probe_msgs)).ok()?;
-                let mut found: Option<(usize, usize)> = None;
-                for (i, s) in segs.iter().enumerate() {
-                    if let Some(pos) = s.text.find(sentinel) {
-                        if found.is_some() || s.text[pos + sentinel.len()..].contains(sentinel) {
-                            return None;
-                        }
-                        found = Some((i, pos));
-                    }
+                let mut segs = self.deepseekv41_segments(request, false, probe).ok()?;
+                if let Some(sentinel) = sentinel {
+                    cut_at_sentinel(&mut segs, sentinel, |s| Some(&s.text), |s| Some(&mut s.text))?;
                 }
-                let (idx, pos) = found?;
-                let mut prefix_segs = segs[..idx].to_vec();
-                if pos > 0 {
-                    prefix_segs.push(crucible_chat::deepseekv41::Segment {
-                        text: segs[idx].text[..pos].to_string(),
-                        allow_special: segs[idx].allow_special,
-                    });
-                }
-                if prefix_segs.iter().any(|s| has_surrogate(&s.text)) {
+                if segs.iter().any(|s| has_surrogate(&s.text)) {
                     return None;
                 }
-                self.deepseekv41_ids(req, &prefix_segs).ok()?
+                let _slot = pass.claim(segs.iter().map(|s| s.text.len()).sum())?;
+                self.encode_deepseekv41_probe(request, &segs, memo).ok()?
             }
             Kind::Hf { .. } => {
-                let (text, restore) = self.render_prompt_parts(req, false, Some(probe_msgs)).ok()?;
-                let pos = text.find(sentinel)?;
-                if text[pos + sentinel.len()..].contains(sentinel) {
-                    return None;
-                }
-                self.encode_pieces(&text[..pos], &restore, self.chat_cache(req)).ok()?
+                let (text, restore) = self.render_prompt_parts(request, false, probe).ok()?;
+                let end = match sentinel {
+                    Some(sentinel) => {
+                        let pos = text.find(sentinel)?;
+                        if text[pos + sentinel.len()..].contains(sentinel) {
+                            return None;
+                        }
+                        pos
+                    }
+                    None => text.len(),
+                };
+                let cache = memo
+                    .map(|m| m as &dyn crucible_chat::content::EncodingCache)
+                    .or_else(|| self.chat_cache(request).map(|c| c as &dyn crucible_chat::content::EncodingCache));
+                let _slot = pass.claim(restored_len(&text[..end], &restore))?;
+                self.encode_pieces_with(&text[..end], &restore, cache).ok()?
             }
         };
         self.expand_prefix_images(request, raw)
-    }
-
-    /// Verified prefix length for a message or message-part breakpoint, falling back to trailing-whitespace
-    /// trimming at message boundaries for templates that trim content (ANTHROPIC-02).
-    fn verified_breakpoint_common(&self, request: &Request, ids: &[i64], bp: &CacheBreakpoint) -> Option<usize> {
-        let messages = &request.messages;
-        let (CacheBreakpoint::Message(msg_idx) | CacheBreakpoint::MessagePart { msg_idx, .. }) = *bp else {
-            return None;
-        };
-        let verify = |probe: Vec<Value>| -> Option<usize> {
-            let prefix = self.encode_prefix_before_sentinel(request, &probe, None, BREAKPOINT_SENTINEL)?;
-            let common = prefix.iter().zip(ids.iter()).take_while(|(x, y)| x == y).count();
-            (common >= prefix.len().saturating_sub(1)).then_some(common)
-        };
-        let in_place = splice_breakpoint_in_place(messages, bp, false)
-            .and_then(&verify)
-            .or_else(|| splice_breakpoint_in_place(messages, bp, true).and_then(&verify));
-        let later = first_later_result(messages, msg_idx)
-            .and_then(|at| splice_sentinel_at_start(messages, at))
-            .and_then(&verify);
-        [in_place, later].into_iter().flatten().min()
-    }
-
-    fn resolve_cache_breakpoint(
-        &self,
-        request: &Request,
-        ids: &[i64],
-        bp: &CacheBreakpoint,
-        image_spans: &[(usize, usize)],
-    ) -> Option<i64> {
-        let lcp = |a: &[i64], b: &[i64]| a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        match *bp {
-            CacheBreakpoint::Tool(tool_idx) => {
-                if request.tool_choice.as_str() == Some("none") {
-                    return None;
-                }
-                let tools = Self::tools_of(request);
-                if tool_idx >= tools.len() {
-                    return None;
-                }
-                let base_tools = &tools[..=tool_idx];
-                let mut probe_tools = base_tools.to_vec();
-                probe_tools.push(Value::Dict(crate::dict! {
-                    "type" => "function",
-                    "function" => crate::dict! {
-                        "name" => BREAKPOINT_TOOL_NAME,
-                        "description" => "",
-                        "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
-                    }
-                }));
-                let mut probe_msgs = Vec::with_capacity(2);
-                if let Some(first) = request.messages.first() {
-                    let role = first.get("role").and_then(Value::as_str);
-                    if role == Some("system") || (self.deepseekv41 && role == Some("developer")) {
-                        probe_msgs.push(first.clone());
-                    }
-                }
-                probe_msgs.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
-                let base_ids = self.encode_probe_full(request, &probe_msgs, Some(base_tools))?;
-                let probe_ids = self.encode_probe_full(request, &probe_msgs, Some(&probe_tools))?;
-                if base_ids == probe_ids {
-                    return None;
-                }
-                // Exact token end of tools[tool_idx]: neither overshoots into tools[tool_idx + 1]
-                // nor depends on sentinel wrapper token length (ANTHROPIC-01).
-                let tool_end = lcp(&base_ids, &probe_ids);
-                if tool_end == 0 || !ids.starts_with(&base_ids[..tool_end]) {
-                    return None;
-                }
-                clamp_breakpoint_pos(tool_end, ids.len(), image_spans)
-            }
-            CacheBreakpoint::MessagePart { .. } => {
-                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
-            }
-            CacheBreakpoint::Message(msg_idx) => {
-                if msg_idx >= request.messages.len() {
-                    return None;
-                }
-                if msg_idx + 1 == request.messages.len() {
-                    let prefix = self.encode_probe_full(request, &request.messages, None)?;
-                    if ids.starts_with(&prefix) {
-                        return clamp_breakpoint_pos(prefix.len(), ids.len(), image_spans);
-                    }
-                    if let Some((last, history)) = prefix.split_last() {
-                        if self.stop_ids.contains(last) && ids.starts_with(history) {
-                            return clamp_breakpoint_pos(history.len(), ids.len(), image_spans);
-                        }
-                    }
-                    return None;
-                }
-                let has_tool_calls = request.messages[msg_idx]
-                    .get("tool_calls")
-                    .and_then(Value::as_list)
-                    .is_some_and(|l| !l.is_empty());
-                if has_tool_calls {
-                    if let Some(prefix) = self.encode_probe_full(request, &request.messages[..=msg_idx], None) {
-                        if ids.starts_with(&prefix) {
-                            return clamp_breakpoint_pos(prefix.len(), ids.len(), image_spans);
-                        }
-                        if let Some((last, history)) = prefix.split_last() {
-                            if self.stop_ids.contains(last) && ids.starts_with(history) {
-                                return clamp_breakpoint_pos(history.len(), ids.len(), image_spans);
-                            }
-                        }
-                    }
-                }
-                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
-            }
-        }
     }
 }
 
@@ -941,49 +830,52 @@ fn find_image_spans(
     }
     let mut spans = Vec::with_capacity(images.len());
     let mut cursor = 0usize;
-    if vision.pad == NEMOCHONK_VISION.pad {
-        let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
-        for img in images {
-            let h_tok = (img.height / crate::vision::NEMOCHONK_UNIT).max(1) as usize;
-            let w_tok = (img.width / crate::vision::NEMOCHONK_UNIT).max(1) as usize;
-            let len = h_tok * (w_tok + 1);
-            let Some(rel) = ids[cursor..].iter().position(|&id| id == img_id) else {
-                break;
-            };
-            let start = cursor + rel;
-            let end = (start + len).min(ids.len());
-            spans.push((start, end));
-            cursor = end;
-        }
-    } else if vision.start == vision.pad && vision.end == vision.pad {
-        for img in images {
-            let len = img.tokens().max(0) as usize;
-            let Some(rel) = ids[cursor..].iter().position(|&id| id == vision.pad) else {
-                break;
-            };
-            let start = cursor + rel;
-            let end = (start + len).min(ids.len());
-            spans.push((start, end));
-            cursor = end;
-        }
-    } else {
-        for img in images {
-            let len = img.tokens().max(0) as usize;
-            let mut found = None;
-            let mut i = cursor.max(1);
-            while i + len < ids.len() {
-                if ids[i - 1] == vision.start && ids[i] == vision.pad && ids[i + len] == vision.end {
-                    found = Some(i);
+    match vision.layout {
+        VisionLayout::NemoChonk => {
+            let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
+            for img in images {
+                let len = (img.height / crate::vision::NEMOCHONK_UNIT).max(1) as usize
+                    * ((img.width / crate::vision::NEMOCHONK_UNIT).max(1) as usize + 1);
+                let Some(rel) = ids[cursor..].iter().position(|&id| id == img_id) else {
                     break;
-                }
-                i += 1;
+                };
+                let start = cursor + rel;
+                let end = (start + len).min(ids.len());
+                spans.push((start, end));
+                cursor = end;
             }
-            let Some(start) = found else {
-                break;
-            };
-            let end = start + len;
-            spans.push((start, end));
-            cursor = end + 1;
+        }
+        VisionLayout::DeepseekV41 => {
+            for img in images {
+                let len = img.tokens().max(0) as usize;
+                let Some(rel) = ids[cursor..].iter().position(|&id| id == vision.pad) else {
+                    break;
+                };
+                let start = cursor + rel;
+                let end = (start + len).min(ids.len());
+                spans.push((start, end));
+                cursor = end;
+            }
+        }
+        VisionLayout::Qwen | VisionLayout::Glm5Next | VisionLayout::MuseGlimmer => {
+            for img in images {
+                let len = img.tokens().max(0) as usize;
+                let mut found = None;
+                let mut i = cursor.max(1);
+                while i + len < ids.len() {
+                    if ids[i - 1] == vision.start && ids[i] == vision.pad && ids[i + len] == vision.end {
+                        found = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                let Some(start) = found else {
+                    break;
+                };
+                let end = start + len;
+                spans.push((start, end));
+                cursor = end + 1;
+            }
         }
     }
     spans
@@ -1027,48 +919,6 @@ fn value_to_restore(v: &Value) -> Restore {
         }
     }
     out
-}
-
-impl HeadTokenizer for NativeTokenizer {
-    fn render_template(&self, messages: &[Value], request: &Request) -> Result<String, String> {
-        match &self.kind {
-            Kind::Qwen4 { .. } | Kind::DeepseekV41 { .. } | Kind::NemoChonk { .. } => {
-                let mut r = request.clone();
-                r.tools = vec![];
-                r.render_tools = None;
-                r.tool_choice = Value::str("auto");
-                self.render_prompt_parts(&r, false, Some(messages)).map(|(t, _)| t).map_err(|e| format!("{e:?}"))
-            }
-            Kind::Hf { template, .. } => {
-                let opts = RenderOptions {
-                    enable_thinking: request.enable_thinking,
-                    reasoning_effort: request.reasoning_effort.clone(),
-                    tools: vec![],
-                    tool_choice: Value::str("auto"),
-                    add_generation_prompt: false,
-                    preserve_thinking: request.preserve_thinking,
-                    effort_word: request.effort_word.clone(),
-                };
-                template.render(&self.split_replies(messages, request), &opts).map_err(|e| e.to_string())
-            }
-        }
-    }
-
-    fn render_prompt(&self, request: &Request, messages: &[Value]) -> Result<(String, Value), String> {
-        self.render_prompt_parts(request, false, Some(messages))
-            .map(|(t, r)| (t, restore_to_value(&r)))
-            .map_err(|e| format!("{e:?}"))
-    }
-
-    fn encode_prompt(&self, text: &str, restore: &Value) -> Result<Vec<i64>, String> {
-        self.encode_prompt_text(text, &value_to_restore(restore))
-    }
-}
-
-/// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
-/// The encoder gives ordinary IDs only, so the sentence cannot hold a control.
-fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>) -> crucible_chat::Result<Vec<i64>> {
-    crucible_chat::thinking::close_ids(encode, "[/THINK]", Some(nemochonk::END_THINK), "", "").map(to_i64)
 }
 
 impl Tokenizer for NativeTokenizer {
@@ -1128,7 +978,10 @@ impl Tokenizer for NativeTokenizer {
                     _ => None,
                 })
                 .collect()),
-            Value::Str(text) => self.encode_prompt_text(text, &BTreeMap::new()).map_err(|_| tokenize_err(request)),
+            Value::Str(text) => {
+                let _permit = self.admit_encoding(text.len())?;
+                self.encode_completion(request, text).map_err(|_| tokenize_err(request))
+            }
             _ => Ok(vec![]),
         }
     }
@@ -1190,7 +1043,7 @@ impl Tokenizer for NativeTokenizer {
                     if id == nemochonk::EOS {
                         return Ok(String::from_utf8_lossy(&std::mem::take(buf)).into_owned());
                     }
-                    buf.extend(tokenizer.token_bytes(id).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
+                    buf.extend_from_slice(tokenizer.token_bytes(id).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
                     return Ok(drain_utf8(buf));
                 }
                 if let Kind::Qwen4 { segment, .. } = &self.kind {
@@ -1205,7 +1058,7 @@ impl Tokenizer for NativeTokenizer {
                     }
                     if let SegBackend::Tiktoken(enc) = &segment.backend {
                         if let Some(bytes) = enc.token_bytes(id) {
-                            buf.extend_from_slice(&bytes);
+                            buf.extend_from_slice(bytes);
                             return Ok(drain_utf8(buf));
                         }
                     }
@@ -1240,8 +1093,8 @@ impl Tokenizer for NativeTokenizer {
                 .map(|id| vec![id])
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
-        let res = self.think_close.get_or_init(|| match &self.kind {
-            Kind::NemoChonk { tokenizer, .. } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
+        let res = self.token_ids.think_close.get_or_init(|| match &self.kind {
+            Kind::NemoChonk { tokenizer, .. } => replies::nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
@@ -1286,7 +1139,7 @@ impl Tokenizer for NativeTokenizer {
     fn closed_think_ids(&self, reasoning: &str, ids: &[i64]) -> Res<Option<Vec<i64>>> {
         let trimmed = crucible_chat::pystr::strip(reasoning);
         match &self.kind {
-            Kind::NemoChonk { .. } => Ok(None),
+            Kind::NemoChonk { .. } => self.nemochonk_closed_think_ids(reasoning, ids),
             Kind::Qwen4 { segment, .. } => {
                 let mut out = segment
                     .tokenize_segment(trimmed, false)
@@ -1403,21 +1256,7 @@ impl Tokenizer for NativeTokenizer {
                 prefix
             }));
         }
-        let mut prefix = self.encode_chat_ids(request, false, None)?;
-        if !request.images.is_empty() {
-            prefix = expand_pads(&prefix, &request.images, &self.vision)?.0;
-        }
-        if ids.starts_with(&prefix) {
-            return Ok(Value::Int(prefix.len() as i64));
-        }
-        // Some templates add an EOS only to non-generating history. Keep the complete
-        // preceding turn, but never guess a cut inside a tag or a multibyte character.
-        if let Some((last, history)) = prefix.split_last() {
-            if self.stop_ids.contains(last) && ids.starts_with(history) {
-                return Ok(Value::Int(history.len() as i64));
-            }
-        }
-        self.shared_prefix_tokens(request, ids)
+        self.history_tokens(request, ids).map(Value::Int)
     }
 
     fn shared_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {
@@ -1437,7 +1276,7 @@ impl Tokenizer for NativeTokenizer {
         }
         probe.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
         if self.deepseekv41 {
-            let Ok(segs) = self.deepseekv41_segments(request, false, Some(&probe)) else {
+            let Ok(segs) = self.deepseekv41_segments(request, false, Some(&ProbeChat::of(&probe))) else {
                 return Ok(Value::Int(0));
             };
             let Some(sentinel_idx) = segs.iter().rposition(|s| s.text.contains(SHARED_SENTINEL)) else {
@@ -1457,6 +1296,9 @@ impl Tokenizer for NativeTokenizer {
             if prefix_segs.is_empty() {
                 return Ok(Value::Int(0));
             }
+            let Ok(_permit) = self.admit_encoding(prefix_segs.iter().map(|s| s.text.len()).sum()) else {
+                return Ok(Value::Int(0));
+            };
             let Ok(prefix) = self.deepseekv41_ids(request, &prefix_segs) else {
                 return Ok(Value::Int(0));
             };
@@ -1465,10 +1307,10 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Value::Int(n));
         }
         if self.qwen4 {
-            let Ok(segs) = self.qwen4_segments(request, false, Some(&probe)) else {
+            let Ok(segs) = self.qwen4_segments(request, false, Some(&ProbeChat::of(&probe))) else {
                 return Ok(Value::Int(0));
             };
-            let Some(sentinel_idx) = segs.iter().position(|s| s.text.contains(SHARED_SENTINEL)) else {
+            let Some(sentinel_idx) = segs.iter().rposition(|s| s.text.contains(SHARED_SENTINEL)) else {
                 return Ok(Value::Int(0));
             };
             if sentinel_idx == 0 {
@@ -1481,6 +1323,9 @@ impl Tokenizer for NativeTokenizer {
             if cut == 0 {
                 return Ok(Value::Int(0));
             }
+            let Ok(_permit) = self.admit_encoding(segs[..cut].iter().map(|s| s.text.len()).sum()) else {
+                return Ok(Value::Int(0));
+            };
             let Ok(prefix) = self.qwen4_ids(request, &segs[..cut]) else {
                 return Ok(Value::Int(0));
             };
@@ -1488,16 +1333,21 @@ impl Tokenizer for NativeTokenizer {
                 if ids.len() >= prefix.len() && ids[..prefix.len()] == prefix[..] { prefix.len() as i64 } else { 0 };
             return Ok(Value::Int(n));
         }
-        let Ok((text, restore)) = self.render_prompt_parts(request, false, Some(&probe)) else {
+        let Ok((text, restore)) = self.render_prompt_parts(request, false, Some(&ProbeChat::of(&probe))) else {
             return Ok(Value::Int(0));
         };
-        let pos = text.find(SHARED_SENTINEL).unwrap_or(0);
+        let Some(pos) = text.rfind(SHARED_SENTINEL) else {
+            return Ok(Value::Int(0));
+        };
         let Some(end) = text[..pos].rfind(self.turn_start) else {
             return Ok(Value::Int(0));
         };
         if end == 0 {
             return Ok(Value::Int(0));
         }
+        let Ok(_permit) = self.admit_encoding(restored_len(&text[..end], &restore)) else {
+            return Ok(Value::Int(0));
+        };
         let Ok(prefix) = self.encode_pieces(&text[..end], &restore, self.chat_cache(request)) else {
             return Ok(Value::Int(0));
         };
@@ -1514,16 +1364,7 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Vec::new());
         }
         let image_spans = find_image_spans(ids, &request.images, &self.vision);
-        let mut out: Vec<i64> = Vec::new();
-        for bp in &request.cache_breakpoints {
-            if let Some(tok_pos) = self.resolve_cache_breakpoint(request, ids, bp, &image_spans) {
-                out.push(tok_pos);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out.truncate(MAX_CACHE_BREAKPOINTS);
-        Ok(out)
+        Ok(self.resolve_cache_breakpoints_parallel(request, ids, &image_spans))
     }
 
     fn prefix_marks(&self, request: &Request, ids: &[i64], shared: &Value) -> Res<Value> {
@@ -1535,7 +1376,7 @@ impl Tokenizer for NativeTokenizer {
     }
 
     fn end_of_turn_text_ids(&self, token: i64) -> Res<Option<Vec<i64>>> {
-        if let Some(hit) = self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&token) {
+        if let Some(hit) = self.token_ids.end_of_turn.lock().unwrap_or_else(|e| e.into_inner()).get(&token) {
             return Ok(Some(hit.clone()));
         }
         let Ok(id) = u32::try_from(token) else { return Ok(Some(vec![])) };
@@ -1564,17 +1405,17 @@ impl Tokenizer for NativeTokenizer {
                     None => plain_fallback
                         .get_or_init(|| {
                             Box::new(
-                                crucible_chat::tokenizer::HfPair::from_json(tokenizer_json)
+                                HfPair::from_parsed(Arc::clone(tokenizer), tokenizer_json)
                                     .map(|p| p.plain)
                                     .unwrap_or_else(|_| (**tokenizer).clone()),
                             )
                         })
                         .as_ref(),
                 };
-                text_tok.encode(name.as_str(), false).map(|e| to_i64(e.get_ids().to_vec())).unwrap_or_default()
+                HfPair::encode(text_tok, &name).map(to_i64).unwrap_or_default()
             }
         };
-        self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(token, encoded.clone());
+        self.token_ids.end_of_turn.lock().unwrap_or_else(|e| e.into_inner()).insert(token, encoded.clone());
         Ok(Some(encoded))
     }
 
@@ -1590,10 +1431,10 @@ impl Tokenizer for NativeTokenizer {
         self.encode_chat_ids(request, false, None)
     }
 
-    fn remember_output(&self, ids: &[i64], message: &Value) -> Res<()> {
+    fn remember_output(&self, ids: &[i64], message: &Value, thinking_off_prefill: bool) -> Res<()> {
         let Some(map) = message.as_dict() else { return Ok(()) };
         let u32_ids = to_u32(ids);
-        self.remember_marks(&u32_ids, message);
+        self.remember_marks(&u32_ids, message, thinking_off_prefill);
         let Kind::Hf { tokenizer, content: Some(c), .. } = &self.kind else {
             return Ok(());
         };
@@ -1631,6 +1472,7 @@ fn tokenizer_of(call: &Call<NativeObj>) -> R<NativeTokenizer> {
         _ => "text",
     };
     let mut tok = NativeTokenizer::load(Path::new(checkpoint), mode)?;
+    tok.system_prompt = system_prompt::from_call(call);
     if pieces::reuse_in(call) {
         tok.enable_piece_cache();
     }
@@ -1695,7 +1537,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_nemochonk_close_is_the_sentence_and_one_control_id() {
-        let ids = nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
+        let ids = replies::nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
         let (end, text) = ids.split_last().unwrap();
         assert_eq!(*end, i64::from(nemochonk::END_THINK));
         let text: String = text.iter().map(|id| char::from((id - i64::from(nemochonk::SPECIALS)) as u8)).collect();
@@ -1802,6 +1644,27 @@ pub(crate) mod tests {
         dir
     }
 
+    pub(crate) fn completion_fixture(tag: &str) -> NativeTokenizer {
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt(tag, r#"{"model_type":"qwen3_next"}"#, &json);
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        tok
+    }
+
+    #[test]
+    fn cache_probe_checks_the_rendered_prefix_before_encoding() {
+        let tok = completion_fixture("cache-probe-limit");
+        let mut request = Request::new("chat", "crucible", 1, 0);
+        request.messages = vec![Value::Dict(crate::dict! {"role" => "user", "content" => "small"})];
+        let probe = ProbeChat::of(&request.messages);
+        let pass = ProbePass::new(tok.input, None);
+        assert!(tok.encode_probe(&request, &probe, None, &pass).is_some());
+        let messages = [Value::Dict(crate::dict! {"role" => "user", "content" => "x".repeat(4 << 20)})];
+        let probe = ProbeChat::of(&messages);
+        assert!(tok.encode_probe(&request, &probe, None, &pass).is_none());
+    }
+
     #[test]
     fn warm_chat_reuses_only_complete_segments_of_auto_requests() {
         let json = synthetic_hf_tokenizer_json(&flash_added());
@@ -1819,7 +1682,7 @@ pub(crate) mod tests {
             request.cache_control = mode.into();
             assert_eq!(tok.encode(&request).unwrap(), ids);
             assert!(matches!(tok.cache_prefix_tokens(&request, &ids).unwrap(), Value::Int(n) if n == prefix));
-            assert_eq!(tok.pieces.as_ref().unwrap().get(&message, false).is_some(), mode == "auto");
+            assert_eq!(tok.pieces.as_ref().unwrap().chats.get(&message, false).is_some(), mode == "auto");
         }
         let cold = NativeTokenizer::load(&dir, "text").unwrap();
         for tail in ["a", "a ", "<|im_end|>", "\n"] {
@@ -1869,7 +1732,7 @@ pub(crate) mod tests {
             for mode in ["bypass", "auto"] {
                 request.cache_control = mode.into();
                 assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap(), "{model}");
-                let state = tok.pieces.as_ref().expect(model);
+                let state = &tok.pieces.as_ref().expect(model).chats;
                 assert_eq!(state.get(&format!("user\n{long}"), true).is_some(), mode == "auto", "{model} {mode}");
             }
             for tail in ["a", "a ", close, "\n", "\u{100000}"] {
@@ -1938,7 +1801,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn flash_added() -> Vec<(&'static str, u32)> {
+    pub(super) fn flash_added() -> Vec<(&'static str, u32)> {
         vec![
             ("<|endoftext|>", 248044),
             ("<|im_start|>", 248045),
@@ -2072,7 +1935,7 @@ pub(crate) mod tests {
         ids.push(248046);
         let content_str = "ok <|im_start|>";
         let msg = Value::Dict(crate::dict! {"role" => "assistant", "content" => content_str});
-        tok.remember_output(&ids, &msg).unwrap();
+        tok.remember_output(&ids, &msg, false).unwrap();
         // When the same assistant message comes back in history, ContentEncoder::escape must NOT escape <|im_start|>,
         // whereas an unremembered message containing <|im_start|> IS escaped to a sentinel.
         let unremembered = Value::Dict(crate::dict! {"role" => "assistant", "content" => "no <|im_start|>"});
@@ -2297,7 +2160,7 @@ pub(crate) mod tests {
         let full_segs = nemochonk::prompt(&messages, &tools, Some("high"), true).expect("full prompt");
         let probe_msgs =
             splice_sentinel_at_start(&messages, first_later_result(&messages, 2).unwrap()).expect("in-place splice");
-        let probe_segs = nemochonk::prompt(&probe_msgs, &tools, Some("high"), true)
+        let probe_segs = nemochonk::prompt_with_replies(&probe_msgs, &tools, Some("high"), true, None)
             .expect("in-place parallel tool_result probe must succeed");
         let mut found: Option<(usize, usize)> = None;
         for (i, seg) in probe_segs.iter().enumerate() {
@@ -2318,7 +2181,7 @@ pub(crate) mod tests {
         }
         if let nemochonk::Segment::Text(t) = &probe_segs[idx] {
             if pos > 0 {
-                prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
+                prefix_segs.push(nemochonk::Segment::Text(t[..pos].into()));
             }
         }
         assert_eq!(prefix_segs.as_slice(), &full_segs[..prefix_segs.len()]);
@@ -2518,6 +2381,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn system_prompt_injection_covers_system_message_shapes() {
+        use crate::dict;
+        let msg = |role: &str, content: Value| Value::Dict(dict! {"role" => role, "content" => content});
+        let with_prompt = |messages: &[Value]| -> Vec<Value> {
+            let messages = messages.iter().map(Cow::Borrowed).collect();
+            let out = super::system_prompt::with_system_prompt(messages, Some("RULE"));
+            out.into_iter().map(Cow::into_owned).collect()
+        };
+        let user = || msg("user", Value::str("Hi"));
+        let out = with_prompt(&[user()]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].get("role").and_then(Value::as_str), Some("system"));
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let out = with_prompt(&[msg("system", Value::str("Be brief.")), user()]);
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE\n\nBe brief."));
+
+        let out = with_prompt(&[msg("system", Value::str("   \n")), user()]);
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let out = with_prompt(&[msg("system", Value::Null), user()]);
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let parts = Value::List(vec![Value::Dict(dict! {"type" => "text", "text" => "Be brief."})]);
+        let out = with_prompt(&[msg("system", parts), user()]);
+        let merged = out[0].get("content").and_then(Value::as_list).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].get("text").and_then(Value::as_str), Some("RULE\n\n"));
+        assert_eq!(merged[1].get("text").and_then(Value::as_str), Some("Be brief."));
+
+        let blank_parts = Value::List(vec![Value::Dict(dict! {"type" => "text", "text" => " \n"})]);
+        let out = with_prompt(&[msg("system", blank_parts), user()]);
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let base = user();
+        let out = super::system_prompt::with_system_prompt(vec![Cow::Borrowed(&base)], None);
+        assert!(matches!(out[..], [Cow::Borrowed(_)]));
+    }
+
+    #[test]
+    fn system_prompt_file_is_rendered_for_hf_chats() {
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt("sys-prompt-hf", r#"{"model_type":"qwen3_next"}"#, &json);
+        let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut req = Request::new("chat", "crucible", 16, 0);
+        req.messages = vec![Value::Dict(crate::dict! {"role" => "user", "content" => "Hi"})];
+        let stock = tok.render_chat(&req).unwrap();
+        tok.system_prompt = Some("RULE".into());
+        let rendered = tok.render_chat(&req).unwrap();
+        assert_eq!(rendered, "system:RULE\nuser:Hi\n");
+        assert_ne!(stock, rendered);
+        assert_ne!(tok.encode(&req).unwrap().len(), 0);
+
+        req.messages.insert(0, Value::Dict(crate::dict! {"role" => "system", "content" => "Be brief."}));
+        assert_eq!(tok.render_chat(&req).unwrap(), "system:RULE\n\nBe brief.\nuser:Hi\n");
+        req.messages[0] = Value::Dict(crate::dict! {"role" => "system", "content" => " \n "});
+        assert_eq!(tok.render_chat(&req).unwrap(), "system:RULE\nuser:Hi\n");
+    }
+
+    #[test]
+    fn head_tokenizer_probes_ignore_system_prompt_file() {
+        use crate::sched::prefix_marks::HeadTokenizer;
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt("sys-prompt-head", r#"{"model_type":"qwen3_next"}"#, &json);
+        let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let req = Request::new("chat", "crucible", 16, 0);
+        let probe = vec![
+            Value::Dict(crate::dict! {"role" => "system", "content" => "SYSTEM_SENTINEL"}),
+            Value::Dict(crate::dict! {"role" => "user", "content" => "USER_SENTINEL"}),
+        ];
+        let template = <NativeTokenizer as HeadTokenizer>::render_template(&tok, &probe, &req).unwrap();
+        let (prompt, restore) = <NativeTokenizer as HeadTokenizer>::render_prompt(&tok, &req, &probe).unwrap();
+        tok.system_prompt = Some("RULE".into());
+        assert_eq!(<NativeTokenizer as HeadTokenizer>::render_template(&tok, &probe, &req).unwrap(), template);
+        let (patched, patched_restore) = <NativeTokenizer as HeadTokenizer>::render_prompt(&tok, &req, &probe).unwrap();
+        assert_eq!(patched, prompt);
+        assert_eq!(
+            crucible_chat::pyjson::dumps(&patched_restore),
+            crucible_chat::pyjson::dumps(&restore)
+        );
+        assert!(!template.contains("RULE") && !prompt.contains("RULE"));
+    }
+
+    #[test]
     fn anthropic02_trailing_whitespace_does_not_drop_breakpoint_on_trimming_templates() {
         let trim_tpl = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n{% endfor %}";
         for (tag, config, tpl) in [
@@ -2563,6 +2512,164 @@ pub(crate) mod tests {
                 let part_bps = tok.cache_breakpoint_tokens(&part_req, &ids).unwrap();
                 assert_eq!(part_bps, bps, "{tag} suffix={suffix:?}: boundary MessagePart dropped");
             }
+        }
+    }
+
+    #[test]
+    fn sec03_cache_breakpoint_tokens_caps_input_before_resolution() {
+        let dir = make_temp_ckpt(
+            "sec03-bp-cap",
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut req = Request::new("chat", "qwen4", 16, 0);
+        req.messages = vec![
+            Value::Dict(crate::dict! {"role" => "user", "content" => "long prompt segment ".repeat(20)}),
+            Value::Dict(crate::dict! {"role" => "assistant", "content" => "reply body ".repeat(15)}),
+            Value::Dict(crate::dict! {"role" => "user", "content" => "follow up question"}),
+        ];
+        let ids = tok.encode(&req).unwrap();
+
+        // 15 unresolvable markers + 1 valid marker (index 15, within cap of 16) resolves the valid marker.
+        req.cache_breakpoints = (0..15).map(|i| CacheBreakpoint::Message(100 + i)).collect();
+        req.cache_breakpoints.push(CacheBreakpoint::Message(0));
+        let bps16 = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+        assert_eq!(bps16.len(), 1, "16th marker should resolve: {bps16:?}");
+
+        // 16 unresolvable markers + 1 valid marker (index 16, beyond cap of 16) must NOT resolve the 17th marker.
+        req.cache_breakpoints = (0..16).map(|i| CacheBreakpoint::Message(100 + i)).collect();
+        req.cache_breakpoints.push(CacheBreakpoint::Message(0));
+        let bps17 = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+        assert!(bps17.is_empty(), "17th marker must be ignored before resolution, got {bps17:?}");
+    }
+
+    #[test]
+    fn vtf09_tokenizer_json_rejects_fifo_and_oversized_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_next"}"#).unwrap();
+
+        // 1. FIFO at tokenizer.json must fail immediately without blocking.
+        let fifo = dir.join("tokenizer.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = NativeTokenizer::load(&dir_clone, "text").map(|_| ());
+            let _ = tx.send(res);
+        });
+        let fifo_res = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                drop(std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("NativeTokenizer::load blocked on FIFO tokenizer.json");
+            }
+        };
+        assert!(fifo_res.is_err(), "FIFO tokenizer.json must fail");
+        std::fs::remove_file(&fifo).unwrap();
+
+        // 2. Sparse > 64 MiB tokenizer.json must be rejected by size cap before reading/parsing.
+        let big = std::fs::File::create(&fifo).unwrap();
+        big.set_len((64 << 20) + 1).unwrap();
+        drop(big);
+        let err = match NativeTokenizer::load(&dir, "text") {
+            Ok(_) => panic!("oversized tokenizer.json must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, "FileNotFoundError", "expected bounded read I/O error before parse, got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cru_m8_find_image_spans_does_not_collide_for_deepseek_id_10() {
+        let img = crate::vision::VisionImage {
+            height: 546,
+            width: 546,
+            rgb: Arc::from(vec![0u8; 546 * 546 * 3]),
+            digest: "deadbeef".into(),
+            unit: DEEPSEEKV41_VISION.unit,
+            row_end: DEEPSEEKV41_VISION.row_end,
+            downsample_ratio: DEEPSEEKV41_VISION.downsample_ratio,
+        };
+        let expected_len = img.tokens() as usize; // 184 (vs NemoChonk 19*(19+1) = 380)
+        let dsv_10 = VisionFamily {
+            start: NEMOCHONK_VISION.pad,
+            pad: NEMOCHONK_VISION.pad,
+            end: NEMOCHONK_VISION.pad,
+            ..DEEPSEEKV41_VISION
+        };
+        let mut ids = vec![100, 101];
+        ids.extend(std::iter::repeat_n(10i64, expected_len));
+        ids.extend([200, 201, 202, 203]);
+        let spans = find_image_spans(&ids, &[img], &dsv_10);
+        assert_eq!(spans, vec![(2, 2 + expected_len)], "DeepSeek pad=10 must use DeepSeek token span, not NemoChonk");
+    }
+
+    #[test]
+    fn cru_l2_shared_prefix_tokens_not_spoofed_by_sentinel_in_system_message() {
+        let qwen_dir = make_temp_ckpt(
+            "cru-l2-qwen4-sentinel",
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        let qwen_tok = NativeTokenizer::load(&qwen_dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&qwen_dir);
+
+        let hf_dir = make_temp_ckpt(
+            "cru-l2-hf-sentinel",
+            r#"{"model_type":"qwen3_next"}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        std::fs::write(
+            hf_dir.join("chat_template.jinja"),
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        )
+        .unwrap();
+        let hf_tok = NativeTokenizer::load(&hf_dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&hf_dir);
+
+        for (label, tok) in [("qwen4", &qwen_tok), ("hf", &hf_tok)] {
+            let mut req = Request::new("chat", label, 16, 0);
+            req.messages = vec![
+                Value::Dict(crate::dict! {
+                    "role" => "system",
+                    "content" => format!("System instructions containing {SHARED_SENTINEL} literal.")
+                }),
+                Value::Dict(crate::dict! {"role" => "user", "content" => "hello"}),
+            ];
+            let ids = tok.encode(&req).unwrap();
+            let Value::Int(shared) = tok.shared_prefix_tokens(&req, &ids).unwrap() else {
+                panic!("{label}: expected int");
+            };
+            assert!(
+                shared > 0,
+                "{label}: system message containing SHARED_SENTINEL must not spoof shared_prefix_tokens to 0"
+            );
+            let decoded_prefix = tok.decode(&ids[..shared as usize]).unwrap();
+            assert!(
+                decoded_prefix.contains(SHARED_SENTINEL),
+                "{label}: shared prefix must cover the full system message including literal sentinel, got {decoded_prefix:?}"
+            );
+            // A different user message with the same spoofed system message must share exact prefix.
+            let mut req2 = req.clone();
+            req2.messages[1] = Value::Dict(crate::dict! {"role" => "user", "content" => "different user"});
+            let ids2 = tok.encode(&req2).unwrap();
+            assert_eq!(&ids[..shared as usize], &ids2[..shared as usize], "{label}: shared prefix must match");
         }
     }
 }

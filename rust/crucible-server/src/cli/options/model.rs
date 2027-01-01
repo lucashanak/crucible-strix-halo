@@ -116,7 +116,7 @@ pub(super) fn runtime_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Context tokens per slot. The default is 1048576 for Hy4.1-flash and NemoChonk, 32768 for legacy Hy4-flash and 262144 for other models. Auto-fit can select a smaller context. Qwen4 and Flash-Next use YaRN above their native context.".into()),
+            help: Some("Maximum context tokens per request. The default is 1048576 for Hy4.1-flash and NemoChonk, 32768 for legacy Hy4-flash and 262144 for other models. Auto-fit can select a smaller context. Qwen4 and Flash-Next use YaRN above their native context.".into()),
             required: false,
         },
         Action {
@@ -140,7 +140,7 @@ pub(super) fn runtime_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("N".into()),
-            help: Some("Hy4.1-flash: share N resident KV tokens across all streams. The default reserves independent contexts unless SSD spill is active.".into()),
+            help: Some("Hy4.1-flash: limit the shared KV pool to N tokens, rounded up to whole segments. By default, the pool grows as memory permits.".into()),
             required: false,
         },
         Action {
@@ -242,7 +242,7 @@ pub(super) fn overlay_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and adapter_model.safetensors, or a peft/ subdirectory).".into()),
+            help: Some("Load a PEFT LoRA adapter for transformer layers or lm_head on Qwen4 MoE or Flash-Next. Put adapter_config.json and adapter_model.safetensors in DIR or DIR/peft.".into()),
             required: false,
         },
         Action {
@@ -290,7 +290,7 @@ pub(super) fn overlay_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("PATH".into()),
-            help: Some("Optional NemoChonk BF16 MTP draft overlay safetensors file (17 BF16 draft-layer tensors, plus optional FP32 router_biases). Disabled in exact mode.".into()),
+            help: Some("Optional draft overlay safetensors file for NemoChonk (17 BF16 draft-layer tensors, plus optional FP32 router_biases; disabled in exact mode) or DeepSeek-V4.1 (DSpark EXL3/dense overlay; allowed in exact mode). Disabled with --mtp-window 0.".into()),
             required: false,
         },
         Action {

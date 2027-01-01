@@ -481,8 +481,6 @@ std::vector<int> Engine::LaneBatchHeads(const std::vector<PrefillLaneSpan>& span
     }
     HIP_OK(hipMemcpyAsync(x_, x_ + size_t(head_row) * kHidden, kHidden * sizeof(float), hipMemcpyDeviceToDevice, 0));
     RunGroup(pf_head_, true, true);
-    if (lm_head_lora_.dev.Valid())
-      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
     LaunchHeadArgmax(logits_, 1, ids_ + i, partial_, scores ? scores + i : nullptr);
     if (i > 0)
       HIP_OK(hipMemcpyAsync(logits_ + size_t(i) * kVocab, logits_, kVocab * sizeof(float), hipMemcpyDeviceToDevice, 0));

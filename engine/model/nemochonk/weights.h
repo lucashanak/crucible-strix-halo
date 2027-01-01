@@ -13,6 +13,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <utility>
 #ifdef __HIPCC__
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
@@ -89,23 +90,16 @@ class Buffer {
     return ptr_ != nullptr;
 #endif
   }
-  void Reset() {
-    if (!ptr_) return;
+  void Reset() noexcept {
+    uint8_t* p = std::exchange(ptr_, nullptr);
+    if (!p) return;
 #ifdef __HIPCC__
-    HIP_OK(hipFree(ptr_));
+    HIP_OK_CLEANUP(hipFree(p));
 #else
-    ::operator delete(ptr_, std::align_val_t{256});
-#endif
-    ptr_ = nullptr;
-  }
-  ~Buffer() {
-    if (!ptr_) return;
-#ifdef __HIPCC__
-    HIP_OK_CLEANUP(hipFree(ptr_));
-#else
-    ::operator delete(ptr_,std::align_val_t{256});
+    ::operator delete(p, std::align_val_t{256});
 #endif
   }
+  ~Buffer() { Reset(); }
   uint8_t* Data() const { return ptr_; }
   static void Upload(void* dst, const void* src, size_t bytes) {
 #ifdef __HIPCC__
@@ -488,10 +482,11 @@ class Weights {
       load_ = fast::ParseOptions(SwitchText("CRUCIBLE_NEMO_LOAD"));
     } catch (const std::invalid_argument& e) { throw NemoSplitError(std::string("NemoChonk: ") + e.what()); }
     const fast::Trace trace(load_.trace,"nemo");
-    ValidateParams(ReadText(root + "/params.json"));
+    const BaseCheckpoint base(root);
+    ValidateParams(base.params);
     auto schema = Schema(vision_,raw_bf16_);
-    auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
-    // Reject incomplete downloads before reserving tens of GiB. Stream checks the reopened files too.
+    auto index = ParseIndex(base.index,schema);
+    // Reject incomplete downloads before reserving tens of GiB. Stream checks the headers again.
 #ifdef __HIPCC__
     std::unordered_map<std::string,uint64_t> offsets;
     fast::Catalog catalog;
@@ -499,7 +494,7 @@ class Weights {
     std::array<uint64_t,4> sizes{};
     for (const auto& [key,t] : schema) sizes[index.at(key)] += t.Bytes();
     for (int i=0;i<4;++i) {
-      File file(root + "/" + Shard(i));
+      const File& file = base.shards[i];
       auto header = file.Header();
       Require(file.size-8-header.size() == sizes[i], "incomplete shard");
       const auto entries = ParseNemoHeader(header,schema,sizes[i]);
@@ -514,7 +509,7 @@ class Weights {
       }
     }
 #ifdef __HIPCC__
-    if (split.hot) CheckHotList(root,index,offsets);
+    if (split.hot) CheckHotList(base.shards,index,offsets);
 #endif
     // kResident already counts full BF16 weights plus .qscale_weight, so raw_bf16
     // (which keeps BF16 weights and drops .qscale_weight) is strictly bounded by it.
@@ -542,16 +537,20 @@ class Weights {
     if (load_.fast && !fast_load)
       std::fprintf(stderr,"NemoChonk: the fast load has no exact mode, draft overlay or lossless prompt weights: stock load\n");
     if (fast_load) {
-      FastLoad(root,schema,index,offsets,draft,trunk_opt.dir,std::move(catalog),trace);
+      FastLoad(base,schema,index,offsets,draft,trunk_opt.dir,std::move(catalog),trace);
     } else {
-    if (!trunk_opt.dir.empty()) trunk_.Load(trunk_opt.dir,root,schema);
+    if (!trunk_opt.dir.empty()) {
+      const trunk::BaseScope scope(base);
+      trunk_.Load(trunk_opt.dir,root,schema);
+    }
     trace("shards hashed, trunk loaded");
     if (exact_) {
-      PackProjections(root,schema,index,offsets);
+      PackProjections(base.shards,schema,index,offsets);
     } else {
-      PackG64(root,schema,index,offsets,draft);
+      PackG64(base.shards,schema,index,offsets,draft);
       if (native_prefill_ != trunk::NativePrefill::kOff || load_native_head) {
-        PackNativePrefill(root, schema, index, offsets, native_prefill_, load_native_head, load_native_lossless);
+        PackNativePrefill(base.shards, schema, index, offsets, native_prefill_, load_native_head,
+                          load_native_lossless);
       }
     }
     trace("projections packed");
@@ -566,7 +565,7 @@ class Weights {
 #else
     Reserve(schema,index);
 #endif
-    Stream(root,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {
+    Stream(base.shards,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {
 #ifdef __HIPCC__
       if (auto* trained=draft.Find(key,offset,size)) src=trained;
       if (CompactScales(key)) {
@@ -690,7 +689,7 @@ class Weights {
     lossless_[key] = view;
     return view;
   }
-  void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft,
+  void PackG64(const ShardFiles& shards, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft,
                DenseFeed* feed = nullptr) {
     // Pre-size one contiguous GPU arena for all Q4/Q5/Q6/Q8 projections (1 BO instead of ~168 BOs).
     constexpr int high = kHeadRows;
@@ -717,8 +716,7 @@ class Weights {
     auto* bad=reinterpret_cast<int*>(error.Data());
     auto* w=reinterpret_cast<uint16_t*>(source.Data());
     auto read=[&](const std::string& name, size_t start, size_t bytes, void* dst) {
-      File file(root+"/"+Shard(index.at(name)));
-      file.Read(offsets.at(name)+start,dst,bytes);
+      shards[index.at(name)].Read(offsets.at(name)+start,dst,bytes);
       schema.at(name).resident=false;
     };
     auto load=[&](const std::string& name, size_t start, size_t bytes, void* host, void* device) {
@@ -796,7 +794,7 @@ class Weights {
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
     Require(!invalid,"invalid projection weight or scale");
   }
-  void PackNativePrefill(const std::string& root, const Layout& schema, const Index& index,
+  void PackNativePrefill(const ShardFiles& shards, const Layout& schema, const Index& index,
                          const Offsets& offsets, trunk::NativePrefill mode, bool load_head,
                          bool load_lossless, DenseFeed* feed = nullptr) {
     const bool want_mx8 = trunk::NativePrefillNeedsMx8(mode);
@@ -817,8 +815,7 @@ class Weights {
 
     auto read = [&](const std::string& name, void* dst) {
       const auto& t = schema.at(name);
-      File file(root + "/" + Shard(index.at(name)));
-      file.Read(offsets.at(name), dst, t.Bytes());
+      shards[index.at(name)].Read(offsets.at(name), dst, t.Bytes());
     };
     // `host`: scratch of the stock load, any element type.
     auto load = [&](const std::string& name, auto& host, void* device) {
@@ -921,7 +918,7 @@ class Weights {
       Require(!bad, "invalid native prefill weight or scale");
     }
   }
-  void PackProjections(const std::string& root, Layout& schema, const Index& index,
+  void PackProjections(const ShardFiles& shards, Layout& schema, const Index& index,
                        const std::unordered_map<std::string,uint64_t>& offsets) {
     const size_t max_count = size_t(kDenseWidth)*kWidth;
     Buffer source(max_count*2), scales(max_count/8), error(sizeof(int));
@@ -941,8 +938,7 @@ class Weights {
     size_t scaled_pos = 0;
     auto read = [&](const std::string& name, void* dst) {
       auto& t = schema.at(name);
-      File file(root+"/"+Shard(index.at(name)));
-      file.Read(offsets.at(name),dst,t.Bytes());
+      shards[index.at(name)].Read(offsets.at(name),dst,t.Bytes());
       t.resident = false;  // Stream still checks the header, but skips this payload.
     };
     for (const auto& [name,t] : schema) {
@@ -1025,12 +1021,12 @@ class Weights {
     HIP_OK(hipDeviceSynchronize());
   }
   // A list of another checkpoint would only cost time, but nobody would see why the gain is missing.
-  void CheckHotList(const std::string& root, const Index& index, const std::unordered_map<std::string,uint64_t>& offsets) const {
+  void CheckHotList(const ShardFiles& shards, const Index& index, const std::unordered_map<std::string,uint64_t>& offsets) const {
     Sha256 hash;
     std::array<float,kExperts> biases;
     for (int g=0;g<kMoe;++g) {
       const auto key = GroupPrefix(g) + ".router_biases";
-      File(root + "/" + Shard(index.at(key))).Read(offsets.at(key),biases.data(),sizeof(biases));
+      shards[index.at(key)].Read(offsets.at(key),biases.data(),sizeof(biases));
       hash.Update(reinterpret_cast<const uint8_t*>(biases.data()),sizeof(biases));
     }
     const auto found = hash.HexDigest(), &wanted = placement_.HotList().routers;
@@ -1122,9 +1118,10 @@ class Weights {
 
   // The same memory contents as the stock load, in one pass over the shards: the trunk file, the packed projections and
   // the tensors that go to a device as they are load at the same time.
-  void FastLoad(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft,
+  void FastLoad(const BaseCheckpoint& base, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft,
                 const std::string& trunk_dir, fast::Catalog catalog, const fast::Trace& trace) {
-    trunk::VerifyBaseIndex(root);
+    trunk::VerifyBaseIndex(base);
+    const std::string& root=base.root;
     fast::Source source(root,load_.mirror,std::move(catalog),"NemoChonk");
     // The trunk says which shards it belongs to. Without one only the official shards are known.
     const auto shards=trunk_dir.empty() ? trunk::OfficialShards()
@@ -1201,9 +1198,9 @@ class Weights {
 
     {
       DenseFeed feed(source,PackReads(schema,trunk::NativePrefillNeedsMx8(native_prefill_),trunk::NativePrefillNeedsBf16(native_prefill_)),4,6);
-      PackG64(root,schema,index,offsets,draft,&feed);
+      PackG64(base.shards,schema,index,offsets,draft,&feed);
       if (native_prefill_!=trunk::NativePrefill::kOff)
-        PackNativePrefill(root,schema,index,offsets,native_prefill_,false,false,&feed);
+        PackNativePrefill(base.shards,schema,index,offsets,native_prefill_,false,false,&feed);
       feed.Finish();
       trace("projections packed");
     }

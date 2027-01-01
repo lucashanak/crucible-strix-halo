@@ -24,6 +24,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -403,12 +404,16 @@ static void TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill() {
     std::memset(storage.slot_ckpt[0].data(), 0x77, storage.geom.checkpoint_bytes);
     mgr.MarkWrittenTokens(1, 128);
     mgr.CanonicalizeCompletedBlocks(0, 1, 2);
-    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, shared, kNoImages, Coherent(128), false));
+    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, shared, kNoImages, Coherent(128), false, 128));
+    CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > 0);
 
     // Same tenant and policy: share both full pages with zero copies and restore the O(1) checkpoint.
     auto shared2 = shared;
     shared2.push_back(42);
-    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "exact=0", shared2, kNoImages, false, "auto", true);
+    const auto first_hint = mgr.Checkpoints().Grid().begin()->second.record.shared_use;
+    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "exact=0", shared2, kNoImages, false, "auto", true,
+                               PrefixUse::Prompt, 128);
+    CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > first_hint);
     CHECK(r2.admitted && r2.matched_tokens == 128);
     CHECK(storage.slot_ckpt[1][0] == 0x77 && storage.slot_ckpt[1].back() == 0x77);
     auto p2 = Pages(mgr, 2);
@@ -510,6 +515,29 @@ static void TestSecondCaptureOfTailEvictsNothing() {
   CHECK(store.GridCount() == grids && store.OffGridCount() == 1);
 }
 
+static void TestLongerHitPromotesShortTail() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1, /*mtp=*/true));
+  const auto prompt = Seq(165, 9);
+  auto opened = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", prompt, kNoImages, true, "auto", true);
+  CHECK(opened.admitted);
+  for (size_t n : {100, 164}) {
+    mgr.MarkWrittenTokens(1, n);
+    mgr.CanonicalizeCompletedBlocks(0, 1, n / 64);
+    CHECK(mgr.CaptureCheckpoint(0, 1, opened.effective_tenant, std::span(prompt).first(n), kNoImages,
+                                Coherent(n, true), false, n));
+  }
+  mgr.ReleaseSequence(0, 1, true);
+  const auto& tails = mgr.Checkpoints().OffGrid();
+  CHECK(tails.size() == 2 && tails.front().record.shared_use > tails.back().record.shared_use);
+  const auto hit = mgr.OpenSequence(0, 2, 2, kLocalTenant, "", prompt, kNoImages, true, "auto", true,
+                                    PrefixUse::Prompt, 100);
+  CHECK(hit.admitted && hit.matched_tokens == 164);
+  CHECK(tails.front().TokenCount() == 164 && tails.back().record.shared_use > tails.front().record.shared_use);
+  mgr.ReleaseSequence(0, 2, true);
+}
+
 static void TestOffGridCheckpointPartialTailAndMtp() {
   const auto tiny = MakeTinyConfig();
   FakePagedStorage storage(tiny, false, 8, 1, 1, 4);
@@ -526,14 +554,19 @@ static void TestOffGridCheckpointPartialTailAndMtp() {
   std::memset(storage.slot_ckpt[0].data(), 0x42, storage.geom.checkpoint_bytes);
   mgr.MarkWrittenTokens(1, 100);
   mgr.CanonicalizeCompletedBlocks(0, 1, 1);
-  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false));
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false, 99));
+  CHECK(!mgr.Checkpoints().OffGrid().front().record.shared_use);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false, 100));
+  CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > 0);
   mgr.ReleaseSequence(0, 1, true);
 
   auto p2 = p;
   p2.push_back(11);
   p2.push_back(12);
-  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, true, "auto", true);
+  const auto tail_hint = mgr.Checkpoints().OffGrid().front().record.shared_use;
+  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, true, "auto", true, PrefixUse::Prompt, 100);
   CHECK(r2.admitted && r2.matched_tokens == 100u && r2.matched_mtp_valid);
+  CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > tail_hint);
   CHECK(storage.slot_ckpt[1][0] == 0x42);
   auto s2 = Pages(mgr, 2);
   CHECK(s2.size() == 2u && s2[0] == s1[0]);
@@ -839,7 +872,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   CHECK(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
   mgr.AdvanceTimeForTest(std::chrono::seconds(3600));
   mgr.TickMaintenance();
-  CHECK(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  CHECK(pool.AllocatedSegments() == (seconds == 0.0 ? 3u : 2u));  // A usable cold page of the tail moves.
   CHECK(pool.Stats().cold_evictions == 0);
   if (cache) {
     prefix.push_back(42);
@@ -852,11 +885,10 @@ static void CheckIdleContraction(double seconds, bool cache) {
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 2);
   CHECK(pool.Counts().active_unique_pages == 1);
-  CHECK(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  CHECK(pool.Stats().cold_evictions == 0);  // Each page has room in the other segments.
   const auto json = mgr.StatusJson("test", {}, 1);
   CHECK(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
-  CHECK(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
-        std::string::npos);
+  CHECK(json.find(R"("pressure_shrink_evicted_pages":0)") != std::string::npos);
   mgr.ReleaseSequence(0, 4, false);
   pool.CheckInvariants();
 }
@@ -870,19 +902,19 @@ static void CheckColdMaxIdle(double limit) {
   opts.cold_max_idle_seconds = limit;
   Dsv41PagedKvManager mgr(tiny, storage, opts);
   mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
-  auto prefix = Seq(128, 22);
+  auto prefix = Seq(192, 22);
   CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(192, 11), kNoImages, false, "auto", false).admitted);
   const auto r = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
   CHECK(r.admitted);
-  mgr.MarkWrittenTokens(2, 128);
-  mgr.CanonicalizeCompletedBlocks(1, 2, 2);
-  CHECK(mgr.CaptureCheckpoint(1, 2, r.effective_tenant, prefix, kNoImages, Coherent(128), false));
+  mgr.MarkWrittenTokens(2, 192);
+  mgr.CanonicalizeCompletedBlocks(1, 2, 3);
+  CHECK(mgr.CaptureCheckpoint(1, 2, r.effective_tenant, prefix, kNoImages, Coherent(192), false));
   mgr.ReleaseSequence(1, 2, true);
   mgr.ReleaseSequence(0, 1, false);
   const auto& pool = mgr.Pool();
   CHECK(pool.AllocatedSegments() == 3);
-  CHECK(pool.Counts().cold_cached_pages == 2u);
-  CHECK(pool.SegmentSnapshots().back().pages_cold == 1u);
+  CHECK(pool.Counts().cold_cached_pages == 3u);
+  CHECK(pool.SegmentSnapshots().back().pages_cold == 2u);
   mgr.TickMaintenance();
   mgr.AdvanceTimeForTest(std::chrono::seconds(590));
   mgr.TickMaintenance();
@@ -890,17 +922,17 @@ static void CheckColdMaxIdle(double limit) {
   // A hit restarts the age.
   prefix.push_back(42);
   const auto hit = mgr.OpenSequence(1, 3, 3, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
-  CHECK(hit.admitted && hit.matched_tokens == 128);
+  CHECK(hit.admitted && hit.matched_tokens == 192);
   mgr.ReleaseSequence(1, 3, true);
   mgr.AdvanceTimeForTest(std::chrono::seconds(2));
   mgr.TickMaintenance();
   mgr.AdvanceTimeForTest(std::chrono::seconds(590));
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
-  mgr.AdvanceTimeForTest(std::chrono::seconds(20));
+  mgr.AdvanceTimeForTest(std::chrono::seconds(46));
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
-  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 3u : 0u));
   CHECK(pool.Stats().pressure_shrink_evicted_pages == 0);
   pool.CheckInvariants();
 }
@@ -1830,7 +1862,7 @@ static void TestH3_TwoStreamTwoPagePoolLifoPause() {
 
 // H4: StageDsv41MissedImages stages [actual_matched, planned_restored) and fails cleanly on invalid files.
 static void TestH4_StageMissedImagesRange() {
-  const fs::path img_dir = fs::current_path() / ("dsv41-h4-img-" + std::to_string(::getpid()));
+  const fs::path img_dir = fs::temp_directory_path() / ("dsv41-h4-img-" + std::to_string(::getpid()));
   fs::remove_all(img_dir);
   fs::create_directories(img_dir);
   const DeepseekV41VisionGeometry vg = kDeepseekV41TinyVision;
@@ -2970,6 +3002,49 @@ static void TestSpillIdentityFollowsTokenizer() {
   const std::string second = Dsv41SpillIdentity(dir.string(), 40, true);
   CHECK(none != first && first != second && none != second);
   CHECK(second != Dsv41SpillIdentity(dir.string(), 39, true) && second != Dsv41SpillIdentity(dir.string(), 40, false));
+
+  // CRU-H8: symlinked tokenizer.json (HF snapshot) hashes identically; FIFO, non-regular, and >64 MiB reject immediately.
+  const fs::path blob = dir / "tok.blob";
+  fs::rename(dir / "tokenizer.json", blob);
+  fs::create_symlink(blob, dir / "tokenizer.json");
+  CHECK(Dsv41SpillIdentity(dir.string(), 40, true) == second);
+  fs::remove(dir / "tokenizer.json");
+  fs::remove(blob);
+
+  const auto expect_fail_closed = [&]() {
+    ::alarm(2);
+    bool threw = false;
+    try {
+      (void)Dsv41SpillIdentity(dir.string(), 40, true);
+    } catch (const Failure&) {
+      threw = true;
+    }
+    ::alarm(0);
+    CHECK(threw);
+  };
+
+  CHECK(::mkfifo((dir / "tokenizer.json").c_str(), 0600) == 0);
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+
+  const fs::path fifo_target = dir / "real.fifo";
+  CHECK(::mkfifo(fifo_target.c_str(), 0600) == 0);
+  fs::create_symlink(fifo_target, dir / "tokenizer.json");
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+  fs::remove(fifo_target);
+
+  fs::create_symlink("/dev/zero", dir / "tokenizer.json");
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+
+  fs::create_directory(dir / "tokenizer.json");
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+
+  write("x");
+  fs::resize_file(dir / "tokenizer.json", (uint64_t{64} << 20) + 1);
+  expect_fail_closed();
   fs::remove_all(dir);
 }
 
@@ -3291,6 +3366,7 @@ int main() {
   TestDynamicExpandOomRollbackAndShrinkRelocation();
   TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill();
   TestSecondCaptureOfTailEvictsNothing();
+  TestLongerHitPromotesShortTail();
   TestOffGridCheckpointPartialTailAndMtp();
   TestLifoPauseSingleSessionCeilingAndStatusJson();
   TestDecodeHotPathAndOverflowPromotion();

@@ -12,6 +12,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "../../engine/ffi/crucible_plugin_v1.h"
 #include "../../engine/layers/numerics.h"
 #include "../../engine/model/deepseekv41/cpu_ref.h"
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -144,6 +146,8 @@ static void CheckDefaultAccuracy(test_util::SyntheticCkptOptions opt, const fs::
 }
 
 int main(int argc, char** argv) {
+  // Set runtime memory defaults before any HIP call spawns ROCr threads so plugin serve_start passes its guard.
+  CHECK(crucible::SetRuntimeMemoryDefaults());
   crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <path/to/libcrucible_deepseekv41.so> [--rexl3|--external-engram]\n", argv[0]);
@@ -341,18 +345,23 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "FAIL serve_start rc=%d exit=%d\n", rc, start_exit);
       ++g_failures;
     } else {
-      CHECK(!cap.lines.empty() && cap.lines[0].find("\"event\":\"ready\"") != std::string::npos);
-      CHECK(cap.lines[0].find("\"family\":\"deepseekv41\"") != std::string::npos);
-      CHECK(cap.lines[0].find("\"output_sampling\":1") != std::string::npos);
-      CHECK(cap.lines[0].find("\"tool_sampling\":1") != std::string::npos);
-      CHECK(cap.lines[0].find("\"tool_sampling_multi\":1") != std::string::npos);
-      CHECK(cap.lines[0].find("\"constraint\":1") != std::string::npos);
-      CHECK(cap.lines[0].find("\"think_moe_top_k_max\":8") != std::string::npos);
-      // Regression H6: ready.slot_bytes must report actual Dsv41DeviceState::DeviceBytes.
-      {
-        const DeepseekV41Config e2e_cfg = LoadDeepseekV41Config(base.string());
-        const uint64_t expected_slot_b = Dsv41DeviceState::DeviceBytes(e2e_cfg, 128, true);
-        CHECK(cap.lines[0].find("\"slot_bytes\":" + std::to_string(expected_slot_b)) != std::string::npos);
+      if (cap.lines.empty()) {
+        std::fprintf(stderr, "FAIL serve_start emitted no ready event\n");
+        ++g_failures;
+      } else {
+        CHECK(cap.lines[0].find("\"event\":\"ready\"") != std::string::npos);
+        CHECK(cap.lines[0].find("\"family\":\"deepseekv41\"") != std::string::npos);
+        CHECK(cap.lines[0].find("\"output_sampling\":1") != std::string::npos);
+        CHECK(cap.lines[0].find("\"tool_sampling\":1") != std::string::npos);
+        CHECK(cap.lines[0].find("\"tool_sampling_multi\":1") != std::string::npos);
+        CHECK(cap.lines[0].find("\"constraint\":1") != std::string::npos);
+        CHECK(cap.lines[0].find("\"think_moe_top_k_max\":8") != std::string::npos);
+        // Regression H6: ready.slot_bytes must report actual Dsv41DeviceState::DeviceBytes.
+        {
+          const DeepseekV41Config e2e_cfg = LoadDeepseekV41Config(base.string());
+          const uint64_t expected_slot_b = Dsv41DeviceState::DeviceBytes(e2e_cfg, 128, true);
+          CHECK(cap.lines[0].find("\"slot_bytes\":" + std::to_string(expected_slot_b)) != std::string::npos);
+        }
       }
 
       auto send = [&](const std::string& cmd) -> std::vector<std::string> {

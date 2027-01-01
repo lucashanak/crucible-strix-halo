@@ -5,10 +5,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "../../gfx1151/common.h"
 #include "../../gfx1151/warmup.h"
+#include "../../runtime/fatal.h"
 #include "static_layout.h"
 #ifndef QWEN4_MODEL_TARGET
 #include "../../split/split.h"
@@ -31,12 +33,14 @@ class Arena {
   // device: allocate there; kCurrentDevice takes the device that is current at each allocation.
   explicit Arena(size_t chunk = size_t(256) << 20, bool single = false, int device = kCurrentDevice)
       : chunk_(chunk), single_(single), device_(device) {}
+  Arena(const Arena&) = delete;
+  Arena& operator=(const Arena&) = delete;
+  ~Arena() { for (const auto& s : buffers_) if (s.pointer) HIP_OK_CLEANUP(hipFree(const_cast<void*>(s.pointer))); }
+  std::vector<DeviceSpan> Release() noexcept { cur_ = nullptr; off_ = 0; return std::exchange(buffers_, {}); }
   uint8_t* Alloc(size_t n) {
     n = AlignWeightBytes(n);
-    if (single_ && (n > chunk_ || (cur_ && n > chunk_ - off_))) {
-      std::fprintf(stderr, "load error: static arena capacity exceeded\n");
-      std::exit(1);
-    }
+    if (single_ && (n > chunk_ || (cur_ && n > chunk_ - off_)))
+      crucible::LoadFatal("load error: static arena capacity exceeded");
     if (n > chunk_) {
       uint8_t* p = Reserve(n);
       total_ += n;
@@ -66,7 +70,8 @@ class Arena {
   uint8_t* Reserve(size_t n) {
     std::optional<LoadDeviceScope> scope;
     if (device_ != kCurrentDevice) scope.emplace(device_);
-    uint8_t* p;
+    buffers_.reserve(buffers_.size() + 1);
+    uint8_t* p = nullptr;
     HIP_OK(hipMalloc(&p, n));
     reserved_ += n;
     buffers_.push_back({p,n});

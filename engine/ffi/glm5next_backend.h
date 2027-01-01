@@ -33,6 +33,7 @@
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
+#include "../runtime/checkpoint_digest.h"
 #include "../runtime/sha256.h"
 #include "../serve/batch_conversation_cache.h"
 #include "glm5next_reserved_frontiers.h"
@@ -301,6 +302,8 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
   uint64_t VisionImagesEncoded() const noexcept override { return vision_images_encoded_; }
   const std::vector<float>& LastCompletedLogits() const noexcept { return last_completed_logits_; }
   void SetStagedRgbBudgetForTest(size_t bytes) noexcept { staged_rgb_budget_ = bytes; }
+  size_t ActiveRequestsForTest() const noexcept { return requests_.size(); }
+  size_t DeviceBytesForTest() const noexcept { return reserved_.DeviceBytes(); }
 
   Events Open(uint64_t id, const OpenRequest& request) override { return OpenWithImages(id, request, {}); }
 
@@ -388,6 +391,8 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
     auto owner = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp,
                                    host_hit_len, req_image_meta);
     if (hit && !owner->state->pos) hit->snapshot->state.Restore(*owner->state);
+    Events out;
+    out.reserve(1);
     auto& r = requests_.try_emplace(id, id, gen, request, cfg_, std::move(owner)).first->second;
     r.cached_tokens = r.State().pos;
     if (r.cached_tokens) r.restore_seconds = SteadyNowSeconds() - start;
@@ -400,7 +405,8 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
       r.encoded_image_flags = std::move(encoded_image_flags);
     }
 
-    return {OpenedEvent(id, gen, slot_ctx, uint64_t(r.cached_tokens))};
+    out.push_back(OpenedEvent(id, gen, slot_ctx, uint64_t(r.cached_tokens)));
+    return out;
   }
 
   // Legacy two-step multimodal attachment; production serve uses OpenWithImages atomically to preserve
@@ -477,13 +483,16 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
     const double start = SteadyNowSeconds();
     try {
       r.slot.reset();
-      r.slot = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp, host_hit_len,
-                                 req_image_meta);
-      if (hit && !r.slot->state->pos) hit->snapshot->state.Restore(*r.slot->state);
+      auto acquired = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp,
+                                        host_hit_len, req_image_meta);
+      if (hit && !acquired->state->pos) hit->snapshot->state.Restore(*acquired->state);
+      r.slot = std::move(acquired);
       r.cache_policy = r.slot->policy;
       r.cached_tokens = r.State().pos;
       r.restore_seconds = r.cached_tokens ? (SteadyNowSeconds() - start) : 0.0;
     } catch (...) {
+      // Remove the request once its slot lease has been dropped so no zombie entry with a null lease survives.
+      requests_.erase(it);
       poisoned_ = true;
       throw;
     }
@@ -536,9 +545,9 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
         std::vector<float> chunk_embeds;
         std::vector<int> chunk_slots;
         if (!r.images.empty()) {
-          std::vector<PreparedChunkImage> prepared;
+          std::vector<crucible::glm5next::Glm5NextPreparedImage> prepared;
           try {
-            prepared = PrepareChunkImages(r, off, off + n);
+            prepared = PrepareGlm5NextImages(r, cfg_.vision, off, off + n);
           } catch (const crucible::FatalError&) {
             poisoned_ = true;
             throw;
@@ -547,7 +556,9 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
           }
           if (!prepared.empty()) {
             mutated = true;
-            EncodePreparedChunkImages(r, prepared);
+            // The test runner owns one immutable set of host weights for the lifetime of this session.
+            EncodeGlm5NextImages(r, cfg_, prepared, vision_tokens_, "glm5next-host-runner", false,
+                                 vision_images_encoded_, runner_.encode_vision);
           }
           CollectGlm5NextChunkImageEmbeds(r.encoded_spans, off, n, cfg_.geom.hidden_size, chunk_embeds, chunk_slots);
         }
@@ -689,52 +700,6 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
     return {current, rows};
   }
 
-  struct PreparedChunkImage {
-    size_t index = 0;
-    int grid_h = 0;
-    int grid_w = 0;
-    std::vector<float> cthw;
-  };
-
-  std::vector<PreparedChunkImage> PrepareChunkImages(HostRequest& r, size_t chunk_off, size_t chunk_end) const {
-    const auto& v = cfg_.vision;
-    std::vector<PreparedChunkImage> out;
-    for (size_t i = 0; i < r.images.size(); ++i) {
-      const auto& img = r.images[i];
-      const size_t img_s = static_cast<size_t>(img.offset);
-      const size_t img_e = static_cast<size_t>(img.End(v));
-      if (img_s < chunk_end && img_e > chunk_off && r.encoded_image_flags[i] == 0u) {
-        const std::vector<uint8_t> rgb =
-            (i < r.staged_images.size()) ? ConsumeGlm5NextStagedImage(r.staged_images[i], img)
-                                         : ReadGlm5NextImageRgb(img);
-        std::vector<float> cthw = NormalizeGlm5NextRgbToCthw(rgb, img.height, img.width, v.temporal_patch_size);
-        out.push_back({i, img.height / v.patch_size, img.width / v.patch_size, std::move(cthw)});
-      }
-    }
-    return out;
-  }
-
-  void EncodePreparedChunkImages(HostRequest& r, const std::vector<PreparedChunkImage>& prepared) {
-    const auto& v = cfg_.vision;
-    for (const auto& item : prepared) {
-      const auto& img = r.images[item.index];
-      std::vector<float> emb = runner_.encode_vision(item.cthw.data(), item.grid_h, item.grid_w);
-      r.encoded_spans[item.index] = {img.offset, img.End(v), std::move(emb)};
-      r.encoded_image_flags[item.index] = 1u;
-      ++vision_images_encoded_;
-    }
-  }
-
-  static void ReleaseConsumedImageSpans(HostRequest& r, size_t cursor_end) noexcept {
-    for (size_t i = 0; i < r.encoded_spans.size(); ++i) {
-      if (r.encoded_image_flags[i] == 1u && static_cast<size_t>(r.encoded_spans[i].end) <= cursor_end) {
-        r.encoded_spans[i].embeds.clear();
-        r.encoded_spans[i].embeds.shrink_to_fit();
-        r.encoded_image_flags[i] = 2u;
-      }
-    }
-  }
-
   void SavePrefix(HostRequest& r, const CacheFrontier& frontier) {
     if (size_t(r.State().pos) != frontier.position) return;
     if (ClampGlm5NextCachedTokens(frontier.position, r.images, cfg_.vision) != frontier.position) return;
@@ -825,6 +790,7 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
   HostSlots reserved_;
   BatchConversationCache<Glm5NextHostCacheEntry> cache_;
   uint64_t next_generation_ = 1;
+  VisionTokenCache vision_tokens_;
   uint64_t vision_images_encoded_ = 0;
   size_t staged_rgb_budget_ = kGlm5NextStagedRgbBudgetBytes;
   bool poisoned_ = false;

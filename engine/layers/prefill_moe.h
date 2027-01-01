@@ -1,6 +1,7 @@
 // Compact expert transforms and stable combine preserve each router slot.
 #pragma once
 #include "moe_window_policy.h"
+#include "prefill_moe_kset.h"
 #include "ops.h"
 #include "weight_views.h"
 #include "../exl3/prefill_linear.h"
@@ -176,8 +177,8 @@ __device__ __forceinline__ int PrefillBlockScan512(int v, int* s, int* total) {
   return r;
 }
 
-// Units (expert row tiles) and X items in expert order, then the shared
-// expert. Gate/up items of unit u are i_gu[20u, 20u + 20). X items of expert
+// Units (expert row tiles) and X items use the same expert order.
+// Each unit has PrefillGateUpPer(a) consecutive gate/up items. X items of expert
 // e are fx_items[xoff[e] + 2 * group + which], one per 16 compact rows.
 __device__ __forceinline__ void PrefillFxUnits(PrefillMoe a, int e, int M, int ut, int ux) {
   const int T=a.tile_rows, tiles=(M+T-1)/T, groups=(M+15)/16;
@@ -191,23 +192,42 @@ __device__ __forceinline__ void PrefillFxUnits(PrefillMoe a, int e, int M, int u
 }
 #if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
 __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
-    const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
+    const ExpertPtrs* experts, Lin sg, Lin su, Lin sd, bool pc = false) {
   __shared__ int scan[16];
   PrefillMoeJobs(a,experts,sg,su,sd);
-  const int e=threadIdx.x, R=a.dispatch.rows, T=a.tile_rows, M=(e < kExperts) ? a.dispatch.counts[e] : 0;
-  int tiles, xs;
-  const int ut=PrefillBlockScan512((M+T-1)/T,scan,&tiles);
-  const int ux=PrefillBlockScan512(2*((M+15)/16),scan,&xs);
-  const int sh_tiles=(R+T-1)/T;
-  const int sh_xs=2*((R+15)/16);
-  const int per_down=kMoeDownGroups/PrefillMoeNb(a);
-  if (e < kExperts) {
-    PrefillFxUnits(a,e,M,ut,ux);
-    PrefillDownItemsOrdered(a,e,M,ut);
+  const int t = threadIdx.x, R = a.dispatch.rows, T = a.tile_rows;
+  int e = t;
+#ifdef QWEN4_MODEL_TARGET
+  // Only PC launches use the matching one-block-per-item down grid.
+  const bool sorted = pc;
+  if (sorted) {
+    __shared__ int counts[kExperts], order[kExperts];
+    if (t < kExperts) counts[t] = a.dispatch.counts[t];
+    __syncthreads();
+    if (t < kExperts) order[PrefillMoeRank(counts, t, kExperts)] = t;
+    __syncthreads();
+    if (t < kExperts) e = order[t];
   }
-  if (e==0) {
-    PrefillFxUnits(a,kExperts,R,tiles,xs);
-    PrefillDownItemsOrdered(a,kExperts,R,tiles);
+#else
+  constexpr bool sorted = false;
+#endif
+  const int M = e < kExperts ? a.dispatch.counts[e] : 0;
+  const int n = (M + T - 1) / T;
+  int tiles, xs;
+  const int ut = PrefillBlockScan512(n, scan, &tiles);
+  const int ux = PrefillBlockScan512(2 * ((M + 15) / 16), scan, &xs);
+  const int sh_tiles = (R + T - 1) / T;
+  const int sh_xs = 2 * ((R + 15) / 16);
+  const int per_down = kMoeDownGroups / PrefillMoeNb(a);
+  if (e < kExperts) {
+    // The ring reuses units in gate/up order. X items must follow that
+    // same order. Down reverses the routed ranges, not the tiles within one expert.
+    PrefillFxUnits(a, e, M, sorted ? sh_tiles + ut : ut, sorted ? sh_xs + ux : ux);
+    PrefillDownItemsOrdered(a, e, M, sorted ? sh_tiles + tiles - ut - n : ut);
+  }
+  if (t == 0) {
+    PrefillFxUnits(a, kExperts, R, sorted ? 0 : tiles, sorted ? 0 : xs);
+    PrefillDownItemsOrdered(a, kExperts, R, sorted ? 0 : tiles);
     a.item_counts[0]=(tiles+sh_tiles)*PrefillGateUpPer(a);
     a.item_counts[1]=(tiles+sh_tiles)*per_down;
     a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
@@ -943,17 +963,10 @@ __device__ __forceinline__ void LinOutBlockHalf(const LinJob& j, int r, int blk,
   LinOutBlockHalfFromWords(pw, sw, v);
 }
 
-// HALF: the down projection stored pd as fp16 (approved prefill numerics).
-// STORE_Y (ablation.h): store y to H as [R][kHidden]; post and ldh are unused.
-// H_FP16: H is stored as FP16 uint16_t (Qwen4 bulk prefill); accumulations remain FP32 with clamped RNE store.
-template<bool HALF=false, bool STORE_Y=false, bool H_FP16=false>
-__global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
-    const float* weights, const float* post, float* H,int ldh=kWide) {
-  constexpr int kCombBlocks = kHidden / 128;
-  const int w=blockIdx.x*8+(threadIdx.x>>5), lane=threadIdx.x&31;
-  if (w>=a.dispatch.rows*kCombBlocks) return;
-  const int r=w/kCombBlocks, blk=w%kCombBlocks;
-  float y[4]={};
+template<bool HALF, bool UNROLL_K = true>
+__device__ __forceinline__ void PrefillMoeCombineAccumNative(const PrefillMoe& a, const float* weights, int r, int blk,
+                                                             int lane, float y[4], float& wt_shared) {
+  y[0] = y[1] = y[2] = y[3] = 0.f;
   if constexpr (HALF) {
     // Coalesced wave-wide metadata preload + 4-deep non-temporal pd loads keep 923 MB/layer
     // of one-use pd out of MALL and hide pointer-chase + DRAM latency (bit-exact k=0..kSlots-1 order).
@@ -963,7 +976,8 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
     const float wt_lane = lane < kSlots ? weights[r * kSlots + lane] : 0.f;
     const int off_lane = lane < kTopK ? a.dispatch.offsets[sel_lane] : 0;
     const int loc_lane = lane < kTopK ? (inv_lane - off_lane) : r;
-    for (int k0 = 0; k0 < kSlots; k0 += 4) {
+    wt_shared = __shfl(wt_lane, kTopK);
+    auto step4 = [&](int k0) {
       uint2 pw[4], sw[4];
       float wt[4];
 #pragma unroll
@@ -987,51 +1001,33 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
           for (int i = 0; i < 4; ++i) y[i] += wt[q] * v[i];
         }
       }
+    };
+    if constexpr (UNROLL_K) {
+      for (int k0 = 0; k0 < kSlots; k0 += 4) step4(k0);
+    } else {
+#pragma unroll 1
+      for (int k0 = 0; k0 < kSlots; k0 += 4) step4(k0);
     }
   } else {
-    for (int k=0; k<kSlots; ++k) {
-      const int pair=r*kTopK+k;
-      const int e=k<kTopK ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
-      const int local=k<kTopK ? PrefillUniform(a.inverse[pair]-a.dispatch.offsets[e]) : r;
+    wt_shared = weights[r * kSlots + kTopK];
+    for (int k = 0; k < kSlots; ++k) {
+      const int pair = r * kTopK + k;
+      const int e = k < kTopK ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
+      const int local = k < kTopK ? PrefillUniform(a.inverse[pair] - a.dispatch.offsets[e]) : r;
       float v[4];
-      LinOutBlock(a.down[e],local,blk,v);
-      const float weight=weights[r*kSlots+k];
+      LinOutBlock(a.down[e], local, blk, v);
+      const float weight = weights[r * kSlots + k];
 #pragma unroll
-      for (int i=0; i<4; ++i) y[i]+=weight*v[i];
+      for (int i = 0; i < 4; ++i) y[i] += weight * v[i];
     }
-  }
-  const int c=blk*128+lane*4;
-  if constexpr (STORE_Y) {
-#pragma unroll
-    for (int i=0; i<4; ++i) H[(size_t)r*kHidden+c+i]=y[i];
-    return;
-  }
-  if constexpr (H_FP16) {
-    uint16_t* base = reinterpret_cast<uint16_t*>(H) + (size_t)r * ldh + c;
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-      const float gate = post[r * kStreams + s];
-      Fp16ResidualAdd4(base + s * kHidden, y, gate);
-    }
-    return;
-  }
-#pragma unroll
-  for (int s=0; s<kStreams; ++s) {
-    const float gate=post[r*kStreams+s];
-#pragma unroll
-    for (int i=0; i<4; ++i) H[(size_t)r*ldh+s*kHidden+c+i]+=gate*y[i];
   }
 }
 
-template<bool HALF=false, bool STORE_Y=false, bool H_FP16=false>
-__global__ void __launch_bounds__(256) PrefillMoeCombineDynKernel(PrefillMoe a,
-    const float* weights, const float* post, float* H, int ldh = kWide) {
-  constexpr int kCombBlocks = kHidden / 128;
-  const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-  if (w >= a.dispatch.rows * kCombBlocks) return;
-  const int r = w / kCombBlocks, blk = w % kCombBlocks;
+template<bool HALF>
+__device__ __forceinline__ void PrefillMoeCombineAccumDyn(const PrefillMoe& a, const float* weights, int r, int blk,
+                                                          int lane, float y[4], float& wt_shared) {
   const int tk = a.top_k, slots = tk + 1;
-  float y[4] = {};
+  y[0] = y[1] = y[2] = y[3] = 0.f;
   if constexpr (HALF) {
     if (slots <= 32) {
       const int c0 = blk * 128 + lane * 4;
@@ -1040,6 +1036,7 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineDynKernel(PrefillMoe a,
       const float wt_lane = lane < slots ? weights[(size_t)r * slots + lane] : 0.f;
       const int off_lane = lane < tk ? a.dispatch.offsets[sel_lane] : 0;
       const int loc_lane = lane < tk ? (inv_lane - off_lane) : r;
+      wt_shared = __shfl(wt_lane, tk);
       for (int k0 = 0; k0 < slots; k0 += 4) {
         uint2 pw[4], sw[4];
         float wt[4];
@@ -1065,19 +1062,21 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineDynKernel(PrefillMoe a,
           }
         }
       }
-    } else {
-      for (int k = 0; k < slots; ++k) {
-        const int pair = r * tk + k;
-        const int e = k < tk ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
-        const int local = k < tk ? PrefillUniform(a.inverse[pair] - a.dispatch.offsets[e]) : r;
-        float v[4];
-        LinOutBlockHalf(a.down[e], local, blk, v);
-        const float weight = weights[(size_t)r * slots + k];
+      return;
+    }
+    wt_shared = weights[(size_t)r * slots + tk];
+    for (int k = 0; k < slots; ++k) {
+      const int pair = r * tk + k;
+      const int e = k < tk ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
+      const int local = k < tk ? PrefillUniform(a.inverse[pair] - a.dispatch.offsets[e]) : r;
+      float v[4];
+      LinOutBlockHalf(a.down[e], local, blk, v);
+      const float weight = weights[(size_t)r * slots + k];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) y[i] += weight * v[i];
-      }
+      for (int i = 0; i < 4; ++i) y[i] += weight * v[i];
     }
   } else {
+    wt_shared = weights[(size_t)r * slots + tk];
     for (int k = 0; k < slots; ++k) {
       const int pair = r * tk + k;
       const int e = k < tk ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
@@ -1089,7 +1088,11 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineDynKernel(PrefillMoe a,
       for (int i = 0; i < 4; ++i) y[i] += weight * v[i];
     }
   }
-  const int c = blk * 128 + lane * 4;
+}
+
+template<bool STORE_Y, bool H_FP16>
+__device__ __forceinline__ void PrefillMoeCombineStore(const float y[4], const float* post, float* H, int ldh, int r,
+                                                       int c) {
   if constexpr (STORE_Y) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) H[(size_t)r * kHidden + c + i] = y[i];
@@ -1112,23 +1115,225 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineDynKernel(PrefillMoe a,
   }
 }
 
+// HALF: the down projection stored pd as fp16 (approved prefill numerics).
+// STORE_Y (ablation.h): store y to H as [R][kHidden]; post and ldh are unused.
+// H_FP16: H is stored as FP16 uint16_t (Qwen4 bulk prefill); accumulations remain FP32 with clamped RNE store.
+template<bool HALF=false, bool STORE_Y=false, bool H_FP16=false>
+__global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
+    const float* weights, const float* post, float* H,int ldh=kWide) {
+  constexpr int kCombBlocks = kHidden / 128;
+  const int w=blockIdx.x*8+(threadIdx.x>>5), lane=threadIdx.x&31;
+  if (w>=a.dispatch.rows*kCombBlocks) return;
+  const int r=w/kCombBlocks, blk=w%kCombBlocks;
+  float y[4], wt_shared = 0.f;
+  PrefillMoeCombineAccumNative<HALF>(a, weights, r, blk, lane, y, wt_shared);
+  PrefillMoeCombineStore<STORE_Y, H_FP16>(y, post, H, ldh, r, blk * 128 + lane * 4);
+}
+
+template<bool HALF=false, bool STORE_Y=false, bool H_FP16=false>
+__global__ void __launch_bounds__(256) PrefillMoeCombineDynKernel(PrefillMoe a,
+    const float* weights, const float* post, float* H, int ldh = kWide) {
+  constexpr int kCombBlocks = kHidden / 128;
+  const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (w >= a.dispatch.rows * kCombBlocks) return;
+  const int r = w / kCombBlocks, blk = w % kCombBlocks;
+  float y[4], wt_shared = 0.f;
+  PrefillMoeCombineAccumDyn<HALF>(a, weights, r, blk, lane, y, wt_shared);
+  PrefillMoeCombineStore<STORE_Y, H_FP16>(y, post, H, ldh, r, blk * 128 + lane * 4);
+}
+
+#if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
+template<bool HALF, bool STORE_Y, bool H_FP16, bool BF16_B, bool DYN>
+__device__ __forceinline__ void PrefillMoeCombineLoraBody(
+    PrefillMoe a, const float* weights, const float* post, float* H, int ldh,
+    const float* __restrict__ lora_mid, const void* __restrict__ lora_b_t, int lora_rank) {
+  __shared__ __attribute__((aligned(16))) float sB[32][128];
+  const int blk = static_cast<int>(blockIdx.x);
+  const int r0 = static_cast<int>(blockIdx.y) * 64;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int c0 = blk * 128;
+  const int c = c0 + lane * 4;
+  const int k_lds = (lora_rank < 32) ? lora_rank : 32;
+  const int k_lds_vec = k_lds & ~3;
+  const bool mid_vec4 = ((lora_rank & 3) == 0) && ((reinterpret_cast<uintptr_t>(lora_mid) & 15u) == 0u);
+
+  for (int idx = tid; idx < k_lds * 32; idx += 256) {
+    const int k = idx >> 5;
+    const int col4 = (idx & 31) * 4;
+    const size_t off = static_cast<size_t>(k) * kHidden + static_cast<size_t>(c0 + col4);
+    if constexpr (BF16_B) {
+      const uint2 bw = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(lora_b_t) + off);
+      *reinterpret_cast<float4*>(&sB[k][col4]) = make_float4(
+          Bf16(static_cast<uint16_t>(bw.x & 0xFFFFu)), Bf16(static_cast<uint16_t>(bw.x >> 16)),
+          Bf16(static_cast<uint16_t>(bw.y & 0xFFFFu)), Bf16(static_cast<uint16_t>(bw.y >> 16)));
+    } else {
+      *reinterpret_cast<float4*>(&sB[k][col4]) = *reinterpret_cast<const float4*>(static_cast<const float*>(lora_b_t) + off);
+    }
+  }
+  __syncthreads();
+
+#pragma unroll 1
+  for (int t = 0; t < 8; ++t) {
+    const int r = r0 + t * 8 + wave;
+    if (r >= a.dispatch.rows) break;
+    float y[4], wt_shared = 0.f;
+    if constexpr (DYN) PrefillMoeCombineAccumDyn<HALF>(a, weights, r, blk, lane, y, wt_shared);
+    else PrefillMoeCombineAccumNative<HALF, false>(a, weights, r, blk, lane, y, wt_shared);
+
+    float lora_acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const int r_u = PrefillUniform(r);
+    const float* __restrict__ const mid_row = lora_mid + static_cast<size_t>(r_u) * static_cast<size_t>(lora_rank);
+    if (mid_vec4) {
+#pragma unroll 2
+      for (int k = 0; k < k_lds_vec; k += 4) {
+        const float4 mv = *reinterpret_cast<const float4*>(mid_row + k);
+        const float4 bv0 = *reinterpret_cast<const float4*>(&sB[k + 0][lane * 4]);
+        const float4 bv1 = *reinterpret_cast<const float4*>(&sB[k + 1][lane * 4]);
+        const float4 bv2 = *reinterpret_cast<const float4*>(&sB[k + 2][lane * 4]);
+        const float4 bv3 = *reinterpret_cast<const float4*>(&sB[k + 3][lane * 4]);
+        lora_acc[0] = __fmaf_rn(mv.x, bv0.x, lora_acc[0]);
+        lora_acc[1] = __fmaf_rn(mv.x, bv0.y, lora_acc[1]);
+        lora_acc[2] = __fmaf_rn(mv.x, bv0.z, lora_acc[2]);
+        lora_acc[3] = __fmaf_rn(mv.x, bv0.w, lora_acc[3]);
+        lora_acc[0] = __fmaf_rn(mv.y, bv1.x, lora_acc[0]);
+        lora_acc[1] = __fmaf_rn(mv.y, bv1.y, lora_acc[1]);
+        lora_acc[2] = __fmaf_rn(mv.y, bv1.z, lora_acc[2]);
+        lora_acc[3] = __fmaf_rn(mv.y, bv1.w, lora_acc[3]);
+        lora_acc[0] = __fmaf_rn(mv.z, bv2.x, lora_acc[0]);
+        lora_acc[1] = __fmaf_rn(mv.z, bv2.y, lora_acc[1]);
+        lora_acc[2] = __fmaf_rn(mv.z, bv2.z, lora_acc[2]);
+        lora_acc[3] = __fmaf_rn(mv.z, bv2.w, lora_acc[3]);
+        lora_acc[0] = __fmaf_rn(mv.w, bv3.x, lora_acc[0]);
+        lora_acc[1] = __fmaf_rn(mv.w, bv3.y, lora_acc[1]);
+        lora_acc[2] = __fmaf_rn(mv.w, bv3.z, lora_acc[2]);
+        lora_acc[3] = __fmaf_rn(mv.w, bv3.w, lora_acc[3]);
+      }
+      for (int k = k_lds_vec; k < k_lds; ++k) {
+        const float mv = mid_row[k];
+        const float4 bv = *reinterpret_cast<const float4*>(&sB[k][lane * 4]);
+        lora_acc[0] = __fmaf_rn(mv, bv.x, lora_acc[0]);
+        lora_acc[1] = __fmaf_rn(mv, bv.y, lora_acc[1]);
+        lora_acc[2] = __fmaf_rn(mv, bv.z, lora_acc[2]);
+        lora_acc[3] = __fmaf_rn(mv, bv.w, lora_acc[3]);
+      }
+    } else {
+      for (int k = 0; k < k_lds; ++k) {
+        const float mv = mid_row[k];
+        const float4 bv = *reinterpret_cast<const float4*>(&sB[k][lane * 4]);
+        lora_acc[0] = __fmaf_rn(mv, bv.x, lora_acc[0]);
+        lora_acc[1] = __fmaf_rn(mv, bv.y, lora_acc[1]);
+        lora_acc[2] = __fmaf_rn(mv, bv.z, lora_acc[2]);
+        lora_acc[3] = __fmaf_rn(mv, bv.w, lora_acc[3]);
+      }
+    }
+    if (lora_rank > 32) {
+      for (int k = k_lds; k < lora_rank; ++k) {
+        const float mv = mid_row[k];
+        float b0, b1, b2, b3;
+        if constexpr (BF16_B) {
+          const uint2 bw = *reinterpret_cast<const uint2*>(
+              static_cast<const uint16_t*>(lora_b_t) + static_cast<size_t>(k) * kHidden + static_cast<size_t>(c));
+          b0 = Bf16(static_cast<uint16_t>(bw.x & 0xFFFFu));
+          b1 = Bf16(static_cast<uint16_t>(bw.x >> 16));
+          b2 = Bf16(static_cast<uint16_t>(bw.y & 0xFFFFu));
+          b3 = Bf16(static_cast<uint16_t>(bw.y >> 16));
+        } else {
+          const float4 bw = *reinterpret_cast<const float4*>(
+              static_cast<const float*>(lora_b_t) + static_cast<size_t>(k) * kHidden + static_cast<size_t>(c));
+          b0 = bw.x;
+          b1 = bw.y;
+          b2 = bw.z;
+          b3 = bw.w;
+        }
+        lora_acc[0] = __fmaf_rn(mv, b0, lora_acc[0]);
+        lora_acc[1] = __fmaf_rn(mv, b1, lora_acc[1]);
+        lora_acc[2] = __fmaf_rn(mv, b2, lora_acc[2]);
+        lora_acc[3] = __fmaf_rn(mv, b3, lora_acc[3]);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] = __fmaf_rn(wt_shared, lora_acc[i], y[i]);
+    PrefillMoeCombineStore<STORE_Y, H_FP16>(y, post, H, ldh, r, c);
+  }
+}
+
+// Column-block-first fused MoE combine + shared_expert.down_proj PEFT LoRA: stages B_T in 16 KiB LDS once
+// per 64 rows and adds wt_shared * (mid @ B_T) in FP32 before the single HC residual RMW.
+template<bool HALF, bool STORE_Y, bool H_FP16, bool BF16_B>
+__global__ void __launch_bounds__(256) PrefillMoeCombineLoraKernel(
+    PrefillMoe a, const float* weights, const float* post, float* H, int ldh,
+    const float* __restrict__ lora_mid, const void* __restrict__ lora_b_t, int lora_rank) {
+  PrefillMoeCombineLoraBody<HALF, STORE_Y, H_FP16, BF16_B, false>(a, weights, post, H, ldh, lora_mid, lora_b_t,
+                                                                  lora_rank);
+}
+
+template<bool HALF, bool STORE_Y, bool H_FP16, bool BF16_B>
+__global__ void __launch_bounds__(256) PrefillMoeCombineDynLoraKernel(
+    PrefillMoe a, const float* weights, const float* post, float* H, int ldh,
+    const float* __restrict__ lora_mid, const void* __restrict__ lora_b_t, int lora_rank) {
+  PrefillMoeCombineLoraBody<HALF, STORE_Y, H_FP16, BF16_B, true>(a, weights, post, H, ldh, lora_mid, lora_b_t,
+                                                                 lora_rank);
+}
+
+inline void DispatchPrefillMoeCombineLora(bool half_pd, bool store_y, int R, PrefillMoe a,
+                                          const float* weights, const float* post, float* H, int ldh, bool h_fp16,
+                                          const float* lora_mid, const void* lora_b_t, int lora_rank,
+                                          bool lora_b_bf16) {
+  const dim3 grid(static_cast<unsigned>(kHidden / 128), static_cast<unsigned>((R + 63) / 64));
+  auto launch = [&](auto bf16_tag) {
+    constexpr bool B16 = decltype(bf16_tag)::value;
+    if (a.top_k == kTopK) {
+      if (store_y) {
+        if (half_pd) PrefillMoeCombineLoraKernel<true, true, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+        else PrefillMoeCombineLoraKernel<false, true, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+      } else if (h_fp16) {
+        if (half_pd) PrefillMoeCombineLoraKernel<true, false, true, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+        else PrefillMoeCombineLoraKernel<false, false, true, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+      } else {
+        if (half_pd) PrefillMoeCombineLoraKernel<true, false, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+        else PrefillMoeCombineLoraKernel<false, false, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+      }
+    } else {
+      if (store_y) {
+        if (half_pd) PrefillMoeCombineDynLoraKernel<true, true, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+        else PrefillMoeCombineDynLoraKernel<false, true, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+      } else if (h_fp16) {
+        if (half_pd) PrefillMoeCombineDynLoraKernel<true, false, true, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+        else PrefillMoeCombineDynLoraKernel<false, false, true, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+      } else {
+        if (half_pd) PrefillMoeCombineDynLoraKernel<true, false, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+        else PrefillMoeCombineDynLoraKernel<false, false, false, B16><<<grid, 256>>>(a, weights, post, H, ldh, lora_mid, lora_b_t, lora_rank);
+      }
+    }
+  };
+  if (lora_b_bf16) launch(std::true_type{});
+  else launch(std::false_type{});
+}
+#endif  // !MODULAR_BUILD || MODULAR_PREFILL_MOE_GEMM_F32_TU
+
 #ifdef MODULAR_BUILD
 void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts, int R, int top_k = kTopK,
                                       bool alpha_norm = false);
-void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd);
+void LaunchPrefillMoePlanModular(bool fused, bool pc, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd);
 void LaunchPrefillMoeInputModular(bool packed, int R, PrefillMoe a);
 void LaunchPrefillMoeMidModular(int R, PrefillMoe a);
 void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMoe a,
                                     const float* weights, const float* post, float* H, int ldh,
                                     bool h_fp16 = false);
+void LaunchPrefillMoeCombineLoraModular(bool half_pd, bool store_y, int R, PrefillMoe a,
+                                        const float* weights, const float* post, float* H, int ldh, bool h_fp16,
+                                        const float* lora_mid, const void* lora_b_t, int lora_rank,
+                                        bool lora_b_bf16);
 #endif
 #ifdef MODULAR_PREFILL_MOE_GEMM_F32_TU
 void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts, int R, int top_k, bool alpha_norm) {
   if (top_k == kTopK) PrefillMoeRouteWaveKernel<<<(R + 7) / 8, 256>>>(logits, sel, wts, R);
   else PrefillMoeRouteWaveDynKernel<<<(R + 7) / 8, 256>>>(logits, sel, wts, R, top_k, alpha_norm ? 1 : 0);
 }
-void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
-  if (fused) PrefillMoeFxPlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
+void LaunchPrefillMoePlanModular(bool fused, bool pc, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
+  if (fused) PrefillMoeFxPlanKernel<<<1, 512>>>(a, experts, sg, su, sd, pc);
   else if (a.top_k != kTopK) PrefillMoePlanDynKernel<<<1, 512>>>(a, experts, sg, su, sd);
   else PrefillMoePlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
 }
@@ -1174,6 +1379,13 @@ void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMo
       else PrefillMoeCombineDynKernel<false><<<blocks, 256>>>(a, weights, post, H, ldh);
     }
   }
+}
+void LaunchPrefillMoeCombineLoraModular(bool half_pd, bool store_y, int R, PrefillMoe a,
+                                        const float* weights, const float* post, float* H, int ldh, bool h_fp16,
+                                        const float* lora_mid, const void* lora_b_t, int lora_rank,
+                                        bool lora_b_bf16) {
+  DispatchPrefillMoeCombineLora(half_pd, store_y, R, a, weights, post, H, ldh, h_fp16, lora_mid, lora_b_t, lora_rank,
+                                lora_b_bf16);
 }
 #endif
 }  // namespace crucible

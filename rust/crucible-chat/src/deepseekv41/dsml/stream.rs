@@ -1,8 +1,8 @@
 //! The standalone incremental parser of a reply. Each chunk split of one text gives the same result.
 use super::catalog::DsmlTools;
 use super::markup::{
-    floor_char_boundary, next_structural_event_resume, param_close, partial_suffix, BlockEvent, Markers, ParamHead,
-    PARAM_CLOSE_LOOKBACK,
+    block_tag, floor_char_boundary, next_structural_event_resume, param_close, partial_suffix, BlockEvent, Markers,
+    ParamHead, PARAM_CLOSE_LOOKBACK,
 };
 use super::prose::{Boundary, DsmlProse, ProseMode};
 use super::values::{lenient_param_value, write_arg_fragment};
@@ -11,6 +11,9 @@ use crate::tools::new_call_id;
 use crate::tools::output::tool_calls_delta;
 use crate::value::{Dict, Value};
 use std::collections::HashSet;
+
+// Covers the longest closing block tag plus one separating space, so a split tag is rescanned on the next chunk.
+const CLOSE_LOOKBACK: usize = PARAM_CLOSE_LOOKBACK + 8;
 
 /// Incremental deltas produced by one `feed` / `feed_bytes` call on [`DeepseekV41StreamParser`].
 #[derive(Clone, Debug, Default)]
@@ -66,6 +69,7 @@ enum StreamPhase {
 pub struct DeepseekV41StreamParser {
     tools: DsmlTools,
     tool_choice_none: bool,
+    ignore_eos: bool,
     phase: StreamPhase,
     eos_seen: bool,
     finish_reason: Option<String>,
@@ -90,6 +94,7 @@ impl DeepseekV41StreamParser {
         DeepseekV41StreamParser {
             tools,
             tool_choice_none: false,
+            ignore_eos: false,
             phase: if thinking { StreamPhase::Thinking } else { StreamPhase::Content },
             eos_seen: false,
             finish_reason: None,
@@ -111,6 +116,13 @@ impl DeepseekV41StreamParser {
     /// Disable tool-call extraction (e.g. `tool_choice: "none"`), routing any DSML markup to content.
     pub fn with_tool_choice_none(mut self, none: bool) -> Self {
         self.tool_choice_none = none;
+        self
+    }
+
+    /// Keep the reply open after the end marker, which is then part of the output like any other text.
+    pub fn with_ignore_eos(mut self, ignore_eos: bool) -> Self {
+        self.ignore_eos = ignore_eos;
+        self.prose.set_ignore_eos(ignore_eos);
         self
     }
 
@@ -198,6 +210,11 @@ impl DeepseekV41StreamParser {
         }
     }
 
+    /// The end marker in the pending text, unless the parser ignores it.
+    fn find_eos(&self) -> Option<usize> {
+        (!self.ignore_eos).then(|| self.buf.find(EOS)).flatten()
+    }
+
     fn pump(&mut self, delta: &mut DeepseekV41Delta, finished: bool) {
         let offered = self.tools_enabled();
         loop {
@@ -237,7 +254,7 @@ impl DeepseekV41StreamParser {
                     }
                 }
                 StreamPhase::InCalls => {
-                    if !self.eos_seen {
+                    if !self.ignore_eos && !self.eos_seen {
                         let start = floor_char_boundary(&self.buf, self.eos_scan_from.saturating_sub(EOS.len()));
                         if let Some(rel) = self.buf[start..].find(EOS) {
                             self.buf.truncate(start + rel);
@@ -280,7 +297,7 @@ impl DeepseekV41StreamParser {
                         self.phase = StreamPhase::Done;
                         return;
                     }
-                    if let Some(ep) = self.buf.find(EOS) {
+                    if let Some(ep) = self.find_eos() {
                         if ep > 0 {
                             let piece = self.buf[..ep].to_string();
                             self.content.push_str(&piece);
@@ -291,7 +308,7 @@ impl DeepseekV41StreamParser {
                         self.phase = StreamPhase::Done;
                         return;
                     }
-                    let hold = if finished { 0 } else { partial_suffix(&self.buf, EOS) };
+                    let hold = if finished || self.ignore_eos { 0 } else { partial_suffix(&self.buf, EOS) };
                     let emit = self.buf.len() - hold;
                     if emit > 0 {
                         let piece = self.buf[..emit].to_string();
@@ -305,12 +322,23 @@ impl DeepseekV41StreamParser {
                     return;
                 }
                 StreamPhase::AfterCalls => {
+                    if self.ignore_eos {
+                        if !self.buf.is_empty() {
+                            let piece = std::mem::take(&mut self.buf);
+                            self.content.push_str(&piece);
+                            delta.content.push_str(&piece);
+                        }
+                        if finished {
+                            self.phase = StreamPhase::Done;
+                        }
+                        return;
+                    }
                     if self.eos_seen || finished {
                         self.buf.clear();
                         self.phase = StreamPhase::Done;
                         return;
                     }
-                    if self.buf.contains(EOS) {
+                    if self.find_eos().is_some() {
                         self.eos_seen = true;
                         self.buf.clear();
                         self.phase = StreamPhase::Done;
@@ -332,15 +360,32 @@ impl DeepseekV41StreamParser {
         loop {
             if let Some(from) = self.skip_param_from {
                 let search_from = self.param_close_scan.max(from);
-                let Some(close) = param_close(&self.buf, search_from) else {
-                    self.param_close_scan =
-                        floor_char_boundary(&self.buf, self.buf.len().saturating_sub(PARAM_CLOSE_LOOKBACK)).max(from);
-                    return false;
-                };
-                self.skip_param_from = None;
-                self.param_close_scan = close.end;
-                self.scan_pos = close.end;
-                continue;
+                match (
+                    param_close(&self.buf, search_from),
+                    block_tag(&self.buf, search_from, self.buf.len(), true),
+                ) {
+                    (Some(param), Some(block)) if block.start < param.start => {
+                        self.skip_param_from = None;
+                        self.scan_pos = block.start;
+                        continue;
+                    }
+                    (Some(param), _) => {
+                        self.skip_param_from = None;
+                        self.param_close_scan = param.end;
+                        self.scan_pos = param.end;
+                        continue;
+                    }
+                    (None, Some(block)) => {
+                        self.skip_param_from = None;
+                        self.scan_pos = block.start;
+                        continue;
+                    }
+                    (None, None) => {
+                        self.param_close_scan =
+                            floor_char_boundary(&self.buf, self.buf.len().saturating_sub(CLOSE_LOOKBACK)).max(from);
+                        return false;
+                    }
+                }
             }
             if let Some(ref mut inv) = self.active {
                 if let Some(param) = inv.pending_param.clone() {

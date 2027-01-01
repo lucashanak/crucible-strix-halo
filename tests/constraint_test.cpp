@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1060,7 +1061,138 @@ void ImplicitThoughtBounds() {
   std::puts("PASS: an implicit constraint keeps think tokens in the vocabulary, and the stop token ends a thought call");
 }
 
+// A request line can hold implicit and require_answer together. The mask, Allows, Accept and the draft walk then refuse
+// the same tokens: a masked choice cannot take the call start in a thought, so an unmasked choice must not take it.
+void ImplicitCallsWithRequiredAnswer() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  auto text = std::make_shared<std::vector<uint32_t>>((kVocab + 31) / 32, 0u);
+  (*text)[kText / 32] |= 1u << (kText % 32);
+  const auto open = [&](int think_start) {
+    auto c = std::make_unique<Constraint>(std::make_unique<EndsOnStop>(), kVocab, kStopId, true, kThinkClose, think_start,
+                                          0, text);
+    c->OnlyCalls(kCall, [] { return std::make_unique<EndsOnStop>(); });
+    return c;
+  };
+  const auto agrees = [](Constraint& c) {
+    const auto mask = Mask(c);
+    for (int t = 0; t < kVocab; ++t) {
+      const bool legal = MaskAllows(mask, t);
+      assert(c.Allows(t) == legal && c.WalkDrafts(std::vector<int>{t}) == int(legal));
+    }
+  };
+  auto c = open(-1);
+  agrees(*c);
+  assert(!c->Accept(kCall) && !c->Armed() && c->counts.tokens == 0);
+  for (const int id : {kText, kThinkClose, kText}) {
+    assert(c->Accept(id));
+    agrees(*c);
+  }
+  auto pending = open(kThinkOpen);
+  assert(pending->Accept(kThinkOpen));
+  agrees(*pending);
+  std::puts("PASS: a required answer refuses the call start of an implicit constraint in each phase");
+}
+
+// The grammar of an implicit constraint can have no calls. The mask and Allows hold each token of the thought, so Accept
+// must take the call start as text. A refusal leaves no token at a row that wants the call start, and the request ends.
+void ImplicitGrammarWithoutCalls() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  const auto grammar = [] { return std::make_unique<CountingMaskGrammar>(std::vector<uint32_t>{1u << kText, 0u, 0u, 0u}); };
+  Constraint c(grammar(), kVocab, kStopId, true, kThinkClose, kThinkOpen);
+  c.OnlyCalls(kCall, grammar);
+  assert(c.Accept(kThinkOpen) && c.Free());
+  std::vector<float> row(kVocab, 0.f);
+  row[kCall] = 9.f;
+  assert(ChooseGreedy(c, kCall, [&] { return std::span<const float>(row); }) == kCall && !c.DeadEnd());
+  assert(c.Free() && c.counts.tokens == 0);
+  for (const int id : {kText, kCall, kThinkClose}) assert(c.Allows(id) && c.WalkDrafts(std::vector<int>{id}) == 1);
+  c.Rollback(1);
+  assert(c.Free() && c.Accept(kThinkClose) && c.Armed() && !c.Allows(kCall) && c.Allows(kText));
+  std::puts("PASS: a thought holds the call start as text when the grammar has no calls");
+}
+
+// CRU-H8: LoadConstraintVocab and LoadTekkenConstraintVocab must open with O_NONBLOCK, verify S_ISREG,
+// follow valid Hugging Face snapshot symlinks, and enforce the 64 MiB byte cap without hanging or OOM.
+void BoundedTokenizerFileReads() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("crucible_constraint_io_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  const std::string bpe_json = R"({"model":{"vocab":{"a":0,"<|end|>":1}},"added_tokens":[{"id":1,"content":"<|end|>"}]})";
+  const std::string tekken_json =
+      R"({"config":{"default_num_special_tokens":3},"special_tokens":[{"rank":2,"token_str":"</s>"}],)"
+      R"("vocab":[{"rank":0,"token_bytes":"YQ=="}]})";
+
+  // 1. Valid regular file and symlink (HF snapshot layout) both load cleanly.
+  const fs::path bpe_file = dir / "tokenizer.json";
+  const fs::path bpe_link = dir / "tokenizer_link.json";
+  { std::ofstream out(bpe_file, std::ios::binary); out << bpe_json; }
+  fs::create_symlink(bpe_file, bpe_link);
+  assert(ConstraintVocabRows(*LoadConstraintVocab(bpe_file.string(), 4, 1)) == 4);
+  assert(ConstraintVocabRows(*LoadConstraintVocab(bpe_link.string(), 4, 1)) == 4);
+
+  const fs::path tek_file = dir / "tekken.json";
+  const fs::path tek_link = dir / "tekken_link.json";
+  { std::ofstream out(tek_file, std::ios::binary); out << tekken_json; }
+  fs::create_symlink(tek_file, tek_link);
+  assert(ConstraintVocabRows(*LoadTekkenConstraintVocab(tek_file.string(), 4, 2, {})) == 4);
+  assert(ConstraintVocabRows(*LoadTekkenConstraintVocab(tek_link.string(), 4, 2, {})) == 4);
+
+  const auto expect_refused = [](auto fn, std::string_view needle) {
+    ::alarm(2);
+    bool threw = false;
+    std::string what;
+    try {
+      (void)fn();
+    } catch (const ConstraintError& e) {
+      threw = true;
+      what = e.what();
+    }
+    ::alarm(0);
+    assert(threw && what.find(needle) != std::string::npos);
+  };
+
+  // 2. FIFO, symlink to FIFO, directory, and /dev/zero must fail immediately without hanging.
+  const fs::path fifo = dir / "tok.fifo";
+  assert(::mkfifo(fifo.c_str(), 0600) == 0);
+  const fs::path fifo_link = dir / "tok_fifo_link.json";
+  fs::create_symlink(fifo, fifo_link);
+  for (const fs::path& bad : {fifo, fifo_link, dir, fs::path("/dev/zero")}) {
+    expect_refused([&] { return LoadConstraintVocab(bad.string(), 4, 1); }, "not a regular file");
+    expect_refused([&] { return LoadTekkenConstraintVocab(bad.string(), 4, 2, {}); }, "not a regular file");
+  }
+
+  // 3. Valid JSON padded past 64 MiB must be rejected before parsing.
+  constexpr size_t kLimit = size_t(64) << 20;
+  const std::string pad(1 << 20, ' ');
+  auto write_oversize = [&](const fs::path& path, const std::string& head) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << head;
+    size_t rem = (kLimit + 1) - head.size();
+    while (rem > 0) {
+      const size_t n = std::min(rem, pad.size());
+      out.write(pad.data(), std::streamsize(n));
+      rem -= n;
+    }
+    assert(out.good());
+  };
+  const fs::path big_bpe = dir / "big_tokenizer.json";
+  write_oversize(big_bpe, bpe_json);
+  expect_refused([&] { return LoadConstraintVocab(big_bpe.string(), 4, 1); }, "64 MiB");
+  fs::remove(big_bpe);
+
+  const fs::path big_tek = dir / "big_tekken.json";
+  write_oversize(big_tek, tekken_json);
+  expect_refused([&] { return LoadTekkenConstraintVocab(big_tek.string(), 4, 2, {}); }, "64 MiB");
+  fs::remove(big_tek);
+
+  fs::remove_all(dir);
+  std::puts("PASS: constraint vocab loaders reject FIFOs, non-regular files, and >64 MiB files immediately");
+}
+
 int main() {
+  BoundedTokenizerFileReads();
   assert(ConstraintLibraryVersion() == "xgrammar 0.2.9 crucible-1");
   auto vocab = MakeConstraintVocab(CharTokens(), kStop);
   assert(ConstraintVocabRows(*vocab) == 100);
@@ -1087,6 +1219,8 @@ int main() {
   Hy4Real();
   HelperAndParentHeapReclaimed();
   ImplicitThoughtBounds();
+  ImplicitCallsWithRequiredAnswer();
+  ImplicitGrammarWithoutCalls();
   // High #1: Constraint with think_min_token > 0 masks control tokens < think_min_token (except think_end) during kInThink.
   {
     struct AcceptAny final : GrammarState {

@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -40,6 +41,7 @@ struct CheckpointRecord {
   uint64_t id = 0;      // the number of its save
   uint64_t before = 0;  // the ID of the nearest checkpoint before it in the same text at the last save; 0: none
   CheckpointUse use;
+  uint64_t shared_use = 0;  // order of the last explicit shared-start hint, independent of ordinary resumes
 };
 
 // Suffix() gives the tokens after the page of last_full_key.
@@ -58,7 +60,7 @@ template <OffGridCheckpoint OffGridEntry>
 class HostCheckpointStore {
  public:
   struct GridEntry {
-    std::vector<uint8_t> data;
+    CheckpointPayload data;
     uint32_t node = kInvalidTreeNode;
     CheckpointRecord record;
   };
@@ -79,16 +81,33 @@ class HostCheckpointStore {
   const GridMap& Grid() const noexcept { return grid_; }
   // The payloads that must replace an older file with the same page key. The spill writer removes the IDs it queued.
   std::unordered_set<uint64_t>& Upgraded() noexcept { return upgraded_; }
+  // In-flight upgrade spill tickets (ticket_id -> checkpoint_id) so failed writes restore upgraded_.
+  std::unordered_map<uint64_t, uint64_t>& InFlightUpgrades() noexcept { return in_flight_upgrades_; }
+  const std::unordered_map<uint64_t, uint64_t>& InFlightUpgrades() const noexcept { return in_flight_upgrades_; }
 
   uint64_t NextGridId() noexcept { return ++last_grid_id_; }
   const std::vector<uint8_t>* FindGrid(uint64_t cid) const noexcept {
     const auto it = grid_.find(cid);
-    return it == grid_.end() ? nullptr : &it->second.data;
+    return it == grid_.end() ? nullptr : &it->second.data.Bytes();
   }
   // A resume is a use. Without this a shared prefix that every request resumes from gets old like one that none does.
   void TouchGrid(uint64_t cid) noexcept {
     if (const auto it = grid_.find(cid); it != grid_.end()) it->second.record.use = {saves_, ++uses_};
   }
+  // The family has matched the tenant, text and images. An ordinary hit must not promote a shared start.
+  void MarkSharedGrid(uint64_t cid) noexcept {
+    if (const auto it = grid_.find(cid); it != grid_.end()) it->second.record.shared_use = ++shared_uses_;
+  }
+  void MarkSharedOffGrid(OffGridEntry& entry) noexcept {
+    // A settings header shorter than one page can otherwise displace a long reusable start.
+    if (entry.TokenCount() >= kKvPageTokens) entry.record.shared_use = ++shared_uses_;
+  }
+  // A longer hit skips capture at the shared boundary. Only follow full pages of this sequence.
+  void MarkSharedGridPrefix(uint64_t seq, size_t tokens, size_t matched) {
+    if (!tokens || tokens > matched || tokens % kKvPageTokens) return;
+    if (const auto meta = pool_.GetGdpCheckpoint(seq, tokens / kKvPageTokens - 1)) MarkSharedGrid(meta->checkpoint_id);
+  }
+
   struct RecycleScope {
     HostCheckpointStore& store;
     bool prev = false;
@@ -117,7 +136,7 @@ class HostCheckpointStore {
     const auto it = grid_.find(cid);
     if (it == grid_.end()) return;
     if (recycle_armed_ && recycled_buf_.empty() && it->second.data.size() == grid_entry_bytes_) {
-      recycled_buf_ = std::move(it->second.data);
+      recycled_buf_ = it->second.data.Recycle();
     }
     const CheckpointRecord gone = it->second.record;
     grid_.erase(it);
@@ -139,17 +158,30 @@ class HostCheckpointStore {
     EvictFor(grid_entry_bytes_, budget, place, pinned, protected_off);
     if (optional && TotalBytes() + grid_entry_bytes_ > budget) return false;
     const auto ranked = Rank(place);
-    grid_.emplace(cid, GridEntry{std::move(payload), node, NewRecord(ranked)});
+    grid_.emplace(cid, GridEntry{CheckpointPayload(std::move(payload)), node, NewRecord(ranked)});
     EndSave(ranked);
     return true;
   }
 
+  // The last full page of each off-grid checkpoint, if it is in the tree. nullopt: a checkpoint does not know its page. Two
+  // requests that computed the same prompt at the same time have private pages, and one copy enters the tree later.
+  std::optional<std::vector<uint32_t>> OffGridNodes() const {
+    std::vector<uint32_t> nodes;
+    for (const OffGridEntry& entry : off_grid_) {
+      if (entry.TokenCount() < kKvPageTokens) continue;
+      if (!entry.last_full_key) return std::nullopt;
+      const uint32_t node = pool_.FindNode(*entry.last_full_key);
+      if (node != kInvalidTreeNode) nodes.push_back(node);
+    }
+    return nodes;
+  }
   // Entries can change in place. Only the methods below add, remove or recharge one.
   OffGridList& OffGrid() noexcept { return off_grid_; }
   const OffGridList& OffGrid() const noexcept { return off_grid_; }
-  void TouchOffGrid(OffGridIterator it) noexcept {
+  void TouchOffGrid(OffGridIterator it, bool shared_start = false) noexcept {
     off_grid_.splice(off_grid_.begin(), off_grid_, it);
     it->record.use = {saves_, ++uses_};
+    if (shared_start) MarkSharedOffGrid(*it);
   }
   // The place of an off-grid entry for the text `ids`, before the caller makes room for it. The key names its last full page.
   CheckpointPlace PlaceAfter(const std::optional<PageKey>& last_full_key, std::span<const int32_t> ids) const {
@@ -159,11 +191,12 @@ class HostCheckpointStore {
   void EvictForOffGrid(size_t charge, const std::optional<PageKey>& last_full_key, std::span<const int32_t> ids) {
     EvictFor(charge, std::max(cache_budget_bytes_, 2 * charge), PlaceAfter(last_full_key, ids));
   }
-  void InsertOffGrid(OffGridEntry entry) {
+  void InsertOffGrid(OffGridEntry entry, bool shared_start = false) {
     const auto ranked = Rank(PlaceAfter(entry.last_full_key, entry.TokenCount(), entry.Suffix()));
     entry.record = NewRecord(ranked);
     off_grid_.push_front(std::move(entry));
     off_grid_bytes_ += off_grid_.front().charge;
+    if (shared_start) MarkSharedOffGrid(off_grid_.front());
     EndSave(ranked);
   }
   OffGridIterator EraseOffGrid(OffGridIterator it) {
@@ -184,16 +217,20 @@ class HostCheckpointStore {
   void EvictFor(size_t bytes, size_t budget, const CheckpointPlace& incoming, std::span<const uint64_t> pinned = {},
                 const OffGridEntry* protected_off = nullptr) {
     while (TotalBytes() + bytes > budget) {
-      const auto ranked = Rank(incoming);
-      const Ranked* victim = nullptr;
+      auto ranked = Rank(incoming);
+      ReserveSharedStarts(ranked, budget);
+      const Ranked* ordinary = nullptr;
+      const Ranked* reserved = nullptr;
       for (const Ranked& c : ranked) {
         const bool keeps = c.off_grid ? &**c.off_grid == protected_off
                                       : !c.grid_id || std::find(pinned.begin(), pinned.end(), c.grid_id) != pinned.end();
         if (keeps) continue;
+        auto& victim = c.reserved ? reserved : ordinary;
         const bool cheaper = !victim || c.cost < victim->cost ||
                              (c.cost == victim->cost && c.use.order < victim->use.order);
         if (cheaper) victim = &c;
       }
+      const Ranked* victim = ordinary ? ordinary : reserved;
       if (!victim) return;
       if (victim->off_grid) EraseOffGrid(*victim->off_grid);
       else EraseGrid(victim->grid_id);
@@ -214,6 +251,8 @@ class HostCheckpointStore {
     size_t to_end = 0;        // the tokens from it to the nearest end of its text
     size_t saved_tokens = 0;  // the tokens that only it saves
     double cost = 0.0;
+    bool reserved = false;
+    bool IsEnd() const noexcept { return continued != 1 || (record && record->shared_use); }
   };
   static constexpr size_t kNone = std::numeric_limits<size_t>::max();
   // This far before the end of its text, a checkpoint costs half. QsaUnifiedKvController has the same value.
@@ -363,13 +402,28 @@ class HostCheckpointStore {
     }
   }
 
-  // An end is a checkpoint that no other one continues, or that two or more continue: then a client has gone back to it.
+  // Only live checkpoints compete for a quarter of the effective budget. A large tail must not
+  // displace smaller starts that fit. Pins take precedence even when only reserved entries can leave.
+  static void ReserveSharedStarts(std::vector<Ranked>& ranked, size_t budget) {
+    std::vector<Ranked*> shared;
+    for (Ranked& c : ranked)
+      if (c.at.tokens && c.record && c.record->shared_use) shared.push_back(&c);
+    std::ranges::sort(shared, std::greater<>(), [](const Ranked* c) { return c->record->shared_use; });
+    size_t room = budget / 4;
+    for (Ranked* c : shared) {
+      if (c->bytes > room) continue;
+      c->reserved = true;
+      room -= c->bytes;
+    }
+  }
+
+  // A client can return to a shared start even when only one conversation continues it.
   static void MeasureEnds(std::vector<Ranked>& all) {
     for (const Ranked& c : all)
       if (c.before != kNone) ++all[c.before].continued;
     for (const Ranked& end : all) {
-      if (end.continued == 1) continue;
-      for (size_t at = end.before; at != kNone && all[at].continued == 1; at = all[at].before)
+      if (!end.IsEnd()) continue;
+      for (size_t at = end.before; at != kNone && !all[at].IsEnd(); at = all[at].before)
         all[at].to_end = end.at.tokens - all[at].at.tokens;
     }
   }
@@ -380,8 +434,10 @@ class HostCheckpointStore {
   uint64_t last_grid_id_ = 0;
   uint64_t saves_ = 0;
   uint64_t uses_ = 0;
+  uint64_t shared_uses_ = 0;
   GridMap grid_;
   std::unordered_set<uint64_t> upgraded_;
+  std::unordered_map<uint64_t, uint64_t> in_flight_upgrades_;
   OffGridList off_grid_;
   size_t off_grid_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;

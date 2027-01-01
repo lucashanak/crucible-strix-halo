@@ -4,12 +4,13 @@ use crate::conn::{Conn, Headers};
 use crate::dict;
 use crate::handler::{Handler, Incoming};
 use crate::service::{Log, ServiceOptions};
-use crate::traits::{Backend, EngineIdentity, Job, JobRef, SamplingLimits, StreamState, Tokenizer};
+use crate::pyval::TEST_MONOTONIC;
+use crate::traits::{Backend, EngineIdentity, Job, JobPhase, JobProgress, JobRef, SamplingLimits, StreamState, Tokenizer};
 use crate::wire::Wire;
 use crucible_chat::pyjson;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 mod requests;
 mod scheduler;
@@ -30,6 +31,8 @@ struct State {
     agree: bool,
     missing_confidence: bool,
     constraint_starts: Mutex<Vec<Option<i64>>>,
+    cancel_on_submit: Option<std::sync::OnceLock<std::sync::Weak<Service>>>,
+    streams: AtomicUsize,
     fail_submit: bool,
     fail_grammar: bool,
     stop_at: usize,
@@ -37,6 +40,14 @@ struct State {
     count_evidence: bool,
     calls: AtomicUsize,
     prompts: Mutex<Vec<String>>,
+    /// The first branch decodes. The second one runs its own prompt until the client gets a byte or the test gives up.
+    slow_branch: bool,
+    /// The prompt rows of the first branch, which ended, and of the second one.
+    branch_rows: [i64; 2],
+    /// Every job. A wave must not keep the jobs of the wave before it.
+    leases: Mutex<Vec<Weak<Trial>>>,
+    kept_alive: AtomicBool,
+    written: Condvar,
 }
 
 struct Fake(Arc<State>);
@@ -52,6 +63,12 @@ impl Job for Trial {
     fn next_event(&self, _: f64) -> Res<Option<Value>> {
         if self.state.disconnect > 0 && self.state.waves.lock().unwrap().len() == self.state.disconnect {
             return Ok(None);
+        }
+        if self.state.slow_branch && self.serial == 1 && !self.state.kept_alive.load(SeqCst) {
+            let replies = self.state.replies.lock().unwrap();
+            let patience = std::time::Duration::from_secs(10);
+            let (replies, _) = self.state.written.wait_timeout_while(replies, patience, |r| r.is_empty()).unwrap();
+            self.state.kept_alive.store(!replies.is_empty(), SeqCst);
         }
         self.state.calls.fetch_add(1, SeqCst);
         if self.state.fail_grammar {
@@ -74,9 +91,22 @@ impl Job for Trial {
     fn session_key(&self) -> Option<u64> {
         Some(self.serial as u64)
     }
+    fn progress(&self) -> Option<JobProgress> {
+        let phase = if self.serial == 0 { JobPhase::Ended } else { JobPhase::Prefilling };
+        let prefilled = self.state.branch_rows[self.serial.min(1)];
+        self.state.slow_branch.then_some(JobProgress { phase, prefilled })
+    }
 }
 
 impl Fake {
+    // Cancel after admission but before the handler can register the jobs.
+    fn cancelled_submission(&self, prompt: usize, count: usize) -> Vec<JobRef> {
+        let jobs = (0..count).map(|_| self.job(prompt, &[1])).collect();
+        let service = self.0.cancel_on_submit.as_ref().unwrap().get().unwrap().upgrade().unwrap();
+        assert!(service.active_requests.cancel(1));
+        jobs
+    }
+
     fn job(&self, prompt: usize, ids: &[i64]) -> JobRef {
         let mut events: VecDeque<_> =
             ids.iter().map(|&id| Value::Dict(dict! {"event" => "token", "id" => id})).collect();
@@ -84,7 +114,10 @@ impl Fake {
         "prompt_tokens" => prompt, "completion_tokens" => ids.len()}));
         let serial = self.0.issued.fetch_add(1, SeqCst);
         assert!(self.0.active.fetch_add(1, SeqCst) < 16);
-        Arc::new(Trial { state: self.0.clone(), serial, events: Mutex::new(events), cancelled: AtomicBool::new(false) })
+        let trial = Trial { state: self.0.clone(), serial, events: Mutex::new(events), cancelled: AtomicBool::new(false) };
+        let trial = Arc::new(trial);
+        self.0.leases.lock().unwrap().push(Arc::downgrade(&trial));
+        trial
     }
 }
 
@@ -115,8 +148,9 @@ impl Backend for Fake {
             ..Default::default()
         }
     }
-    fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
-        panic!("a wave must use one atomic submission")
+    fn submit(&self, ids: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+        assert!(self.0.cancel_on_submit.is_some(), "a wave must use one atomic submission");
+        Ok(self.cancelled_submission(ids.len(), 1).pop().unwrap())
     }
     fn submit_choices(
         &self,
@@ -126,6 +160,12 @@ impl Backend for Fake {
         _: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
         assert_eq!(self.0.active.load(SeqCst), 0, "all earlier leases must be cancelled first");
+        // The wire keeps the first job of the request for its log lines.
+        let kept = self.0.leases.lock().unwrap().iter().filter(|job| job.strong_count() > 0).count();
+        assert!(kept <= 1, "{kept} jobs of an earlier wave");
+        if self.0.cancel_on_submit.is_some() {
+            return Ok(self.cancelled_submission(ids.len(), rows.len()));
+        }
         assert!(!opts.contains_key("thinking_dry"));
         assert!(matches!(opts.get("crucible_confidence"), Some(Value::Bool(true))));
         if self.0.fail_submit {
@@ -208,6 +248,7 @@ impl Tokenizer for Fake {
         unreachable!()
     }
     fn stream(&self) -> Res<StreamState> {
+        self.0.streams.fetch_add(1, SeqCst);
         Ok(Value::Null.into())
     }
     fn step(&self, _: &StreamState, id: i64) -> Res<String> {
@@ -235,6 +276,11 @@ impl Log for State {
     fn stderr(&self, _: &str) {}
 }
 
+/// Only a test with its own clock has this time.
+fn pass_time(seconds: f64) {
+    TEST_MONOTONIC.set(TEST_MONOTONIC.get().map(|now| now + seconds));
+}
+
 struct Client(Arc<State>, Vec<u8>);
 impl Conn for Client {
     fn send_response(&mut self, status: u16) {
@@ -246,12 +292,15 @@ impl Conn for Client {
     }
     fn write(&mut self, bytes: &[u8]) -> Res<()> {
         self.0.replies.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap());
+        self.0.written.notify_all();
         Ok(())
     }
     fn client_gone(&mut self) -> bool {
+        pass_time(5.0);
         self.0.disconnect != 0 && self.0.waves.lock().unwrap().len() >= self.0.disconnect
     }
     fn read_body(&mut self, _: usize) -> Res<Vec<u8>> {
+        pass_time(11.0);
         Ok(std::mem::take(&mut self.1))
     }
     fn client_address(&self) -> Option<String> {
@@ -292,7 +341,10 @@ fn exchange_while<E: Backend + Tokenizer + 'static>(
     other: impl FnOnce(&Service) + Send,
 ) -> Arc<State> {
     let opts = ServiceOptions { default_thinking: true, max_requests_per_client: 1, ..Default::default() };
-    let service = Service::new(engine.clone(), engine, opts, None, None, state.clone());
+    let service = Arc::new(Service::new(engine.clone(), engine, opts, None, None, state.clone()));
+    if let Some(slot) = &state.cancel_on_submit {
+        slot.set(Arc::downgrade(&service)).unwrap();
+    }
     let req = Incoming {
         command: "POST".into(),
         path: path.into(),
@@ -332,6 +384,38 @@ fn exchange_while<E: Backend + Tokenizer + 'static>(
 
 fn chat(extra: &str) -> String {
     format!(r#"{{"model":"crucible-pro-n16",{QUESTION},"seed":3,"max_tokens":16384{extra}}}"#)
+}
+
+fn check_cancelled_stream(body: String, jobs: usize) {
+    let state = http(State { cancel_on_submit: Some(Default::default()), ..Default::default() }, CHAT, body, true);
+    assert_eq!(state.issued.load(SeqCst), jobs);
+    assert_eq!(*state.status.lock().unwrap(), [499]);
+    let reply = pyjson::loads(&state.replies.lock().unwrap()).unwrap();
+    assert_eq!(reply.get("error").unwrap().get("code").and_then(Value::as_str), Some("request_cancelled"));
+    assert_eq!(state.calls.load(SeqCst), 0, "a cancelled job was polled");
+    assert!(state.streams.load(SeqCst) <= 1, "a worker opened a token stream");
+}
+
+#[test]
+fn cancelled_submission_single_stream() {
+    check_cancelled_stream(format!(r#"{{{QUESTION},"stream":true}}"#), 1);
+}
+
+#[test]
+fn cancelled_submission_choice_stream() {
+    check_cancelled_stream(format!(r#"{{{QUESTION},"stream":true,"n":2}}"#), 2);
+}
+
+#[test]
+fn cancelled_submission_pro_stream() {
+    check_cancelled_stream(chat(r#", "stream":true"#), 4);
+}
+
+#[test]
+fn cancelled_submission_before_grammar_ready_skips_workers() {
+    let extra = r#", "stream":true, "response_format":{"type":"json_object"}"#;
+    check_cancelled_stream(chat(extra), 4);
+    check_cancelled_stream(format!(r#"{{{QUESTION},"n":2{extra}}}"#), 2);
 }
 
 #[test]

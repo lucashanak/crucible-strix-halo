@@ -1,6 +1,7 @@
 // Grammar compiler guard: a fault of the grammar compiler (crash, endless time,
 // memory) is a ConstraintError for one request, never the end of the engine process. The compile runs in a helper
 // process; this test process stands for the engine.
+#include "../engine/runtime/constraint_batch.h"
 #include "../engine/runtime/constraint_vocab.h"
 #include <xgrammar/xgrammar.h>
 #include <algorithm>
@@ -207,16 +208,45 @@ void OutstandingFailures() {
   }
   // The next key must not displace a result that its caller has not received.
   const ConstraintSpec extra{"json_object", ""};
-  const auto full = CompileConstraint(*service, extra);
-  assert(full.state == CompileState::kRefused && full.message == kBusyMessage);
+  assert(AwaitCompile(*service, extra).state == CompileState::kReady);
   std::shuffle(specs.begin(), specs.end(), std::mt19937(17));
   for (const auto& spec : specs) {
     const auto status = AwaitCompile(*service, spec);
     assert(status.state == CompileState::kRefused && status.message == HelperMessage(HelperStatus::kHelper));
     assert(AwaitCompile(*service, spec).state == CompileState::kReady);
   }
-  assert(AwaitCompile(*service, extra).state == CompileState::kReady);
   std::puts("PASS: each outstanding failure reaches one poll, then the same grammar compiles");
+}
+
+// The factory of the serve loop answers as a compile and then an open: pending, a refusal, or a grammar of the cache.
+void ServeFactory() {
+  auto service = StartConstraintService([] { return MakeConstraintVocab(CharTokens(), kStop); });
+  const auto open = ServeConstraintFactory(service);
+  const auto refusal = [&](const ConstraintSpec& spec) -> std::string {
+    try {
+      open(spec);
+    } catch (const ConstraintError& error) {
+      return error.what();
+    }
+    return "";
+  };
+  const ConstraintSpec good{"json_schema", R"({"type":"string","pattern":"b+"})", false}, bad{"json_schema", "{not json"};
+  assert(refusal({"json_schema", std::string(kMaxSpecBytes + 1, ' '), false}) ==
+         "constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
+  assert(refusal(good) == kPendingMessage && refusal(bad) == kPendingMessage);
+  assert(AwaitCompile(*service, good).state == CompileState::kReady);
+  // Another kind or prefix of the same text is another grammar.
+  assert(refusal({"structural_tag", good.spec, false}) == kPendingMessage);
+  assert(refusal({good.kind, good.spec, true}) == kPendingMessage);
+  for (int turn = 0; turn < 2; ++turn) {
+    const auto constraint = open(good);
+    assert(constraint->counts.cache_hit == 1);
+    for (const char ch : std::string("\"bb\"")) assert(constraint->Accept(Id(ch)));
+    assert(constraint->Accept(kStop) && constraint->Terminated());
+  }
+  assert(AwaitCompile(*service, bad).state == CompileState::kRefused);
+  assert(refusal(bad) == HelperMessage(HelperStatus::kSchema));
+  std::puts("PASS: the serve factory answers as a compile and then an open");
 }
 
 void RetryLoad() {
@@ -308,6 +338,103 @@ void RoundTrip(ConstraintVocab& vocab) {
   std::vector<uint8_t> never(tokens.size(), 0);
   const int compared = SameWalks(vocab, info, never, kWalkSpecs, int(tokens.size()), 200);
   std::printf("PASS: loaded grammars give the masks of an in-process compile (%d masks, character vocabulary)\n", compared);
+}
+
+// A compiled reference keeps every repeat token in the original replay list. Exercise the
+// boundary at every byte, including tokens that leave the repeat and consume part of its caller.
+void RepeatMasks() {
+  auto tokens = CharTokens();
+  tokens.insert(tokens.end(), {"", "ab", "a\"", "b\"}", "ab\",", "aa_", "b\"aa", "\xe2", "\x82\xac", "\xff"});
+  for (int i = 2; i <= 160; ++i) tokens.emplace_back(i, 'a');
+  const int rows = int(tokens.size());
+  auto vocab = MakeConstraintVocab(tokens, kStop);
+  xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+  xgrammar::GrammarCompiler compiler(info, 1, false);
+  std::mt19937 rng(891);
+  for (const std::string pattern : {"^[ab]{159}$", "^[ab]{2,156}$", "^[ab]{145}ab$", "^(ab){150}$"}) {
+    const ConstraintSpec spec{"json_schema", R"({"type":"string","pattern":")" + pattern + R"("})"};
+    auto grammar = xgrammar::Grammar::FromJSONSchema(spec.spec, true, std::nullopt, std::nullopt, true,
+                                                     kConstraintMaxWhitespace);
+    xgrammar::GrammarMatcher original(compiler.CompileGrammar(grammar));
+    auto loaded = MakeConstraint(*vocab, spec);
+    std::vector<uint32_t> words;
+    for (int i = 0; i < 165; ++i) {
+      loaded->FillMask(words);
+      original.Rollback(0);
+      auto fresh = original.Fork();  // a fork has no cached masks
+      assert(words == MatcherMask(fresh, rows));
+      const int token = Id(i == 0 ? '"' : pattern[1] == '(' && i % 2 == 0 ? 'b' : 'a');
+      if (!MaskAllows(words, token)) break;
+      if (rng() % 3 == 0) {
+        const int candidate = int(rng() % tokens.size());
+        if (loaded->Accept(candidate)) loaded->Rollback(1);
+        loaded->FillMask(words);
+        original.Rollback(0);
+        auto again = original.Fork();
+        assert(words == MatcherMask(again, rows));
+      }
+      assert(original.AcceptToken(token) && loaded->Accept(token));
+    }
+  }
+}
+
+// A refused a! must not refuse the token a","a!, which closes the string and holds a part of the next key. The tokenizer
+// of xgrammar v0.2.9 puts that token in the subtree of a! (patch 0009 repairs it). The token a$ is not a part of it.
+void SubstringRange() {
+  const ConstraintSpec spec{"json_schema",
+      R"({"type":"object","properties":{"k":{"type":"string","pattern":"^[ab]{129}$"},)"
+      R"("a!":{"type":"integer"}},"required":["k","a!"]})"};
+  for (const std::string neighbor : {"a!", "a$"}) {
+    auto tokens = CharTokens();
+    tokens.insert(tokens.end(), {"aa", neighbor, "a\",\"a!"});
+    const int rows = int(tokens.size());
+    auto vocab = MakeConstraintVocab(tokens, kStop);
+    auto c = MakeConstraint(*vocab, spec);
+    xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+    const auto grammar = xgrammar::Grammar::FromJSONSchema(spec.spec, true, std::nullopt, std::nullopt, true,
+                                                           kConstraintMaxWhitespace);
+    xgrammar::GrammarMatcher original(xgrammar::GrammarCompiler(info, 1, false).CompileGrammar(grammar));
+    for (char ch : std::string(R"({"k":")") + std::string(128, 'a')) {
+      assert(original.AcceptToken(Id(ch)) && c->Accept(Id(ch)));
+    }
+    std::vector<uint32_t> words;
+    c->FillMask(words);
+    assert(words == MatcherMask(original, rows));
+    assert(MaskAllows(words, rows - 1));
+  }
+}
+
+// Force a fresh replay in the reference. Equal string bytes can have different legal
+// continuations in an object key, an object value, or a nested collection.
+void ReplayMasks() {
+  auto tokens = CharTokens();
+  tokens.insert(tokens.end(), {"\":", "\",", "\"}", "\"]", "\"],", "\"}}", "\"],\"", "\xe2", "\x82", "\xac"});
+  const int rows = int(tokens.size());
+  xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+  auto grammar = xgrammar::Grammar::FromJSONSchema(R"({"type":"object"})", true, std::nullopt, std::nullopt, true,
+                                                   kConstraintMaxWhitespace);
+  auto compiled = xgrammar::GrammarCompiler(info, 1, false).CompileGrammar(grammar);
+  xgrammar::GrammarMatcher live(compiled), fresh(compiled);
+  std::mt19937 rng(937);
+  for (const std::string text : {R"({"a":["same","bb"],"nested":{"key":"same"}})", R"({"a":{"same":"same"}})"}) {
+    live.Reset();
+    fresh.Reset();
+    for (size_t i = 0; i < text.size();) {
+      fresh.Rollback(0);
+      auto probe = fresh.Fork();  // a fork has no cached masks
+      assert(MatcherMask(live, rows) == MatcherMask(probe, rows));
+      if (i && rng() % 6 == 0) {
+        int n = 1 + int(rng() % std::min<size_t>(i, 4));
+        live.Rollback(n);
+        fresh.Rollback(n);
+        i -= size_t(n);
+      } else {
+        const int id = Id(text[i++]);
+        assert(live.AcceptToken(id) && fresh.AcceptToken(id));
+      }
+    }
+    assert(live.AcceptToken(kStop) && fresh.AcceptToken(kStop));
+  }
 }
 
 std::string RealTokenizer() {
@@ -423,6 +550,275 @@ void ImplicitHalf() {
   assert(compile(int(kCompileQueue), false).state == CompileState::kCompiling);
   std::printf("PASS: implicit constraints leave places in the compile queue (%d of %d refused)\n", busy, int(kCompileQueue));
 }
+// Verify patches 0003-0004: bounded whole-rule Unicode XML repetitions preserve bit-exact masks
+// against direct AcceptToken across DeepSeek V4.1 XML, Qwen XML, GLM XML, multi-caller shared
+// rules, unbounded minLength, delimiter crossings, split UTF-8 bytes, and rollback.
+void XmlBoundedRepeatParity() {
+  std::vector<std::string> vocab;
+  for (int c = 32; c < 127; ++c) vocab.push_back(std::string(1, char(c)));
+  vocab.push_back("\t");
+  vocab.push_back("\n");
+  vocab.push_back("<|end|>");
+  const int stop_id = int(vocab.size() - 1);
+  // Multi-byte ASCII, XML delimiters, partial delimiters, whitespace-trailing, and UTF-8 tokens.
+  const std::vector<std::string> extra = {
+      "hello ", "world", "aaaaa", "a ", "  ", "<", "</", "</p", "</parameter>",
+      "<parameter=summary>\n", "</arg_value>", "<arg_key>summary</arg_key><arg_value>",
+      "<｜DSML｜ parameter name=\"summary\" string=\"true\">",
+      "<｜DSML｜ parameter name=\"notes\" string=\"true\">",
+      "</｜DSML｜ parameter>", "<｜", "</｜", "x</｜DSML｜ parameter>",
+      "é", "雪", "🧊", std::string("\xC3", 1), std::string("\xA9", 1),
+  };
+  for (const auto& t : extra) vocab.push_back(t);
+  const int rows = int(vocab.size());
+  xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{stop_id}, false);
+  xgrammar::GrammarCompiler compiler(info, 4, false);
+
+  auto verify_mask_exact = [&](const xgrammar::CompiledGrammar& cg, const std::string& prefix, const char* label) {
+    xgrammar::GrammarMatcher m(cg);
+    assert(prefix.empty() || m.AcceptString(prefix));
+    const int32_t words = xgrammar::GetBitmaskSize(rows);
+    std::vector<uint32_t> mask(static_cast<size_t>(words), 0);
+    int64_t shape[1] = {words};
+    DLTensor t{};
+    t.data = mask.data();
+    t.device = DLDevice{kDLCPU, 0};
+    t.ndim = 1;
+    t.dtype = DLDataType{kDLInt, 32, 1};
+    t.shape = shape;
+    m.FillNextTokenBitmask(&t);
+    for (int id = 0; id < rows; ++id) {
+      xgrammar::GrammarMatcher probe(cg);
+      assert(prefix.empty() || probe.AcceptString(prefix));
+      const bool direct = probe.AcceptToken(id);
+      const bool masked = (mask[size_t(id) / 32] >> (id % 32)) & 1u;
+      if (direct != masked) {
+        std::fprintf(stderr, "XML mask mismatch in %s at token %d (%s): direct=%d masked=%d\n",
+                     label, id, vocab[size_t(id)].c_str(), int(direct), int(masked));
+        std::abort();
+      }
+    }
+  };
+
+  // 1. DeepSeek V4.1 XML maxLength: 200 (interior, boundary-1, exact boundary, delimiter prefix, split UTF-8, rollback)
+  {
+    const std::string tag =
+        R"({"type":"structural_tag","format":{"type":"json_schema","style":"deepseek_v4_1_xml","json_schema":{"type":"object","required":["summary"],"properties":{"summary":{"type":"string","minLength":1,"maxLength":200}}}}})";
+    const auto cg = compiler.CompileStructuralTag(tag);
+    const std::string open = "<｜DSML｜ parameter name=\"summary\" string=\"true\">";
+    verify_mask_exact(cg, open + "hello ", "ds_xml_interior");
+    verify_mask_exact(cg, open + std::string(198, 'a'), "ds_xml_near_bound");
+    verify_mask_exact(cg, open + std::string(199, 'a'), "ds_xml_bound_minus1");
+    verify_mask_exact(cg, open + std::string(200, 'a'), "ds_xml_at_bound");
+    verify_mask_exact(cg, open + "abc</", "ds_xml_delim_prefix");
+    verify_mask_exact(cg, open + std::string(199, 'a') + std::string("\xC3", 1), "ds_xml_split_utf8");
+
+    // Verify rollback restores exact mask across boundary transition.
+    xgrammar::GrammarMatcher m(cg);
+    assert(m.AcceptString(open + std::string(198, 'a')));
+    const int a_id = int('a' - 32);
+    const int32_t words = xgrammar::GetBitmaskSize(rows);
+    std::vector<uint32_t> before(static_cast<size_t>(words), 0), after(static_cast<size_t>(words), 0);
+    int64_t shape[1] = {words};
+    DLTensor tb{}, ta{};
+    tb.data = before.data(); tb.device = DLDevice{kDLCPU, 0}; tb.ndim = 1; tb.dtype = DLDataType{kDLInt, 32, 1}; tb.shape = shape;
+    ta.data = after.data(); ta.device = DLDevice{kDLCPU, 0}; ta.ndim = 1; ta.dtype = DLDataType{kDLInt, 32, 1}; ta.shape = shape;
+    m.FillNextTokenBitmask(&tb);
+    assert(m.AcceptToken(a_id));
+    assert(m.AcceptToken(a_id));
+    m.Rollback(2);
+    m.FillNextTokenBitmask(&ta);
+    assert(before == after);
+  }
+
+  // 2. DeepSeek V4.1 XML unbounded minLength: 150
+  {
+    const std::string tag =
+        R"({"type":"structural_tag","format":{"type":"json_schema","style":"deepseek_v4_1_xml","json_schema":{"type":"object","required":["summary"],"properties":{"summary":{"type":"string","minLength":150}}}}})";
+    const auto cg = compiler.CompileStructuralTag(tag);
+    const std::string open = "<｜DSML｜ parameter name=\"summary\" string=\"true\">";
+    verify_mask_exact(cg, open + std::string(149, 'x'), "ds_xml_min150_under");
+    verify_mask_exact(cg, open + std::string(150, 'x'), "ds_xml_min150_met");
+  }
+
+  // 3. Multi-caller shared bounded rule (two properties sharing minLength: 1, maxLength: 160)
+  {
+    const std::string tag =
+        R"({"type":"structural_tag","format":{"type":"json_schema","style":"deepseek_v4_1_xml","json_schema":{"type":"object","required":["summary","notes"],"properties":{"summary":{"type":"string","minLength":1,"maxLength":160},"notes":{"type":"string","minLength":1,"maxLength":160}}}}})";
+    const auto cg = compiler.CompileStructuralTag(tag);
+    const std::string open1 = "<｜DSML｜ parameter name=\"summary\" string=\"true\">";
+    verify_mask_exact(cg, open1 + std::string(159, 'a'), "ds_xml_shared_1");
+    verify_mask_exact(cg, open1 + "ok</｜DSML｜ parameter><｜DSML｜ parameter name=\"notes\" string=\"true\">" + std::string(159, 'b'),
+                      "ds_xml_shared_2");
+  }
+
+  // 4. Qwen XML and GLM XML maxLength: 180 (with optional whitespace padding before closing tag)
+  {
+    const std::string qtag =
+        R"({"type":"structural_tag","format":{"type":"json_schema","style":"qwen_xml","json_schema":{"type":"object","required":["summary"],"properties":{"summary":{"type":"string","minLength":1,"maxLength":180}}}}})";
+    const auto qcg = compiler.CompileStructuralTag(qtag);
+    verify_mask_exact(qcg, "<parameter=summary>\n" + std::string(179, 'q'), "qwen_xml_bound_minus1");
+    verify_mask_exact(qcg, "<parameter=summary>\nhello ", "qwen_xml_padding");
+
+    const std::string gtag =
+        R"({"type":"structural_tag","format":{"type":"json_schema","style":"glm_xml","json_schema":{"type":"object","required":["summary"],"properties":{"summary":{"type":"string","minLength":1,"maxLength":180}}}}})";
+    const auto gcg = compiler.CompileStructuralTag(gtag);
+    verify_mask_exact(gcg, "<arg_key>summary</arg_key><arg_value>" + std::string(179, 'g'), "glm_xml_bound_minus1");
+    verify_mask_exact(gcg, "<arg_key>summary</arg_key><arg_value>hello ", "glm_xml_padding");
+  }
+  std::puts("PASS: bounded XML literal-delimiter repeat bitsets match direct AcceptToken");
+}
+
+// Verify patch 0005: repetition bounds exceeding INT32_MAX are rejected cleanly during EBNF parsing.
+void RepeatBoundOverflowRejected() {
+  for (const char* ebnf : {"root ::= \"a\"{0,2147483648}", "root ::= \"a\"{2147483648,2147483648}"}) {
+    bool threw = false;
+    try {
+      (void)xgrammar::Grammar::FromEBNF(ebnf);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+  std::puts("PASS: repetition bounds exceeding INT32_MAX are rejected");
+}
+
+// Verify patch 0006: ConfigurationDfa + parser-state reuse produces byte-identical compiled
+// grammars across 1T and 8T and exact masks vs direct AcceptToken.
+void CompileDfaAndReuseDeterminism() {
+  const auto tokens = CharTokens();
+  const int rows = int(tokens.size());
+  xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+  const std::string schema =
+      R"({"type":"object","additionalProperties":false,"required":["host","date","mode"],"properties":{"host":{"type":"string","pattern":"^[a-z0-9](?:[a-z0-9-]{0,15}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,15}[a-z0-9])?){0,3}$"},"date":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},"mode":{"type":"string","enum":["alpha","beta","gamma","delta"]}}})";
+  xgrammar::GrammarCompiler c1(info, 1, false);
+  xgrammar::GrammarCompiler c8(info, 8, false);
+  // Empty grammars have total_states == 0; multi-threaded compilation must not divide by zero.
+  {
+    const auto empty_ebnf = xgrammar::Grammar::FromEBNF(R"(root ::= "")");
+    const auto e1 = c1.CompileGrammar(empty_ebnf);
+    const auto e8 = c8.CompileGrammar(empty_ebnf);
+    assert(e1.SerializeJSON() == e8.SerializeJSON());
+    const std::string empty_tag = R"({"type":"structural_tag","format":{"type":"const_string","value":""}})";
+    const auto t1 = c1.CompileStructuralTag(empty_tag);
+    const auto t8 = c8.CompileStructuralTag(empty_tag);
+    assert(t1.SerializeJSON() == t8.SerializeJSON());
+  }
+
+  const auto g1 = c1.CompileJSONSchema(schema, true, std::nullopt, std::nullopt, true, 16);
+  const auto g8 = c8.CompileJSONSchema(schema, true, std::nullopt, std::nullopt, true, 16);
+  assert(g1.SerializeJSON() == g8.SerializeJSON());
+
+  for (const char* pfx : {R"({"host":")", R"({"host":"api.ex)", R"({"host":"a.b","date":"2026-12-)"}) {
+    xgrammar::GrammarMatcher m(g8);
+    assert(m.AcceptString(pfx));
+    const int32_t words = xgrammar::GetBitmaskSize(rows);
+    std::vector<uint32_t> mask(static_cast<size_t>(words), 0);
+    int64_t shape[1] = {words};
+    DLTensor t{};
+    t.data = mask.data(); t.device = DLDevice{kDLCPU, 0}; t.ndim = 1; t.dtype = DLDataType{kDLInt, 32, 1}; t.shape = shape;
+    m.FillNextTokenBitmask(&t);
+    for (int id = 0; id < rows; ++id) {
+      xgrammar::GrammarMatcher probe(g1);
+      assert(probe.AcceptString(pfx));
+      assert(probe.AcceptToken(id) == bool((mask[size_t(id) / 32] >> (id % 32)) & 1u));
+    }
+  }
+  std::puts("PASS: ConfigurationDfa + parser reuse matches 1T/8T serialization and AcceptToken");
+}
+
+// Verify ConstraintBatchPool (FillConstraintMasks, LegalRowsBatch, RunConstraintBatch) produces
+// bitwise identical masks and legal supports across C=1..16, null slots, nested calls, and errors.
+void ParallelBatchMaskParity(ConstraintVocab& vocab) {
+  const ConstraintSpec spec{"json_schema",
+                            R"({"type":"object","required":["a","b"],"properties":{"a":{"type":"string"},"b":{"type":"integer"}}})",
+                            false};
+  const std::vector<std::string> prefixes = {"", "{", "{\"a\":\"", "{\"a\":\"hi\",\"b\":"};
+
+  for (int C : {1, 2, 4, 8, 16}) {
+    std::vector<std::shared_ptr<Constraint>> seq_c, par_c;
+    std::vector<Constraint*> seq_p, par_p;
+    for (int i = 0; i < C; ++i) {
+      if (C >= 4 && i == C - 1) {
+        seq_p.push_back(nullptr);
+        par_p.push_back(nullptr);
+        continue;
+      }
+      auto a = MakeConstraint(vocab, spec);
+      auto b = MakeConstraint(vocab, spec);
+      for (char ch : prefixes[size_t(i) % prefixes.size()]) {
+        assert(a->Accept(Id(ch)));
+        assert(b->Accept(Id(ch)));
+      }
+      // Exercise both uncalibrated first step and forced parallel path (LastFillUs >= 80 us).
+      seq_c.push_back(a);
+      par_c.push_back(b);
+      seq_p.push_back(a.get());
+      par_p.push_back(b.get());
+    }
+
+    for (int step = 0; step < 3; ++step) {
+      if (step == 2) {
+        for (Constraint* c : par_p) {
+          if (c) c->SetLastFillUs(120.0);
+        }
+      }
+      std::vector<std::vector<uint32_t>> seq_masks(static_cast<size_t>(C)), par_masks(static_cast<size_t>(C));
+      for (int i = 0; i < C; ++i) {
+        if (seq_p[size_t(i)]) {
+          seq_p[size_t(i)]->FillMask(seq_masks[size_t(i)]);
+        } else {
+          // Pre-populate stale bits to verify FillConstraintMasks clears null slots on reused vectors.
+          par_masks[size_t(i)] = {0xDEADBEEFu};
+        }
+      }
+      FillConstraintMasks(par_p, par_masks);
+      assert(par_masks.size() == size_t(C));
+      for (int i = 0; i < C; ++i) {
+        if (seq_p[size_t(i)]) {
+          assert(par_masks[size_t(i)] == seq_masks[size_t(i)]);
+        } else {
+          assert(par_masks[size_t(i)].empty());
+        }
+      }
+
+      if (step == 2) {
+        for (Constraint* c : par_p) {
+          if (c) c->SetLastFillUs(120.0);
+        }
+      }
+      std::vector<ConstraintRow> seq_rows(static_cast<size_t>(C));
+      for (int i = 0; i < C; ++i) {
+        if (seq_p[size_t(i)]) seq_rows[size_t(i)] = LegalRow(*seq_p[size_t(i)]);
+      }
+      const auto par_rows = LegalRowsBatch(par_p);
+      assert(par_rows.size() == size_t(C));
+      for (int i = 0; i < C; ++i) {
+        assert(par_rows[size_t(i)].mask == seq_rows[size_t(i)].mask);
+        assert(par_rows[size_t(i)].ids == seq_rows[size_t(i)].ids);
+      }
+    }
+  }
+
+  // Nested RunConstraintBatch falls back inline without deadlock, and worker exceptions rethrow.
+  std::atomic<int> nested_sum{0};
+  RunConstraintBatch(4, [&](size_t i) {
+    RunConstraintBatch(3, [&](size_t j) { nested_sum.fetch_add(int(i * 10 + j), std::memory_order_relaxed); });
+  });
+  assert(nested_sum.load() == (0 + 1 + 2) + (10 + 11 + 12) + (20 + 21 + 22) + (30 + 31 + 32));
+
+  bool caught = false;
+  try {
+    RunConstraintBatch(4, [](size_t i) {
+      if (i == 2) throw std::runtime_error("batch_boom");
+    });
+  } catch (const std::runtime_error& e) {
+    caught = std::string(e.what()) == "batch_boom";
+  }
+  assert(caught);
+  std::puts("PASS: ConstraintBatchPool matches sequential masks, legal rows, nesting, and errors");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -436,7 +832,11 @@ int main(int argc, char** argv) {
   Works(*vocab);
   Nested40000(*vocab);
   RoundTrip(*vocab);
+  RepeatMasks();
+  SubstringRange();
+  ReplayMasks();
   RefusalCache();
+  ServeFactory();
   UnrelatedLoaderError();
   OutstandingFailures();
   RetryLoad();
@@ -447,6 +847,10 @@ int main(int argc, char** argv) {
     Busy();
     ImplicitHalf();
   }
+  XmlBoundedRepeatParity();
+  RepeatBoundOverflowRejected();
+  CompileDfaAndReuseDeterminism();
+  ParallelBatchMaskParity(*vocab);
   RealRoundTrip();
   std::puts("PASS: constraint_guard");
 }

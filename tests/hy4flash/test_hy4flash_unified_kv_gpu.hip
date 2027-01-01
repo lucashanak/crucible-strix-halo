@@ -60,13 +60,15 @@ hy::Hy4ArenaPlan Plan(const f::Hy4FlashPagedKvOptions& o) {
   request.slots = int(o.max_slots);
   request.context_tokens = 192;
   request.prefill_rows = 8;
+  // Price the whole pool of the fixture. Without a pool budget, the plan prices one context and lets the pool grow.
+  request.pooled_tokens = int(o.max_segments * o.pages_per_segment) * hy::kHy4FlashKvPageTokens;
   request.pages_per_segment = o.pages_per_segment;
   request.kv_tier = o.tier;
   request.exact_mode = o.exact_mode;
   request.vision_bytes = 0;
   request.head_screen = false;
   const auto plan = hy::PlanArena(request);
-  CHECK(plan.fits() && plan.segments == o.max_segments);
+  CHECK(plan.fits() && plan.segments == o.max_segments && plan.max_segments == o.max_segments);
   return plan;
 }
 
@@ -278,6 +280,33 @@ void TestRestore(Fixture& f) {
   m.ReleaseSequence(1, 2, false);
   m.Pool().CheckInvariants();
 }
+
+// A release moves the cold page of the tail segment. The next turn finds the page with the same bytes.
+void TestColdMove(Fixture& f) {
+  auto& m = f.manager;
+  Ids ids(64, 52);
+  CHECK(m.OpenSequence(0, 20, 20, kLocalTenant, "", Ids(128, 51)).admitted);
+  const auto opened = m.OpenSequence(1, 21, 21, kLocalTenant, "", ids);
+  CHECK(opened.admitted && m.Pool().AllocatedSegments() == 2);
+  const auto page = Pattern(m.Geom().page_payload_bytes, 63);
+  f.storage.RestoreKvPage(m.PageSpan(21).front(), page.data());
+  f.second.history = {52, 52};
+  f.second.rotary = {{64, 64, 64}, 64};
+  m.MarkWrittenTokens(21, 64);
+  m.CanonicalizeCompletedBlocks(1, 21, 1);
+  CHECK(m.CaptureCheckpoint(1, 21, opened.effective_tenant, ids));
+  m.ReleaseSequence(1, 21, true);
+  m.ReleaseSequence(0, 20, false);
+  const auto before = m.Pool().Stats();
+  CHECK(m.ShrinkTailSegmentNow(false) && m.Pool().AllocatedSegments() == 1);
+  CHECK(m.Pool().Stats().cold_evictions == before.cold_evictions);
+  CHECK(m.Pool().Stats().page_relocations > before.page_relocations);
+  ids.push_back(2);
+  const auto hit = m.OpenSequence(0, 22, 22, kLocalTenant, "", ids);
+  CHECK(hit.admitted && hit.matched_tokens == 64 && f.Page(m.PageSpan(22).front()) == page);
+  m.ReleaseSequence(0, 22, false);
+  m.Pool().CheckInvariants();
+}
 // Only the last vocabulary block has nonzero output scales. Its reference
 // logits plus 943 zero blocks give the exact full-head argmax without decoding
 // 16 copies of 279 MB on the CPU. Use the real 3072 x 120832 front layout.
@@ -355,6 +384,7 @@ int main() try {
     TestSegments(f);
     TestRollback(f, exact);
     TestRestore(f);
+    TestColdMove(f);
     f.storage.Synchronize();
     std::printf("hy4flash unified KV: exact=%d tier=%d bytes/page=%zu passed\n", exact, int(tier),
                 f.plan.geometry.page_payload_bytes);

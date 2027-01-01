@@ -148,6 +148,10 @@ std::vector<BatchEvent> BatchSession<E>::PrefillOnDevice(uint64_t id, PrefillBet
   // A final chunk samples before the speculative hook: MTP pairing reuses the logits buffer, and serial
   // RunPrompt also reads the prompt logits before it pairs the MTP rows.
   if (final && output.empty()) throw std::runtime_error("engine returned no prompt prediction");
+  // x4-tail with paged KV: the page boundary inside the launch gets its checkpoint from the engine's cut buffer, before
+  // any other pass of the engine and before the first token can end the request. A launch that gave no prediction (above)
+  // changes no page and no checkpoint.
+  if (launch.paged_cut) SavePagedCut(state, launch);
   if (!final) {
     if (state.spec) spec_.chunk(id, state.cursor, rows, bulk);
     AdvancePrompt(state, rows, !NumericsExact());
@@ -222,25 +226,44 @@ template <class E>
 void BatchSession<E>::CopyFromPeers(Request& state) {
   if (state.header_tried || state.cursor != 0) return;
   state.header_tried = true;
+  // No donor serves these: the look-ups below would refuse each slot.
+  if (state.cached != 0 || !exact_resume_ || (!twin_ && !header_min_) || !state.options.images.empty()) return;
+  // No slot's points change before the first copy that succeeds, so all three look-ups share the counts of one prompt.
+  const PromptMatches prompt = Matches(state.options);
   // A longer cold Frontier point of another slot goes before a twin point.
-  const auto twin = TwinDonor(state);
+  const auto twin = TwinDonor(state, prompt);
   const size_t twin_rows = twin ? checkpoints_.At(twin->first, twin->second).hist.size() : 0;
-  if (state.cached == 0 && !SharedFrontierCopy(state, twin_rows) && !TwinCopy(state)) HeaderCopy(state);
+  if (!SharedFrontierCopy(state, twin_rows, prompt) && !TwinCopy(state, twin)) HeaderCopy(state, prompt);
 }
 
 // The disk reads and the join of a launch, right before it runs.
 template <class E>
 void BatchSession<E>::PrepareLaunch(const Request& state, LaunchPlan& launch) {
-  // The PLE rows of the next two chunks start their disk reads now (CRUCIBLE_PLE_HOST).
+  // The PLE rows of the next two launches start their disk reads now (CRUCIBLE_PLE_HOST).
   if constexpr (requires { engine_.HintPle(state.options.ids, 0, 0); }) {
     const size_t next = state.cursor + launch.rows;
-    if (launch.bulk) engine_.HintPle(state.options.ids, next, next + 2 * size_t(launch.step));
+    const size_t ahead = PrefillHintRows(launch.step, EngineLaunchRows(engine_), launch.merged);
+    if (launch.bulk) engine_.HintPle(state.options.ids, next, next + ahead);
   }
   if (!launch.joined) return;
   JoinedLaunch& joined = *launch.joined;
   if (joined.cut) {
     joined.spec.copies = cache_.cut_prepare(joined.cut, joined.cut_window);
     if (joined.spec.copies.empty()) throw std::logic_error("a prefill cut needs device copies");
+  }
+  // x4-tail with paged KV: the copies of the page cut go to the engine's cut buffer (PlanPagedCut). Here and not in
+  // the plan: an encoder slice can run in place of the launch, and the buffer serves the launch that runs next.
+  // Without copies the launch runs whole and the boundary gets no checkpoint: a later prompt computes more rows, and
+  // this one is right.
+  if (launch.paged_cut) {
+    if constexpr (requires { engine_.PagedCutCopies(size_t{0}); })
+      joined.spec.copies = engine_.PagedCutCopies(launch.paged_cut);
+    if (joined.spec.copies.empty()) {
+      joined.spec.cut = 0;
+      joined.spec.pre = false;
+      joined.spec.start = 0;
+      launch.paged_cut = 0;
+    }
   }
   if constexpr (requires { engine_.SetPrefillJoin(PrefillJoinSpec{}); }) engine_.SetPrefillJoin(joined.spec);
 }
@@ -285,15 +308,18 @@ std::vector<BatchEvent> BatchSession<E>::FinishLaunch(Request& state, const Laun
   const int token = Sample(state, greedy, row, state.SavedLogits());
   // A first token that does not end its request is published before the rest of the prompt end:
   // SettlePrompt runs it before any later device work, in the old order. Outputs do not depend on drafts.
+  const size_t start_cursor = state.cursor;
   const bool ends = Ends(state, token);
-  if (!ends) prompt_ends_.push_back(PromptEnd{id, state.cursor, rows, launch.bulk, token, -1});
-  else if (state.spec) spec_.chunk(id, state.cursor, rows, launch.bulk);
+  if (ends && state.spec) spec_.chunk(id, start_cursor, rows, launch.bulk);
   AdvancePrompt(state, rows, true);
   // The MTP rows take token embeddings only (no image overlay), so the image rows go now.
   ReleaseReadImages(state);
   if (ends) FinishPrompt(state, token);
   state.prefill += Clock() - start;
-  return Publish(id, token);
+  if (!ends) prompt_ends_.reserve(prompt_ends_.size() + 1);
+  auto events = Publish(id, token);
+  if (!ends && active_.contains(id)) prompt_ends_.push_back(PromptEnd{id, start_cursor, rows, launch.bulk, token, -1});
+  return events;
 }
 
 // The prompt rows that a launch ran: the cursor, then the pages of the paged pool.
@@ -311,6 +337,14 @@ void BatchSession<E>::KeepPagedPrompt(const Request& state, bool checkpoint) {
   kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
   if (checkpoint && state.cursor > 0 && state.cursor % kKvPageTokens == 0)
     kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor, /*before_first_token=*/true);
+}
+
+// The checkpoint of the page boundary that the launch passed (PlanPagedCut). The pages up to the launch end need their
+// nodes in the prefix tree first: the checkpoint attaches to the node of its block.
+template <class E>
+void BatchSession<E>::SavePagedCut(const Request& state, const LaunchPlan& launch) {
+  kv_pool_->CanonicalizeCompleted(state.slot, state.cursor + size_t(launch.rows));
+  kv_pool_->SaveRecurrentCheckpointAt(state.slot, launch.paged_cut, /*before_first_token=*/false, /*from_cut=*/true);
 }
 
 // The save points at the end of a chunk that is not the prompt's last.
@@ -618,8 +652,11 @@ void BatchSession<E>::RunPrefillBatchBucket(const PrefillBatchBucket& bucket, st
         state.prefill += elapsed;
         const int token = sampled[i];
         if (entry.predict && !Ends(state, token)) {
-          prompt_ends_.push_back(PromptEnd{id, start_cursors[i], rows, true, token, offsets[i]});
-          AppendEvents(events, Publish(id, token));
+          auto published = Publish(id, token);
+          if (active_.contains(id)) prompt_ends_.reserve(prompt_ends_.size() + 1);
+          events.reserve(events.size() + published.size());
+          if (active_.contains(id)) prompt_ends_.push_back(PromptEnd{id, start_cursors[i], rows, true, token, offsets[i]});
+          AppendEvents(events, std::move(published));
           continue;
         }
         if (state.spec && !prompt_ends_.empty()) {
@@ -645,7 +682,7 @@ void BatchSession<E>::RunPrefillBatchBucket(const PrefillBatchBucket& bucket, st
 template <class E>
 void BatchSession<E>::SettlePromptInsideDevice(int min_decoders) {
   if (prompt_ends_.empty()) return;
-  const auto ends = std::exchange(prompt_ends_, {});
+  auto ends = std::exchange(prompt_ends_, {});
   int active_decoders = 0;
   for (const auto& [id, req] : active_)
     if (req->last >= 0) ++active_decoders;
@@ -653,26 +690,44 @@ void BatchSession<E>::SettlePromptInsideDevice(int min_decoders) {
   // (~1.2 s stall across 12 streams); starting MTP fresh on step 1 eliminates the stall while keeping full batched
   // drafting.
   const bool skip_batch_warm = wide_from_ > 0 && std::max(active_decoders, min_decoders) >= kArDecoders;
-  for (const PromptEnd& end : ends) {
-    if (!active_.contains(end.id)) continue;
-    Request& state = *active_.at(end.id);
-    const double start = Clock();
-    engine_.SelectStream(state.slot);
-    if (state.spec) {
-      BindRoute(state, state.PromptPhase(end.start));
-      // A long prompt from a lane batch, and its tail, warm up as they do alone.
-      const bool skip = !end.more && skip_batch_warm && end.start == state.cached &&
-                        size_t(end.rows) <= kPrefillBatchShortPromptRows;
-      if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip);
-      else spec_.chunk(end.id, end.start, end.rows, end.bulk);
+  size_t next = 0;
+  try {
+    for (; next < ends.size(); ++next) {
+      const PromptEnd& end = ends[next];
+      if (!active_.contains(end.id)) continue;
+      Request& state = *active_.at(end.id);
+      const double start = Clock();
+      engine_.SelectStream(state.slot);
+      if (state.spec) {
+        BindRoute(state, state.PromptPhase(end.start));
+        // A long prompt from a lane batch, and its tail, warm up as they do alone.
+        const bool skip = !end.more && skip_batch_warm && end.start == state.cached &&
+                          size_t(end.rows) <= kPrefillBatchShortPromptRows;
+        if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip);
+        else spec_.chunk(end.id, end.start, end.rows, end.bulk);
+      }
+      if (!end.more) FinishPrompt(state, end.token);
+      state.prefill += Clock() - start;
     }
-    if (!end.more) FinishPrompt(state, end.token);
-    state.prefill += Clock() - start;
+  } catch (...) {
+    // Keep remaining unsettled entries in order without re-queuing already-settled or failed items.
+    if (next + 1 < ends.size()) {
+      if (prompt_ends_.empty()) {
+        ends.erase(ends.begin(), ends.begin() + std::ptrdiff_t(next + 1));
+        prompt_ends_ = std::move(ends);
+      } else {
+        prompt_ends_.insert(prompt_ends_.begin(),
+                            std::make_move_iterator(ends.begin() + std::ptrdiff_t(next + 1)),
+                            std::make_move_iterator(ends.end()));
+      }
+    }
+    throw;
   }
 }
 
 template <class E>
 std::optional<std::string> BatchSession<E>::TrySettlePrompt() {
+  if (poisoned_) return std::nullopt;
   try { SettlePrompt(); }
   // A FatalError exists only inside a C ABI call (runtime/fatal.h), where the CLI would have exited: the caller's C
   // layer maps it, so it must not become an error event.

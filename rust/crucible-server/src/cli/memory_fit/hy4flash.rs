@@ -16,6 +16,7 @@ const CACHE: u64 = 256 << 20;
 const SOURCES: u64 = 12;
 const PAGE: u64 = 64;
 const SEGMENTS: u64 = 256;
+pub const MAX_POOL_TOKENS: u64 = SEGMENTS * 1024 * PAGE;
 const HIDDEN: u64 = 3072;
 const VOCAB: u64 = 120_832;
 const VERIFY: u64 = 8;
@@ -178,18 +179,33 @@ pub fn slot_bytes(draft: bool) -> u64 {
     }
 }
 
+/// Hy4TurnCheckpointBytes (arena_plan.h): the SWA ring, group tails, Engram history and rotary state.
+/// A draft adds its last index and hidden vector.
+fn turn_checkpoint_bytes(draft: bool) -> u64 {
+    let fixed = SWA * 512 * KV_ROW + TAILS + 8 + 16;
+    if draft { fixed + DFLY_LAYERS * 2048 * 4 + HIDDEN * 4 } else { fixed }
+}
+
 impl Arena {
     // The host conversation cache is independent of the bounded Engram row cache.
     pub fn layout(self, slots: i64, ctx: i64, reserve_mib: i64, cache_mib: i64, budget: u64) -> Self {
-        let reserve = (reserve_mib as u64).saturating_add(cache_mib as u64).saturating_mul(1 << 20);
-        Self { slots: slots as u64, context: ctx as u64, reserve, budget, ..self }
+        let mib = |n: i64| u64::try_from(n).unwrap_or(0).saturating_mul(1 << 20);
+        let cache = super::checkpoint_peak(mib(cache_mib), turn_checkpoint_bytes(self.draft != 0));
+        let reserve = mib(reserve_mib).saturating_add(cache);
+        Self {
+            slots: u64::try_from(slots).unwrap_or(0),
+            context: u64::try_from(ctx).unwrap_or(0),
+            reserve,
+            budget,
+            ..self
+        }
     }
 
     fn segments(self) -> Result<u64, &'static str> {
         if !(1..=MAX_SLOTS).contains(&self.slots)
             || !(1..=MAX_CTX).contains(&self.context)
             || !(1..=MAX_PREFILL).contains(&self.prefill)
-            || self.pooled > self.slots * self.context
+            || self.pooled > MAX_POOL_TOKENS
         {
             return Err("invalid slot, context or pass size");
         }
@@ -199,14 +215,18 @@ impl Arena {
         if self.text == 0 || !(3..=8).contains(&self.head_k) || self.cache > CACHE {
             return Err("invalid weight or cache configuration");
         }
-        let pages =
-            if self.pooled == 0 { self.slots * self.context.div_ceil(PAGE) } else { self.pooled.div_ceil(PAGE) };
-        let segments = pages.div_ceil(self.pps);
+        // PlanArena charges one shared context. A larger floor raises that charge. An explicit
+        // pool is a separate ceiling, so it can exceed the context but not be below the floor.
+        let segments = if self.pooled == 0 {
+            self.context.div_ceil(PAGE * self.pps).max(self.min_segments)
+        } else {
+            self.pooled.div_ceil(PAGE * self.pps)
+        };
         if self.min_segments > segments {
             return Err("--kv-min-segments exceeds the resident KV pool");
         }
         if segments > SEGMENTS {
-            return Err("KV pool exceeds 256 addressable segments. Reduce the pool or enable SSD spill.");
+            return Err("KV pool exceeds 256 addressable segments. Reduce the pool or increase --kv-pages-per-segment.");
         }
         Ok(segments)
     }
@@ -238,7 +258,7 @@ impl Arena {
         let resident = sum(&[slab, table, overflow, page_staging, self.slots * (slot + rollback), weights])?;
         let uma = sum(&[self.cache, staging, screen, workspace, resident, self.reserve])?;
         if uma > self.budget {
-            return Err("UMA budget exceeded: reduce the resident pool or enable SSD spill");
+            return Err("UMA budget exceeded: reduce the context or the resident KV pool");
         }
         Ok(Plan {
             weights,
@@ -257,5 +277,20 @@ impl Arena {
             engram_gpu: 0,
             uma,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cru_m6_hy4flash_layout_does_not_wrap_negative_mib_or_dims() {
+        let base = Arena::default();
+        assert!(base.layout(1, 1 << 20, -1, 0, 128 << 30).plan().is_ok());
+        assert!(base.layout(1, 1 << 20, RESERVE_MIB, -1, 128 << 30).plan().is_ok());
+        let neg = base.layout(-1, -1, RESERVE_MIB, 0, 128 << 30);
+        assert_eq!((neg.slots, neg.context), (0, 0));
+        assert_eq!(neg.plan(), Err("invalid slot, context or pass size"));
     }
 }

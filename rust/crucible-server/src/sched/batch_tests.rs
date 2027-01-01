@@ -15,7 +15,9 @@ use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::sync::{Arc, Mutex};
 
+mod draft_tally;
 mod fairness_model;
+mod paged_rotation;
 mod implicit_constraint_tests;
 mod split_sched_tests;
 mod state_order_tests;
@@ -562,9 +564,10 @@ fn qwen4_paged_prefix_admission_shares_long_prefixes_and_skips_short_headers() {
 fn pass_row_cap_for_arch_mirrors_qwen4_and_flashnext_engine_caps() {
     use super::batch::pass_row_cap_for_arch;
     for arch in ["qwen4_moe", "qwen4_dense"] {
-        for c in 1..=3 {
-            assert_eq!(pass_row_cap_for_arch(arch, "", c, 8), 8);
-        }
+        assert_eq!(pass_row_cap_for_arch(arch, "", 1, 8), 8);
+        assert_eq!(pass_row_cap_for_arch(arch, "", 2, 8), 8);
+        assert_eq!(pass_row_cap_for_arch(arch, "", 3, 8), 24);
+        assert_eq!(pass_row_cap_for_arch(arch, "", 3, 3), 8);
         for c in 4..=8 {
             assert_eq!(pass_row_cap_for_arch(arch, "", c, 8), c * 4);
         }
@@ -573,6 +576,10 @@ fn pass_row_cap_for_arch_mirrors_qwen4_and_flashnext_engine_caps() {
         }
         assert_eq!(pass_row_cap_for_arch(arch, "16", 8, 8), 16);
     }
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 1, 8), 8);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 2, 8), 16);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 3, 8), 16);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 3, 3), 8);
     assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 6, 8), 16);
     assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 8, 8), 32);
     assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 12, 16), 12);
@@ -2284,6 +2291,8 @@ fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
     s.batch.prefill_batch_op = true;
     open_scripted(&mut s, 1, 0);
     open_scripted(&mut s, 2, 0);
+    // The second request already emitted a token on its previous lease.
+    s.batch.active[&2].job.turn_set("t_prefill_end", Value::Float(1.0));
     s.link.push([
         token(1, 1, 5),
         token(2, 2, 6),
@@ -2300,7 +2309,7 @@ fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
         assert!(!entry.stepped);
         let turn = lock(&entry.job.turn).clone();
         assert_eq!(int_of(turn.get("chunk_count")), Some(1));
-        assert!(turn.get("t_prefill_end").is_some_and(|v| !v.is_null()));
+        assert_eq!(crate::pyval::as_f64(turn.get("t_prefill_end")), Some(if id == 1 { 3.0 } else { 1.0 }));
     }
     let logs = s.sink.bodies("crucible_prefill");
     assert_eq!(logs.len(), 2);
@@ -3089,6 +3098,8 @@ fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused
         generated_tokens: vec![99],
         paused_at: 1.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 10,
         original_request_id: 9,
         paused_generation: 9,
@@ -3135,6 +3146,8 @@ fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
         generated_tokens: vec![77],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 0,
         original_request_id: 7,
         paused_generation: 7,
@@ -3420,6 +3433,8 @@ fn test_phase2c_audit_regressions_c1_h2_m1_m4_l2() {
             generated_tokens: vec![80, 81],
             paused_at: 0.0,
             paused_count: 1,
+            turn: None,
+            tally: None,
             paused_epoch: 1,
             original_request_id: 4,
             paused_generation: 4,
@@ -4096,6 +4111,8 @@ fn routed_resume_names_its_pause() {
             generated_tokens: vec![80, 81],
             paused_at: 0.0,
             paused_count: 1,
+            turn: None,
+            tally: None,
             paused_epoch: 1,
             original_request_id: 4,
             paused_generation: 41,
@@ -4170,6 +4187,8 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         generated_tokens: vec![10],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
@@ -4199,6 +4218,8 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         generated_tokens: vec![10],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
@@ -4227,6 +4248,8 @@ fn paused_job_blocks_only_fitting_ready_slots() {
         generated_tokens: vec![10],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 1,
@@ -4257,6 +4280,8 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         generated_tokens: vec![10],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
@@ -4269,6 +4294,8 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         generated_tokens: vec![11],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 2,
@@ -4303,6 +4330,8 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         generated_tokens: vec![10],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 1,
         paused_generation: 1,
@@ -4315,6 +4344,8 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         generated_tokens: vec![11],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 2,
         paused_generation: 2,
@@ -4350,6 +4381,8 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         generated_tokens: vec![10],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 2, // == completion_epoch -> blocked
         original_request_id: 2,
         paused_generation: 1,
@@ -4362,6 +4395,8 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         generated_tokens: vec![11],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1, // < completion_epoch, but competes for 2048 (>= 1000)
         original_request_id: 3,
         paused_generation: 2,
@@ -4378,6 +4413,8 @@ fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
         generated_tokens: vec![12],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 4,
         paused_generation: 3,
@@ -4429,6 +4466,8 @@ fn fork_slot_allows_sibling_when_paused_job_cannot_use_slot() {
         generated_tokens: vec![50],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 1,
         original_request_id: 9,
         paused_generation: 1,
@@ -4539,6 +4578,26 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
     }
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(32))).is_ok());
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(33))).is_err());
+}
+
+#[test]
+fn nemochonk_ready_layout_must_match_the_checkpoint() {
+    for (nemochonk_flash, layers, hidden, valid) in
+        [(false, 72, 3072, true), (true, 92, 5632, true), (false, 92, 5632, false), (true, 72, 3072, false)]
+    {
+        let ready = v(&format!(
+            r#"{{"event":"ready","protocol":"batch-v1","context":128,"streams":1,"slot_contexts":[128],"prefill_rows":16,"max_spec":3,"model":{{"arch":"nemochonk","vocab":262144,"eos":2,"layers":{layers},"hidden":{hidden}}}}}"#
+        ));
+        let mut check = ReadyCheck {
+            streams: 1,
+            expected_contexts: vec![128],
+            requested_layout: (1, 128, 0),
+            nemochonk_flash,
+            ..Default::default()
+        };
+        let mut config = EngineConfig { context: 128, stop_ids: vec![2], ..Default::default() };
+        assert_eq!(check.validate(&mut config, &ready).is_ok(), valid, "{nemochonk_flash} {layers}");
+    }
 }
 
 #[test]

@@ -12,7 +12,9 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../exl3/exl3.h"
@@ -518,16 +520,30 @@ class DraftQuantHead {
       std::exit(2);
     }
     const int wpr = DraftQWords(kHidden, bits), ng = DraftQScales(kHidden, bits);
-    HIP_OK(hipMalloc(&words_, (size_t)cap_blocks_ * 128 * wpr * sizeof(uint32_t)));
-    HIP_OK(hipMalloc(&scales_, (size_t)cap_blocks_ * 128 * ng * sizeof(__half)));
-    HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
-    HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
-    HIP_OK(hipMalloc(&partial_, (size_t)kDraftQMaxRows * kDraftQBlocks * kDraftQSplits * 128 * sizeof(float)));
-    QuantizeAndUpload(head, blocks.data(), blocks_, 0);
+    try {
+      HIP_OK(hipMalloc(&words_, (size_t)cap_blocks_ * 128 * wpr * sizeof(uint32_t)));
+      HIP_OK(hipMalloc(&scales_, (size_t)cap_blocks_ * 128 * ng * sizeof(__half)));
+      HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
+      HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
+      HIP_OK(hipMalloc(&partial_, (size_t)kDraftQMaxRows * kDraftQBlocks * kDraftQSplits * 128 * sizeof(float)));
+      // This thread takes rows too. The helpers stay for AppendBlocks (between decode steps) until the head is full.
+      pool_ = std::make_unique<DraftQuantPool>(std::clamp((int)std::thread::hardware_concurrency(), 1, 16) - 1);
+      QuantizeAndUpload(head, blocks.data(), blocks_, 0);
+      stage_ = {};  // the buffers of a whole head: an append needs less
+      if (cap_blocks_ == blocks_) pool_.reset();
+    } catch (...) {
+      Release();
+      throw;
+    }
   }
-  ~DraftQuantHead() {
-    for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_, (void*)partial_})
-      if (p) HIP_OK_CLEANUP(hipFree(p));
+  ~DraftQuantHead() { Release(); }
+  void Release() noexcept {
+    pool_.reset();
+    if (uint32_t* p = std::exchange(words_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (__half* p = std::exchange(scales_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(maxima_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(chosen_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(partial_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
   }
   DraftQuantHead(const DraftQuantHead&) = delete;
   DraftQuantHead& operator=(const DraftQuantHead&) = delete;
@@ -539,6 +555,7 @@ class DraftQuantHead {
     QuantizeAndUpload(head, new_blocks, added, blocks_);
     blocks_ += added;
     V_ = blocks_ * 128;
+    if (cap_blocks_ == blocks_) pool_.reset(), stage_ = {};
     return true;
   }
 
@@ -594,67 +611,30 @@ class DraftQuantHead {
   template <typename Linear>
   void QuantizeAndUpload(const Linear& head, const int* block_ids, int nblocks, int dst_block0) {
     const int wpr = DraftQWords(kHidden, bits_), ng = DraftQScales(kHidden, bits_);
-    const size_t n_rows = (size_t)nblocks * 128;
-    std::vector<uint32_t> words(n_rows * wpr);
-    std::vector<_Float16> scales(n_rows * ng);
-    constexpr int kChunk = 32;  // blocks per decode pass: 21 MB of fp16 rows
-    const int alloc_chunk = std::min(kChunk, nblocks);
-    __half* dense;
-    int* ids;
-    HIP_OK(hipMalloc(&dense, (size_t)alloc_chunk * 128 * kHidden * sizeof(__half)));
-    HIP_OK(hipMalloc(&ids, (size_t)alloc_chunk * sizeof(int)));
-    std::vector<_Float16> host((size_t)alloc_chunk * 128 * kHidden);
-    const int threads = std::clamp((int)std::thread::hardware_concurrency(), 1, 16);
-    for (int c0 = 0; c0 < nblocks; c0 += alloc_chunk) {
-      const int count = std::min(alloc_chunk, nblocks - c0);
-      HIP_OK(hipMemcpy(ids, block_ids + c0, (size_t)count * sizeof(int), hipMemcpyHostToDevice));
-      LaunchExl3DenseRows(K_, count, head.tiles, head.svh, ids, kHidden, head.O, head.front_s, dense);
-      HIP_OK(hipGetLastError());
-      HIP_OK(hipMemcpy(host.data(), dense, (size_t)count * 128 * kHidden * sizeof(__half), hipMemcpyDeviceToHost));
-      const int rows = count * 128;
-      std::vector<std::thread> pool;
-      for (int t = 0; t < threads; ++t)
-        pool.emplace_back([&, t] {
-          std::vector<float> w(kHidden);
-          for (int i = t; i < rows; i += threads) {
-            for (int e = 0; e < kHidden; ++e) w[e] = float(host[(size_t)i * kHidden + e]);
-            const size_t row = (size_t)c0 * 128 + i;
-            DraftQuantRow(w.data(), kHidden, bits_, words.data() + row * wpr, scales.data() + row * ng);
-          }
-        });
-      for (auto& thread : pool) thread.join();
-    }
-    HIP_OK(hipFree(dense));
-    HIP_OK(hipFree(ids));
-    const size_t dst_row = (size_t)dst_block0 * 128;
-    if (wmma_q2_) {
-      // Reorder into coalesced 512 B WMMA tile-pairs: [tile][gp][lane 0..15=g0, 16..31=g1].
-      const int L = DraftQLoads(kHidden, 2);
-      const int LP = L / 2;
-      const size_t n_tiles = n_rows / 16;
-      std::vector<uint32_t> wt(n_rows * wpr);
-      std::vector<_Float16> st(n_rows * ng);
-      for (size_t tile = 0; tile < n_tiles; ++tile) {
-        for (int gp = 0; gp < LP; ++gp) {
-          for (int r16 = 0; r16 < 16; ++r16) {
-            const size_t src_row = tile * 16 + r16;
-            const size_t dst_g0 = (tile * LP + gp) * 32 + r16;
-            const size_t dst_g1 = dst_g0 + 16;
-            for (int k = 0; k < 4; ++k) {
-              wt[dst_g0 * 4 + k] = words[(src_row * L + gp * 2 + 0) * 4 + k];
-              wt[dst_g1 * 4 + k] = words[(src_row * L + gp * 2 + 1) * 4 + k];
-            }
-            st[dst_g0] = scales[src_row * L + gp * 2 + 0];
-            st[dst_g1] = scales[src_row * L + gp * 2 + 1];
-          }
-        }
+    const int alloc_chunk = std::min(DraftQuantStage::kChunk, nblocks);
+    struct TempBufs {
+      __half* dense = nullptr;
+      int* ids = nullptr;
+      ~TempBufs() {
+        if (ids) HIP_OK_CLEANUP(hipFree(ids));
+        if (dense) HIP_OK_CLEANUP(hipFree(dense));
       }
-      HIP_OK(hipMemcpy(words_ + dst_row * wpr, wt.data(), wt.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
-      HIP_OK(hipMemcpy(scales_ + dst_row * ng, st.data(), st.size() * sizeof(_Float16), hipMemcpyHostToDevice));
-    } else {
-      HIP_OK(hipMemcpy(words_ + dst_row * wpr, words.data(), words.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
-      HIP_OK(hipMemcpy(scales_ + dst_row * ng, scales.data(), scales.size() * sizeof(_Float16), hipMemcpyHostToDevice));
-    }
+    } tmp;
+    HIP_OK(hipMalloc(&tmp.dense, (size_t)alloc_chunk * 128 * kHidden * sizeof(__half)));
+    HIP_OK(hipMalloc(&tmp.ids, (size_t)alloc_chunk * sizeof(int)));
+    const auto read = [&](int first, int count, _Float16* rows) {
+      HIP_OK(hipMemcpy(tmp.ids, block_ids + first, (size_t)count * sizeof(int), hipMemcpyHostToDevice));
+      LaunchExl3DenseRows(K_, count, head.tiles, head.svh, tmp.ids, kHidden, head.O, head.front_s, tmp.dense);
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipMemcpy(rows, tmp.dense, (size_t)count * 128 * kHidden * sizeof(__half), hipMemcpyDeviceToHost));
+    };
+    // The caller counts the new blocks only after the last chunk, so no pass reads a part of them.
+    const auto write = [&](size_t row0, size_t rows, const uint32_t* words, const _Float16* scales) {
+      const size_t dst_row = (size_t)dst_block0 * 128 + row0;
+      HIP_OK(hipMemcpy(words_ + dst_row * wpr, words, rows * wpr * sizeof(uint32_t), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(scales_ + dst_row * ng, scales, rows * ng * sizeof(_Float16), hipMemcpyHostToDevice));
+    };
+    stage_.Run(*pool_, nblocks, bits_, wmma_q2_, read, write);
   }
 
   template <int BITS>
@@ -701,6 +681,8 @@ class DraftQuantHead {
   float* maxima_ = nullptr;
   int* chosen_ = nullptr;
   float* partial_ = nullptr;
+  std::unique_ptr<DraftQuantPool> pool_;  // null when the head cannot grow
+  DraftQuantStage stage_;
 };
 
 }  // namespace crucible

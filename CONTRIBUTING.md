@@ -1,13 +1,19 @@
 # Contributing
 
-Crucible is an inference engine for Qwen3.8-Flash-Next (exact speculative and batched decode) and Qwen4-35B-A3B on AMD Strix Halo (gfx1151); see [Qwen4 batch exactness](docs/QWEN4.md#batch-exactness).
-Read [the architecture](docs/ARCHITECTURE.md) and [the build guide](docs/BUILD.md) first.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`).
+It ships eight bundled families: DeepSeek V4.1, Flash Next, GLM 5.3, Hy4.1-flash, Inkling 2, Muse-Glimmer, NemoChonk, and Qwen 4.
+See [Qwen4 batch exactness](docs/QWEN4.md#batch-exactness) for Qwen 4 batch rules.
+Start with [README.md](README.md), [the documentation index](docs/README.md), [the architecture](docs/ARCHITECTURE.md), and [the build guide](docs/BUILD.md).
 
-## License
+## License, attribution, and clean-room rules
 
 The engine uses the Apache-2.0 license (see `LICENSE` and `NOTICE`).
 A contribution enters under the same license.
 Do not copy third-party code without its license and its required notices.
+Do not copy code, coined design names, design documents, or parameter sets from copyleft (`AGPL`, `GPL`) or proprietary repositories into Crucible.
+When a change uses an algorithm, kernel technique, or compatibility rule informed by a permissive open-source project (`MIT`, `Apache-2.0`, `BSD`, `HPND`, `CC0-1.0`), verify its SPDX license and credit the upstream repository, license, and PR or document URL in the pull request description and [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) (plus `NOTICE` when required).
+When a rival benchmark requires a local patch to an external binary, check upstream open pull requests first, publish the exact diff under `tools/rival/patches/`, and credit the upstream author and pull request.
+Do not put internal tracker IDs in public code comments.
 Do not include model weights, personal prompts, credentials or private machine details.
 
 ## Before a change
@@ -42,10 +48,10 @@ A skipped test is not a pass. Do not report it as a pass.
 
 A change must not change the output of a request, unless the change is a declared numerics change.
 
-- Speculation, batches, caches and the load of other sessions must not change the token IDs.
+- Speculation, batches, and the load of other sessions must not change the token IDs. Session replay with a conversation cache is the declared exception ([SESSION_REPLAY.md](docs/SESSION_REPLAY.md)).
 - Run the gates of `tools/gates.py` for an engine change, against a named baseline binary
   that is not the candidate.
-- Run both checkpoint packs when a numerical behavior changes.
+- Run the relevant checkpoint packs and qualification checks for every affected model family when numerical behavior changes (see [QUALIFICATION.md](docs/QUALIFICATION.md)).
 - A lossy numerics change must be behind a `kNumerics` switch. `CRUCIBLE_EXACT=1` must turn it off.
   It needs the approval of a maintainer.
 
@@ -67,7 +73,7 @@ Include these items:
 - The test commands, the results, the skips and the known risks.
 - The gate results for an engine change.
 - The before and after measurements for a performance change.
-- The third-party sources and notices, if there are any.
+- The third-party sources, verified licenses, and `docs/THIRD_PARTY.md` / `NOTICE` updates for any externally informed technique.
 
 Use commit subjects such as `fix: validate context bounds` or `perf: share expert weight reads`.
 

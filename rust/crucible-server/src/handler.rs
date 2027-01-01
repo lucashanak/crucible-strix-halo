@@ -7,15 +7,16 @@ use crate::metrics;
 use crate::pyval::{ints, monotonic};
 use crate::request::Request;
 use crate::response::{CompletionResponse, KEPT_REASONING, KEPT_TOOL_CALL};
-use crate::sched::engine_wait::deadline;
 use crate::service::Service;
 use crate::structured::implicit::requested;
 use crate::traits::JobRef;
 use crate::wire::{Adapter, Wire};
 use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
+mod breakpoints;
 mod choices;
 mod pro;
 mod query;
@@ -25,15 +26,18 @@ mod retry;
 #[cfg(test)]
 mod tests;
 mod tool_loop;
+mod waiting;
 
 pub use query::{identity_full_digest, trace_since};
 pub(crate) use requests::logged_path;
 pub use requests::{REQUESTS_PATH, REQUEST_CANCEL_PATH};
 pub use retry::RETRY_ROOM_FLOOR;
+pub use waiting::{next_event, Progress};
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
-pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+pub const DRAIN_LIMIT_BYTES: u64 = 64 * 1024;
+pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
 pub const LOGGED_PATHS: [&str; 16] = [
@@ -115,7 +119,7 @@ pub fn error_body(error: &ApiError) -> Value {
 pub fn declared_length(headers: Option<&Headers>) -> Option<u64> {
     let headers = headers?;
     let lengths = headers.get_all("Content-Length");
-    if headers.get("Transfer-Encoding").is_some_and(|v| !v.is_empty()) || lengths.len() != 1 {
+    if !headers.get_all("Transfer-Encoding").is_empty() || lengths.len() != 1 {
         return None;
     }
     let l = lengths[0];
@@ -170,65 +174,21 @@ pub fn adapter_for(route: &str) -> Option<Arc<dyn Adapter>> {
     }
 }
 
-/// Service.next_event (a static method in Python): the job's next event. idle() runs between polls while none comes;
-/// it may fail to end the wait. `disk_progress_at` moves the deadline while a silent engine reads the disk.
-pub fn next_event(
-    job: &dyn crate::traits::Job,
-    timeout: f64,
-    idle: Option<&mut dyn FnMut() -> Res<()>>,
-    disk_progress_at: &dyn Fn() -> f64,
-) -> Res<Dict> {
-    let event = match idle {
-        None => job.next_event(timeout)?,
-        Some(idle) => {
-            let start = monotonic();
-            loop {
-                let remaining = deadline(start, timeout, disk_progress_at()) - monotonic();
-                if remaining <= 0.0 {
-                    break None;
-                }
-                match job.next_event(crate::tunables::get().poll_seconds.min(remaining))? {
-                    Some(e) => break Some(e),
-                    None => idle()?,
-                }
-            }
-        }
-    };
-    let Some(event) = event else {
-        return Err(ApiError::status("The queued request timed out. Try again later.", 503).into());
-    };
-    let Value::Dict(event) = event else {
-        return Err(Fail::unexpected("AttributeError", "http.py:next_event"));
-    };
-    if event.get("event").and_then(Value::as_str) == Some("error") {
-        let message = match event.get("error") {
-            Some(Value::Str(s)) => s.clone(),
-            Some(other) => crate::api::py_str(other),
-            None => "The engine request failed.".into(),
-        };
-        // event.get("status") == 400: an int, a float or a big int of that value.
-        let status = if event.get("status").and_then(|v| crate::pyval::as_f64(Some(v))) == Some(400.0)
-            && !matches!(event.get("status"), Some(Value::Bool(_)))
-        {
-            400
-        } else {
-            503
-        };
-        return Err(ApiError::status(message, status).into());
-    }
-    Ok(event)
-}
-
 pub struct Handler<'s> {
     pub service: &'s Service,
+    /// Declared before `wire` so `Tracked::drop` cancels jobs while `wire.jobs` still owns strong `JobRef`s.
+    tracked: requests::Tracked<'s>,
     pub wire: Wire,
     pub req: Incoming,
     pub output: Option<CompletionResponse>,
     pub adapter: Option<Arc<dyn Adapter>>,
     pub body_read: bool,
+    body_consumed: usize,
     pub api_body: Value,
     /// The unkeyed pool: the key check passed (Handler.authorize calls unkeyed.keyed).
     pub on_keyed: Option<Box<dyn FnMut() + 's>>,
+    /// The server cut the connection before its route: no route, no reply and no error line.
+    cut: bool,
     /// The read deadline: the head and body are in (Handler.request_read).
     pub on_read: Option<Box<dyn FnMut() + 's>>,
     /// The last check of the client while events come.
@@ -237,7 +197,6 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
-    tracked: requests::Tracked<'s>,
     pro_ready: Option<crate::pro::recipe::Ready>,
     pro_worker: bool,
     /// The thoughts that the server closed.
@@ -259,18 +218,20 @@ impl<'s> Handler<'s> {
     pub fn new(service: &'s Service, wire: Wire, req: Incoming) -> Handler<'s> {
         let handler = Handler {
             service,
+            tracked: Default::default(),
             wire,
             req,
             output: None,
             adapter: None,
             body_read: false,
+            body_consumed: 0,
             api_body: Value::Null,
             on_keyed: None,
+            cut: false,
             on_read: None,
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
-            tracked: Default::default(),
             pro_ready: None,
             pro_worker: false,
             closed_thoughts: 0,
@@ -290,8 +251,17 @@ impl<'s> Handler<'s> {
         self.wire.jobs.push(job);
     }
 
-    fn headers(&self) -> Headers {
-        self.req.headers.clone().unwrap_or_default()
+    /// Submit the rest of a reply. It can be a remote prefill again.
+    fn resubmit(&mut self, ids: &[i64], request: &Request, options: &Dict) -> Res<()> {
+        let service = self.service;
+        let job = service.backend.submit_checked(ids, request, options, &mut self.gone_in_submit())?;
+        self.push_job(job);
+        Ok(())
+    }
+
+    fn headers(&self) -> &Headers {
+        static EMPTY: Headers = Headers { items: Vec::new() };
+        self.req.headers.as_ref().unwrap_or(&EMPTY)
     }
 
     /// Handler.client_request_id
@@ -389,10 +359,27 @@ impl<'s> Handler<'s> {
 
     fn authorize(&mut self) -> Result<(), ApiError> {
         if let Some(gate) = &self.service.api_key {
-            gate.check(&self.headers())?;
+            gate.check(self.headers())?;
             if let Some(f) = self.on_keyed.as_mut() {
                 f();
             }
+        }
+        // The listener can have cut this connection to make room.
+        self.refuse_cut()
+    }
+
+    /// The whole request of a cut connection can be in the buffer. Run no route for it, so that its slot is free at once.
+    fn refuse_cut(&mut self) -> Result<(), ApiError> {
+        self.cut = self.wire.conn.cut();
+        if self.cut {
+            return Err(ApiError::status("The connection closed before its request started.", 408));
+        }
+        Ok(())
+    }
+
+    fn reject_transfer_encoding(&self) -> Result<(), ApiError> {
+        if !self.headers().get_all("Transfer-Encoding").is_empty() {
+            return Err(ApiError::new("Use Content-Length. Chunked request bodies are not supported."));
         }
         Ok(())
     }
@@ -413,6 +400,10 @@ impl<'s> Handler<'s> {
     }
 
     fn send_api_error(&mut self, error: ApiError, started: bool) {
+        if self.cut {
+            self.wire.close_connection = true;
+            return;
+        }
         let request_id = self.wire.request_id();
         let crid = self.wire.client_request_id.clone();
         if error.status < 500 {
@@ -428,17 +419,19 @@ impl<'s> Handler<'s> {
         }
         let result = if started {
             self.stream_error(&error)
-        } else {
+        } else if !self.wire.response_started {
             let body = self.error_body(&error);
             let mut headers = error.headers;
             if error.status == 429 && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("retry-after")) {
                 headers.push(("Retry-After".into(), "1".into()));
             }
             let r = self.wire.send_json(error.status, &body, &headers);
-            if r.is_ok() {
+            if r.is_ok() && !matches!(error.status, 401 | 403) {
                 self.discard_sent_body();
             }
             r
+        } else {
+            Ok(())
         };
         // Error output has the same disconnect semantics as successful output.
         let _ = result;
@@ -461,9 +454,12 @@ impl<'s> Handler<'s> {
         self.local_host()?;
         let full = self.req.path.clone();
         let (path, query) = full.split_once('?').unwrap_or((full.as_str(), ""));
-        if path != "/health" {
+        if path == "/health" {
+            self.refuse_cut()?; // This route needs no key.
+        } else {
             self.authorize()?;
         }
+        self.reject_transfer_encoding()?;
         let service = self.service;
         if path == "/v1/crucible/trace" {
             let since = trace_since(query)?;
@@ -560,31 +556,26 @@ impl<'s> Handler<'s> {
         }
     }
 
-    /// SH-2: read the rest of a refused body before the close.
+    /// SH-2: read the rest of a refused body before the close, bounded by size and time.
     fn discard_body(&mut self) {
         if self.body_read {
             return;
         }
         self.body_read = true;
-        let Some(mut length) = declared_length(self.req.headers.as_ref()) else { return };
+        let Some(length) = declared_length(self.req.headers.as_ref()) else { return };
         if length > DRAIN_LIMIT_BYTES {
             return;
         }
-        while length > 0 {
-            match self.wire.conn.read_body(length.min(1 << 16) as usize) {
-                Ok(chunk) if !chunk.is_empty() => length -= chunk.len() as u64,
-                _ => return,
-            }
-        }
+        // A refusal during growth leaves only the unread suffix, not another full body.
+        let remaining = (length as usize).saturating_sub(self.body_consumed);
+        self.wire.conn.drain_body(remaining, DRAIN_TIMEOUT);
     }
 
     fn read_body(&mut self) -> Res<Value> {
         self.local_host()?;
         self.authorize()?;
+        self.reject_transfer_encoding()?;
         let headers = self.headers();
-        if headers.get("Transfer-Encoding").is_some_and(|v| !v.is_empty()) {
-            return Err(ApiError::new("Use Content-Length. Chunked request bodies are not supported.").into());
-        }
         let lengths = headers.get_all("Content-Length");
         if lengths.len() != 1 || !lengths[0].is_ascii() || !crate::api::py_isdecimal(lengths[0]) {
             return Err(ApiError::status("A valid ASCII Content-Length is required.", 411).into());
@@ -603,67 +594,31 @@ impl<'s> Handler<'s> {
         if headers.content_type() != "application/json" {
             return Err(ApiError::status("Use Content-Type: application/json.", 415).into());
         }
-        let raw = self.wire.conn.read_body(length as usize)?;
+        let mut permit = self.service.reserve_body_bytes(0)?;
+        let raw = match self.wire.conn.read_body_budgeted(length as usize, &mut permit, &mut self.body_consumed) {
+            Ok(raw) => raw,
+            Err(error) => {
+                // The budget can fill after part of the body. Never reuse a partially consumed stream.
+                self.wire.close_connection = true;
+                return Err(error);
+            }
+        };
         self.body_read = true;
         self.request_read();
+        // The read deadline can have cut this connection after the key check. Now it has no deadline.
+        self.refuse_cut()?;
         if raw.len() as u64 != length {
             return Err(ApiError::new("The request body is incomplete.").into());
         }
         crate::api::parse_body(&raw).map_err(Fail::Api)
     }
 
-    fn idle(&mut self) -> Res<()> {
-        self.tracked.check()?;
-        if self.wire.conn.client_gone() {
-            return Err(Fail::Gone("ConnectionResetError"));
-        }
-        self.keepalive(crate::tunables::get().keepalive_seconds)
-    }
-
-    /// idle() runs only when no event comes. Tokens can come faster than its poll, so read the client here too.
-    fn check_client(&mut self) -> Res<()> {
-        self.tracked.check()?;
-        let now = monotonic();
-        if now - self.client_checked < crate::tunables::get().poll_seconds {
-            return Ok(());
-        }
-        self.client_checked = now;
-        if self.wire.conn.client_gone() {
-            return Err(Fail::Gone("ConnectionResetError"));
-        }
-        Ok(())
-    }
-
-    fn keepalive(&mut self, interval: f64) -> Res<()> {
-        // The choices of one reply share a wire. Their request keeps it alive.
-        if self.output.as_ref().is_some_and(|o| o.headers_sent && !o.is_choice())
-            && monotonic() - self.wire.last_write >= interval {
-            self.wire.write(b": keepalive\n\n")?;
-            self.wire.last_write = monotonic();
-        }
-        Ok(())
-    }
-
-    /// Service.next_event with idle polls.
-    fn wait_event(&mut self, job: &JobRef, first: bool) -> Res<Dict> {
-        let t = crate::tunables::get();
-        let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
-        // The first event already has an hour. A later one shares the engine with a prompt that waits for the disk.
-        let backend = &self.service.backend;
-        let disk_progress_at = || if first { 0.0 } else { backend.disk_progress_at() };
-        let mut idle = || self.idle();
-        let event = next_event(job.as_ref(), timeout, Some(&mut idle), &disk_progress_at)?;
-        self.check_client()?;
-        // A busy queue can still leave the wire silent while the tool parser buffers arguments.
-        self.keepalive(t.keepalive_seconds)?;
-        Ok(event)
-    }
-
     fn count_tokens(&mut self) -> Res<()> {
         let body = self.read_body()?;
         let chat = crate::anthropic::chat_body(&body)?;
         let request = self.chat_request(chat, Some(crate::anthropic::FORMAT_FIELD), crate::anthropic::RENDER_STRICT)?;
-        let (ids, _) = self.service.prompt_ids(&request)?;
+        let (_, ids, _) = self.service.plan(&request)?;
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(dict! {"input_tokens" => ids.len()}), &[])
     }
 
@@ -699,6 +654,7 @@ impl<'s> Handler<'s> {
                 .adapter
                 .is_none()
                 .then(|| crate::api::ChoiceLimit { streams: s.backend.choice_slots() }),
+            max_stop_sequences: self.adapter.as_ref().map_or(crate::stop::MAX_SEQUENCES, |a| a.max_stop_sequences()),
         })
     }
 
@@ -725,6 +681,7 @@ impl<'s> Handler<'s> {
         reply.insert("schema_version".into(), Value::Int(1));
         reply.insert("supported".into(), Value::Bool(supported));
         reply.insert("model".into(), Value::str(&self.service.opt.model));
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(reply), &[])
     }
 
@@ -762,6 +719,11 @@ impl<'s> Handler<'s> {
             if !matches!(content, Value::Str(_) | Value::List(_)) {
                 return Err(ApiError::param("content must be text or a list of token IDs.", "content").into());
             }
+            // Raw tokenization has no context check and also returns all IDs as JSON.
+            const MAX_TOKENIZE_BYTES: usize = 1 << 20;
+            if matches!(content, Value::Str(text) if text.len() > MAX_TOKENIZE_BYTES) {
+                return Err(ApiError::status("Send at most 1 MiB of text in content.", 413).into());
+            }
             let mut body = dict! {"prompt" => content.clone()};
             if let Some(m) = d.get("model") {
                 body.insert("model".into(), m.clone());
@@ -782,6 +744,7 @@ impl<'s> Handler<'s> {
         } else {
             return Err(ApiError::param("Send content (text or token IDs) or messages.", "content").into());
         }
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(dict! {"tokens" => ints(&ids)}), &[])
     }
 
@@ -795,6 +758,7 @@ impl<'s> Handler<'s> {
         let request = self.chat_request(body, None, true)?;
         let (request, _, _) = self.service.plan(&request)?;
         let text = self.service.prompt_text(&request)?;
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(dict! {"prompt" => text}), &[])
     }
 
@@ -802,15 +766,15 @@ impl<'s> Handler<'s> {
         self.wire.jobs.clear();
         self.output = None;
         self.body_read = false;
+        self.body_consumed = 0;
         self.choice_tokens = 0;
         self.wire.last_write = monotonic();
         let address = self.wire.conn.client_address();
         let route = self.req.path.split('?').next().unwrap_or("").to_string();
         self.adapter = adapter_for(&route);
-        let mut admitted = false;
         let mut started = false;
         let mut finished: Option<(Request, Vec<i64>)> = None;
-        let result = self.post_body(&address, &route, &mut admitted, &mut started, &mut finished);
+        let result = self.post_body(&address, &route, &mut started, &mut finished);
         let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
         let cancelled = result.is_err() && self.tracked.settle().is_err();
         let outcome = match result {
@@ -835,10 +799,8 @@ impl<'s> Handler<'s> {
         for job in &self.wire.jobs {
             job.cancel();
         }
-        self.tracked = Default::default();
-        if admitted {
-            self.service.release_client(&address);
-        }
+        self.tracked.finish();
+        self.api_body = Value::Null;
         if let Some((request, prompt_ids)) = finished {
             self.capture(&request, &prompt_ids);
         }
@@ -860,29 +822,49 @@ impl<'s> Handler<'s> {
 
     fn capture_turn(&self, request: &Request, prompt_ids: &[i64]) {
         let service = self.service;
-        if service.capture.is_none() {
-            return;
-        }
+        let Some(capture) = &service.capture else { return };
         let output_ids = self.output.as_ref().map(|o| o.ids.as_slice()).unwrap_or_default();
         let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
-        service.capture_turn(tools, thinking, prompt_ids, output_ids);
+        let kept_end = self.output.as_ref().is_some_and(|o| o.end_of_turn_kept.iter().any(|&n| n > 0));
+        let meta = crate::draft_capture::TurnMetadata {
+            finish_reason: self.output.as_ref().map_or(0, |o| o.capture_finish),
+            flags: u16::from(request.stream)
+                | (u16::from(request.spec > 0) << 1)
+                | (u16::from(!request.images.is_empty()) << 2)
+                | (u16::from(self.forced_tokens > 0 || kept_end) << 3),
+            session: self.wire.jobs.first().map_or(0, |job| job.capture_session()),
+        };
+        service.capture_trace(capture.as_ref(), tools, thinking, prompt_ids, output_ids, meta);
+        if !capture.has_stats() {
+            return;
+        }
         let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
         service.capture_draft(tools, thinking, &turns);
+    }
+
+    /// Drop heavy input payloads from `api_body` once chat conversion and prompt_request finish, keeping only small
+    /// response-echo and sink settings while the request waits in the queue or runs pro synthesis.
+    fn trim_api_body(&mut self) {
+        if let Value::Dict(d) = &mut self.api_body {
+            d.shift_remove("input");
+            d.shift_remove("messages");
+            d.shift_remove("system");
+        }
     }
 
     fn post_body(
         &mut self,
         address: &Option<String>,
         route: &str,
-        admitted: &mut bool,
         started: &mut bool,
         finished: &mut Option<(Request, Vec<i64>)>,
     ) -> Res<()> {
         let service = self.service;
-        if service.api_key.is_some() {
-            self.local_host()?;
-            self.authorize()?;
-        }
+        self.local_host()?;
+        self.authorize()?;
+        self.reject_transfer_encoding()?;
+        let permit = service.admit_client(address)?;
+        self.tracked.set_permit(permit);
         match route {
             COUNT_TOKENS_PATH => return self.count_tokens(),
             "/tokenize" | "/v1/tokenize" => return self.tokenize(),
@@ -926,7 +908,8 @@ impl<'s> Handler<'s> {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
         let pro = self.pro_recipe(&request, &body, &options)?;
-        *admitted = service.admit_client(address)?;
+        drop(body);
+        self.trim_api_body();
         self.track(route, &request);
         if let Some(recipe) = pro {
             return self.serve_pro(&request, recipe, adapted);
@@ -965,20 +948,15 @@ impl<'s> Handler<'s> {
                 }
             }
         }
-        if !request.cache_breakpoints.is_empty()
-            && request.cache_control != "bypass"
-            && service.tokenizer.has("cache_breakpoint_tokens")
-        {
-            let bps = service.tokenizer.cache_breakpoint_tokens(&request, &prompt_ids)?;
-            if !bps.is_empty() {
-                options.insert("cache_breakpoints".into(), ints(&bps));
-            }
-        }
+        let cache_breakpoint_s = breakpoints::resolve(service, &request, &prompt_ids, &mut options)?;
         if service.opt.extend_tool_tails && crate::tool_tail::running(service.tail_extensions.as_ref(), &prompt_ids)? {
             let tails = service.tail_extensions.clone();
             crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
         }
         let mut first_options = options.clone();
+        if let Some(seconds) = cache_breakpoint_s {
+            first_options.insert("cache_breakpoint_s".into(), Value::Float(seconds));
+        }
         self.tracked.start(&mut first_options)?;
         if let Some(c) = &cap {
             first_options.insert("think_cap".into(), Value::Int(c.tokens));
@@ -987,14 +965,18 @@ impl<'s> Handler<'s> {
             let shared = choices::Shared { prompt_ids: &prompt_ids, options: &options, cap: &cap };
             return self.serve_choices(&request, &first_options, shared, adapted, started);
         }
-        let job = service
-            .backend
-            .submit_checked(&prompt_ids, &request, &first_options, &mut || self.caller_gone())?;
-        self.push_job(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
-        let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
+        self.api_body = Value::Null;
+        let mut output = CompletionResponse::before_submit(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
         self.output = Some(output);
+        self.wire.last_write = monotonic();
+        let job =
+            service.backend.submit_checked(&prompt_ids, &request, &first_options, &mut self.gone_in_submit())?;
+        self.push_job(job);
+        self.with_output(|o, _, s| o.start_text(s))?;
+        // Entry::add cancels a late job. Check again after output setup, before the stream can start.
+        self.tracked.check()?;
         if requested(&request).is_none() {
             let mut output = self.output.take().unwrap();
             let r = output.headers(&mut self.wire);
@@ -1002,7 +984,6 @@ impl<'s> Handler<'s> {
             r?;
         }
         *started = request.stream && self.output.as_ref().unwrap().headers_sent;
-        self.wire.last_write = monotonic();
         let job = self.wire.jobs.last().unwrap().clone();
         let first = self.wait_event(&job, true)?;
         self.complete(&request, &prompt_ids, first, &options, cap)?;
@@ -1100,15 +1081,17 @@ impl<'s> Handler<'s> {
             }
             // The model ended its turn. A close after its stop token would start a second answer.
             let mut closed_now = false;
-            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
+            if let Some(c) = cap.as_ref().filter(|_| !is_stop && self.can_close_thought(request)) {
                 let n = self.out().ids.len() as i64;
                 // A thought that opens after the cap is above it at once.
                 if now_thinking && n >= c.tokens {
                     closed_now = true;
                     let c = ThinkCap { tokens: n, by: c.by };
                     match self.close_thinking(request, prompt_ids, &c, options)? {
-                        None => return self.end_early("length", cap.as_ref(), loop_guard_armed, prompt_ids),
-                        Some(prompt) => {
+                        ControlFlow::Break(reason) => {
+                            return self.end_early(reason, cap.as_ref(), loop_guard_armed, prompt_ids)
+                        }
+                        ControlFlow::Continue(prompt) => {
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
                             first_id = self.out().ids.len();
@@ -1117,7 +1100,7 @@ impl<'s> Handler<'s> {
                 }
             }
             // Stage 2 safety net: active only while thinking is open; never intervenes outside thinking.
-            if !closed_now && !is_stop && was_thinking && now_thinking {
+            if !closed_now && !is_stop && was_thinking && now_thinking && self.can_close_thought(request) {
                 if let Some(trigger) = loop_guard.as_mut().and_then(|g| g.observe(token)) {
                     let n = self.out().ids.len() as i64;
                     let request_id = self.wire.request_id();
@@ -1135,8 +1118,10 @@ impl<'s> Handler<'s> {
                     let mut close_opts = options.clone();
                     close_opts.insert("log_turn".into(), Value::Bool(false));
                     match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
-                        None => return self.end_early("length", cap.as_ref(), loop_guard_armed, prompt_ids),
-                        Some(prompt) => {
+                        ControlFlow::Break(reason) => {
+                            return self.end_early(reason, cap.as_ref(), loop_guard_armed, prompt_ids)
+                        }
+                        ControlFlow::Continue(prompt) => {
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
                             first_id = self.out().ids.len();
@@ -1196,12 +1181,7 @@ impl<'s> Handler<'s> {
         let mut opts = options.clone();
         opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
-        let next = self.service.backend.submit(
-            &continuation,
-            &continuation_request(request, room, prompt_ids, Some(false)),
-            &opts,
-        )?;
-        self.push_job(next);
+        self.resubmit(&continuation, &continuation_request(request, room, prompt_ids, Some(false)), &opts)?;
         Ok(Some(continuation))
     }
 
@@ -1292,8 +1272,7 @@ impl<'s> Handler<'s> {
         }
         constraint_start(request, prompt_ids, &mut opts);
         let ids = concat(prompt_ids, &self.out().ids);
-        let next = service.backend.submit(&ids, &follow, &opts)?;
-        self.push_job(next);
+        self.resubmit(&ids, &follow, &opts)?;
         Ok(Some(Outcome::Continued))
     }
 
@@ -1358,19 +1337,23 @@ impl<'s> Handler<'s> {
         service.emit(&line);
     }
 
+    fn can_close_thought(&self, request: &Request) -> bool {
+        !request.ignore_eos || self.closed_thoughts < MAX_CLOSED_THOUGHTS
+    }
+
     fn close_thinking(
         &mut self,
         request: &Request,
         prompt_ids: &[i64],
         cap: &ThinkCap,
         options: &Dict,
-    ) -> Res<Option<Vec<i64>>> {
+    ) -> Res<ControlFlow<&'static str, Vec<i64>>> {
         let service = self.service;
         let first = self.wire.jobs.last().unwrap().clone();
         if self.closed_thoughts == MAX_CLOSED_THOUGHTS {
             // Another close would start another job for a model that only thinks. End as at max_tokens.
             first.cancel();
-            return Ok(None);
+            return Ok(ControlFlow::Break("length"));
         }
         self.closed_thoughts += 1;
         let close = service.tokenizer.think_close_ids()?;
@@ -1381,13 +1364,15 @@ impl<'s> Handler<'s> {
             _ => None,
         };
         let close = shortest_close(close, keep, end_id);
-        let written: Vec<i64> = close.iter().take(keep).copied().collect();
-        for token in &written {
-            let t = *token;
-            self.with_output(|o, w, s| o.token(w, s, t, Value::Null))?;
+        for &token in close.iter().take(keep) {
+            self.with_output(|o, w, s| o.token(w, s, token, Value::Null))?;
+            self.forced_tokens += 1;
+            // Text after the end marker can match a client stop before the last forced token.
+            if self.out().stopped() {
+                break;
+            }
         }
-        self.forced_tokens += written.len();
-        if written.len() == close.len() {
+        if close.len() <= keep {
             self.output.as_mut().unwrap().closed = Some(cap.clone());
         }
         let n = self.out().ids.len() as i64;
@@ -1395,9 +1380,9 @@ impl<'s> Handler<'s> {
         if first.turn().as_dict().is_some() {
             first.set_turn("closed_count", Value::Int(n));
         }
-        if room < 1 {
+        if self.out().stopped() || room < 1 {
             first.cancel();
-            return Ok(None);
+            return Ok(ControlFlow::Break(if self.out().stopped() { "stop" } else { "length" }));
         }
         let mut continuation = concat(prompt_ids, &self.out().ids);
         // A pro worker keeps the private cue in the held prefix but not in the visible thought.
@@ -1416,13 +1401,14 @@ impl<'s> Handler<'s> {
         opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
         let next = if service.backend.has_continue_job() {
-            service.backend.continue_job(&first, &continuation, &follow, &opts)?
+            let gone = &mut self.gone_in_submit();
+            service.backend.continue_job_checked(&first, &continuation, &follow, &opts, gone)?
         } else {
             first.cancel();
             service.backend.submit(&continuation, &follow, &opts)?
         };
         self.push_job(next);
-        Ok(Some(continuation))
+        Ok(ControlFlow::Continue(continuation))
     }
 }
 
@@ -1446,8 +1432,12 @@ fn sampling_defaults(service: &Service) -> Value {
 pub fn health_counts(service: &Service) -> Dict {
     let load = service.backend.health_load();
     let mut counts = dict! {"active" => load.active, "queued" => load.queued};
-    if let (Some(sessions), Value::Int(context)) = (load.sessions, service.backend.context()) {
-        counts.insert("sessions".into(), Value::Int(sessions));
+    if let Value::Int(context) = service.backend.context() {
+        if let Some(sessions) = load.sessions {
+            counts.insert("sessions".into(), Value::Int(sessions));
+        } else if !service.backend.engine_identity().is_some_and(|e| e.kv_pool_op) {
+            return counts;
+        }
         counts.insert("context".into(), Value::Int(context));
     }
     counts

@@ -6,18 +6,27 @@
 
 pub mod content;
 pub mod deepseekv41;
+pub mod exact_cache;
+mod fold_hasher;
+pub mod fs_bounded;
 pub mod glm5next;
 pub mod inkling2;
+mod json_scan;
 pub mod muse_glimmer;
 pub mod nemochonk;
+pub mod parallel;
 #[cfg(test)]
 mod properties;
 pub mod pyjson;
 pub mod pystr;
 pub mod qwen4;
 pub mod reply_marks;
+pub mod segment_text;
 pub mod surrogates;
 pub mod template;
+mod template_collections;
+mod template_format;
+mod template_guards;
 pub mod thinking;
 pub mod tiktoken;
 pub mod tokenizer;

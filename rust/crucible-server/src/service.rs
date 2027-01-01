@@ -8,13 +8,24 @@ use crate::traits::{Backend, Tokenizer, LEGACY_VOCAB};
 use crucible_chat::thinking::{self, ThinkCap};
 use crucible_chat::{Dict, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_CLIENT_REQUEST_ID_HEADER: &str = "X-Client-Request-Id";
 pub const SKIPPED_BY: &str = "min_thinking_tokens";
 /// qwen4_format.MAX_POSITION_EMBEDDINGS of v0.42.11.
 pub const MAX_POSITION_EMBEDDINGS: i64 = 1048576;
+/// Default server-wide ceiling on simultaneous raw POST body bytes being read and parsed.
+/// Mirrors the 512 MiB server memory reserve (`docs/SERVER.md`).
+pub const DEFAULT_IN_FLIGHT_BODY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Server-wide ceiling on simultaneous raw POST body bytes for a given `--max-body-mib`.
+/// Caps concurrent uploads at `min(512 MiB, 16 * max_body_mib)` while always allowing at least
+/// one full `--max-body-mib` request.
+pub fn default_max_in_flight_body_bytes(max_body_mib: i64) -> u64 {
+    let single = (max_body_mib.max(1) as u64).saturating_mul(1024 * 1024);
+    single.saturating_mul(16).min(DEFAULT_IN_FLIGHT_BODY_BYTES).max(single)
+}
 
 /// Where the server's log lines go: metrics.emit (one line) and log_message (raw stderr text).
 pub trait Log: Send + Sync {
@@ -44,9 +55,21 @@ pub trait KeyGate: Send + Sync {
     fn check(&self, headers: &Headers) -> Result<(), ApiError>;
 }
 
+pub struct CaptureTurn<'a> {
+    pub service: &'a Service,
+    pub meta: crate::draft_capture::TurnMetadata,
+    pub tools: bool,
+    pub thinking: bool,
+    pub prompt_ids: &'a [i64],
+    pub output_ids: &'a [i64],
+}
+
 /// draft_capture.DraftCapture as the handler uses it.
 pub trait Capture: Send + Sync {
     fn record(&self, tools: bool, thinking: bool, prompt_ids: &[i64], output_ids: &[i64]) -> Res<()>;
+    fn record_trace(&self, turn: CaptureTurn<'_>) -> Res<()> {
+        self.record(turn.tools, turn.thinking, turn.prompt_ids, turn.output_ids)
+    }
     fn has_stats(&self) -> bool;
     fn record_draft(&self, tools: bool, thinking: bool, events: &[Value]) -> Res<()>;
 }
@@ -130,6 +153,7 @@ pub struct Service {
     pub(crate) sampling_limits: crate::traits::SamplingLimits,
     pub(crate) canon: Option<crate::canon::Recipe>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
+    body_budget: ByteBudget,
     /// The generation requests in work, for GET /v1/requests and the cancel route.
     pub active_requests: crate::active_requests::ActiveRequests,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
@@ -139,6 +163,114 @@ pub struct Service {
     identity: OnceLock<Arc<crate::identity::IdentityState>>,
     /// The adapter mode of the test seam: a reply header that proves the Rust server answered.
     pub canary_header: bool,
+}
+
+/// RAII permit holding one open request slot for a normalized client address (`--max-requests-per-client`).
+pub struct ClientPermit<'s> {
+    service: &'s Service,
+    key: Option<String>,
+}
+
+impl std::fmt::Debug for ClientPermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientPermit").field("key", &self.key).finish()
+    }
+}
+
+impl Drop for ClientPermit<'_> {
+    fn drop(&mut self) {
+        self.service.release_key(&self.key);
+    }
+}
+
+/// Concurrent allocations must fit the same limit even when requests use different connections.
+#[derive(Debug)]
+pub(crate) struct ByteBudget {
+    used: AtomicU64,
+    limit: u64,
+    purpose: &'static str,
+}
+
+impl ByteBudget {
+    pub(crate) const fn new(limit: u64, purpose: &'static str) -> Self {
+        Self { used: AtomicU64::new(0), limit, purpose }
+    }
+
+    pub(crate) fn empty_permit(&self) -> BytePermit<'_> {
+        BytePermit { budget: self, bytes: 0 }
+    }
+
+    pub(crate) fn reserve(&self, bytes: u64) -> Result<BytePermit<'_>, ApiError> {
+        let mut permit = self.empty_permit();
+        permit.grow(bytes)?;
+        Ok(permit)
+    }
+}
+
+#[derive(Debug)]
+pub struct BytePermit<'a> {
+    budget: &'a ByteBudget,
+    bytes: u64,
+}
+
+pub type BodyBytesPermit<'a> = BytePermit<'a>;
+
+impl BytePermit<'_> {
+    pub(crate) fn ensure(&mut self, bytes: u64) -> Result<(), ApiError> {
+        if bytes > self.bytes {
+            self.grow(bytes - self.bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), ApiError> {
+        let used = &self.budget.used;
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes).filter(|&n| n <= self.budget.limit) else {
+                let message = format!("The server is at its {} memory limit. Try again later.", self.budget.purpose);
+                let mut err = ApiError::status(message, 503);
+                err.headers.push(("Retry-After".into(), "1".into()));
+                return Err(err);
+            };
+            match used.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for BytePermit<'_> {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+// A byte-level tokenizer can allocate hundreds of bytes per input byte. Splitting text
+// at arbitrary offsets would change the token IDs at the boundaries.
+pub(crate) const MAX_PROMPT_BYTES: usize = 4 << 20;
+
+pub(crate) fn check_prompt_bytes(bytes: usize) -> Result<(), ApiError> {
+    if bytes > MAX_PROMPT_BYTES {
+        return Err(ApiError::status("Reduce the prompt to at most 4 MiB of text.", 413));
+    }
+    Ok(())
+}
+
+fn text_bytes(value: &Value) -> usize {
+    match value {
+        Value::Str(s) | Value::Big(s) => s.len(),
+        Value::List(items) => items.iter().map(text_bytes).sum(),
+        Value::Dict(map) => map.iter().map(|(k, v)| k.len() + text_bytes(v)).sum(),
+        _ => 0,
+    }
+}
+
+fn client_key(address: &Option<String>) -> Option<String> {
+    address.as_deref().map(|a| crate::listener::address_key(Some(a)))
 }
 
 /// The Python type name of a failure, for the lines that name only the type.
@@ -152,6 +284,24 @@ pub fn fail_kind(fail: &Fail) -> String {
 
 /// The plan of a request: (request, prompt IDs, image offsets).
 pub type Plan = (Request, Vec<i64>, Vec<i64>);
+
+/// The text with each character that is a key of restore replaced by its string. The last of two equal keys counts.
+fn restore_spans(text: &str, restore: &[(String, String)]) -> String {
+    let map: HashMap<&str, &str> = restore.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let lowest = restore.iter().filter_map(|(k, _)| k.chars().next()).min();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, c) in text.char_indices().filter(|&(_, c)| lowest.is_some_and(|lowest| c >= lowest)) {
+        let end = at + c.len_utf8();
+        if let Some(original) = map.get(&text[at..end]) {
+            out.push_str(&text[copied..at]);
+            out.push_str(original);
+            copied = end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
 
 impl Service {
     pub fn new(
@@ -167,6 +317,7 @@ impl Service {
         let default_thinking = AtomicBool::new(opt.default_thinking);
         let sampling_limits = backend.sampling_limits();
         let canon = crate::canon::verified(&sampling_limits, backend.as_ref(), tokenizer.as_ref());
+        let max_in_flight_body_bytes = default_max_in_flight_body_bytes(opt.max_body_mib);
         Service {
             backend,
             tokenizer,
@@ -179,6 +330,7 @@ impl Service {
             sampling_limits,
             canon,
             client_requests: Mutex::new(HashMap::new()),
+            body_budget: ByteBudget::new(max_in_flight_body_bytes, "in-flight request body"),
             active_requests: Default::default(),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
@@ -231,7 +383,20 @@ impl Service {
     /// its line names only the exception type.
     pub fn capture_turn(&self, tools: bool, thinking: bool, prompt_ids: &[i64], output_ids: &[i64]) {
         let Some(capture) = &self.capture else { return };
-        if let Err(fail) = capture.record(tools, thinking, prompt_ids, output_ids) {
+        self.capture_trace(capture.as_ref(), tools, thinking, prompt_ids, output_ids, Default::default());
+    }
+
+    pub(crate) fn capture_trace(
+        &self,
+        capture: &dyn Capture,
+        tools: bool,
+        thinking: bool,
+        prompt_ids: &[i64],
+        output_ids: &[i64],
+        meta: crate::draft_capture::TurnMetadata,
+    ) {
+        let turn = CaptureTurn { service: self, meta, tools, thinking, prompt_ids, output_ids };
+        if let Err(fail) = capture.record_trace(turn) {
             self.log.stderr(&format!("draft capture: turn not recorded ({})\n", fail_kind(&fail)));
         }
     }
@@ -346,35 +511,64 @@ impl Service {
         self.backend.model_vocab()
     }
 
-    /// Service.admit_client: count one open request of this address, or 429.
-    pub fn admit_client(&self, address: &Option<String>) -> Result<bool, ApiError> {
+    /// Override the server-wide in-flight request body byte budget (primarily for tests).
+    pub fn with_max_in_flight_body_bytes(mut self, bytes: u64) -> Self {
+        self.body_budget.limit = bytes;
+        self
+    }
+
+    pub fn max_in_flight_body_bytes(&self) -> u64 {
+        self.body_budget.limit
+    }
+
+    pub fn in_flight_body_bytes(&self) -> u64 {
+        self.body_budget.used.load(Ordering::Acquire)
+    }
+
+    /// The permit covers storage from the first body bytes through JSON parsing.
+    pub fn reserve_body_bytes(&self, bytes: u64) -> Result<BodyBytesPermit<'_>, ApiError> {
+        self.body_budget.reserve(bytes)
+    }
+
+    /// Service.admit_client: count one open request of this normalized address, or 429.
+    /// Returns an RAII `ClientPermit` when `--max-requests-per-client` is enabled, or `None` when disabled.
+    pub fn admit_client(&self, address: &Option<String>) -> Result<Option<ClientPermit<'_>>, ApiError> {
         if self.opt.max_requests_per_client == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut map = self.client_requests.lock().unwrap();
-        let open = map.get(address).copied().unwrap_or(0);
+        let key = client_key(address);
+        let mut map = self.client_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let open = map.get(&key).copied().unwrap_or(0);
         if open >= self.opt.max_requests_per_client {
             let mut err = ApiError::status("This client has too many open requests. Try again later.", 429)
                 .with_code("rate_limit_exceeded");
             err.headers.push(("Retry-After".into(), "1".into()));
             return Err(err);
         }
-        map.insert(address.clone(), open + 1);
-        Ok(true)
+        map.insert(key.clone(), open + 1);
+        Ok(Some(ClientPermit { service: self, key }))
     }
 
-    pub fn release_client(&self, address: &Option<String>) {
-        let mut map = self.client_requests.lock().unwrap();
-        let left = map.get(address).copied().unwrap_or(1) - 1;
+    fn release_key(&self, key: &Option<String>) {
+        let mut map = self.client_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let left = map.get(key).copied().unwrap_or(1) - 1;
         if left > 0 {
-            map.insert(address.clone(), left);
+            map.insert(key.clone(), left);
         } else {
-            map.remove(address);
+            map.remove(key);
         }
     }
 
     /// (prompt IDs, image offsets) as the engine prefills them.
     pub fn prompt_ids(&self, request: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+        // Image parts have become placeholders by this point. Do not count base64 or token IDs as text.
+        let tools: &[Value] = if request.tool_choice.as_str() == Some("none") {
+            &[]
+        } else {
+            request.render_tools.as_deref().unwrap_or(&request.tools)
+        };
+        let chat_bytes: usize = request.messages.iter().chain(tools).map(text_bytes).sum();
+        check_prompt_bytes(chat_bytes + request.prompt.as_str().map_or(0, str::len))?;
         if !request.images.is_empty() {
             return self.tokenizer.encode_images(request);
         }
@@ -388,17 +582,7 @@ impl Service {
         }
         match self.tokenizer.render_prompt(request)? {
             None => self.tokenizer.render_chat(request),
-            Some((text, restore)) if !restore.is_empty() => {
-                let map: HashMap<&str, &str> = restore.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                Ok(text
-                    .chars()
-                    .map(|c| {
-                        let mut buf = [0u8; 4];
-                        let key: &str = c.encode_utf8(&mut buf);
-                        map.get(key).map(|s| s.to_string()).unwrap_or_else(|| c.to_string())
-                    })
-                    .collect())
-            }
+            Some((text, restore)) if !restore.is_empty() => Ok(restore_spans(&text, &restore)),
             Some((text, _)) => Ok(text),
         }
     }
@@ -574,6 +758,7 @@ impl Service {
         // GLM maps off to low effort and still opens a think block.
         if request.kind != "chat"
             || !request.enable_thinking
+            || request.ignore_eos
             || self.policy().always_thinks
             || !self.tokenizer.has("think_close_ids")
             // Auto keeps 75% for the thinking, so a client that asked for thinking gets it at every max_tokens.
@@ -648,7 +833,13 @@ impl Service {
         if !crate::response::opens_thinking(request, self.policy().always_thinks) || !self.tokenizer.has("think_close_ids") {
             return None;
         }
-        thinking::think_cap(request.max_tokens, self.budget(request), self.effective_answer_room())
+        let room = if request.ignore_eos { Some(0) } else { self.effective_answer_room() };
+        let budget = if request.ignore_eos {
+            request.thinking_budget.filter(|b| *b != 0)
+        } else {
+            self.budget(request)
+        };
+        thinking::think_cap(request.max_tokens, budget, room)
     }
 
     /// The legacy vocabulary of a backend without model fields.
@@ -658,5 +849,47 @@ impl Service {
 
     pub fn context(&self) -> Option<i64> {
         self.context_int()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn incremental_reservations_release_only_acquired_bytes(
+            changes in prop::collection::vec((0usize..4, 0u64..80, any::<bool>()), 1..80)
+        ) {
+            let budget = ByteBudget::new(100, "test");
+            let mut permits: [_; 4] = std::array::from_fn(|_| budget.reserve(0).unwrap());
+            let mut sizes = [0u64; 4];
+            for (i, bytes, reset) in changes {
+                if reset {
+                    permits[i] = budget.reserve(0).unwrap();
+                    sizes[i] = 0;
+                }
+                let fits = sizes.iter().sum::<u64>() + bytes <= 100;
+                prop_assert_eq!(permits[i].grow(bytes).is_ok(), fits);
+                if fits {
+                    sizes[i] += bytes;
+                }
+                prop_assert_eq!(budget.used.load(Ordering::Acquire), sizes.iter().sum::<u64>());
+            }
+            drop(permits);
+            prop_assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn restored_spans_match_a_character_loop(
+            text in "[a-c\u{100000}-\u{100003}\u{2063}雪]{0,24}",
+            restore in prop::collection::vec(("[b\u{100000}-\u{100003}\u{2063}]{0,2}", ".{0,3}"), 0..5),
+        ) {
+            let map: HashMap<&str, &str> = restore.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let slow: String =
+                text.chars().map(|c| c.to_string()).map(|c| map.get(c.as_str()).map_or(c.clone(), |s| s.to_string())).collect();
+            prop_assert_eq!(restore_spans(&text, &restore), slow);
+        }
     }
 }

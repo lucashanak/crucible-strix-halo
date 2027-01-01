@@ -174,11 +174,12 @@ std::vector<BatchEvent> BatchSession<E>::Publish(uint64_t id, int token) {
     if (spec && spec_.stats) done.draft = spec_.stats(id);
     if (state.options.grammar) done.constraint = state.options.grammar->counts;
     events.push_back(done);
-    if (CanSaveTail(state.options))
-      tails_.push_back({id, state.slot, state.options, std::move(state.generated),
-                        spec && spec_.replay ? spec_.replay(id) : 0,
+    if (CanSaveTail(state.options)) {
+      const int replay = spec && spec_.replay ? spec_.replay(id) : 0;
+      tails_.push_back({id, state.slot, std::move(state.options), std::move(state.generated), replay,
                         {state.from_tail && !state.from_checkpoint, state.tail_guarded, state.slot}});
-    const int slot = state.slot;
+    }
+    const int slot = state.slot;  // the request ends here: its options can be gone
     if (kv_pool_) kv_pool_->ReleaseSlot(slot, kv_pool_->SlotTokenCount(slot), /*keep_in_cache=*/true);
     slot_used_[size_t(slot)] = ++resident_tick_;
     MarkSlotLoopIdle(slot);
@@ -264,17 +265,19 @@ void BatchSession<E>::Close(uint64_t id) {
   RequireHealthy();
   const auto found = active_.find(id);
   if (found == active_.end()) throw std::invalid_argument("request is not active");
-  if (cache_.expect) cache_.expect(found->second->options, found->second->slot, 0);
-  const int slot = found->second->slot;
-  const size_t written = found->second->last >= 0
-                             ? (kv_pool_ ? kv_pool_->SlotTokenCount(slot) : found->second->cursor)
-                             : found->second->cursor;
-  if (kv_pool_) kv_pool_->ReleaseSlot(slot, written, /*keep_in_cache=*/true);
-  slot_used_[size_t(slot)] = ++resident_tick_;
-  MarkSlotLoopIdle(slot);
-  const bool spec = found->second->spec;
-  active_.erase(found);
-  if (spec) spec_.close(id);
+  DeviceUpdate([&] {
+    if (cache_.expect) cache_.expect(found->second->options, found->second->slot, 0);
+    const int slot = found->second->slot;
+    const size_t written = found->second->last >= 0
+                               ? (kv_pool_ ? kv_pool_->SlotTokenCount(slot) : found->second->cursor)
+                               : found->second->cursor;
+    if (kv_pool_) kv_pool_->ReleaseSlot(slot, written, /*keep_in_cache=*/true);
+    slot_used_[size_t(slot)] = ++resident_tick_;
+    MarkSlotLoopIdle(slot);
+    const bool spec = found->second->spec;
+    active_.erase(found);
+    if (spec) spec_.close(id);
+  });
 }
 
 // Runs after the command's last publication and draft settle, so every stream holds its final state.
@@ -289,11 +292,14 @@ void BatchSession<E>::SaveTails(std::vector<BatchEvent>* events) {
     const auto kept = cache_.tail(tail.options, tail.generated, tail.replay, tail.source);
     if (kept && kept->length >= tail.options.ids.size() &&
         kept->length - tail.options.ids.size() <= tail.generated.size()) {
-      std::vector<int> tokens(tail.options.ids);
+      std::vector<int> tokens;
+      tokens.reserve(kept->length);
+      tokens.insert(tokens.end(), tail.options.ids.begin(), tail.options.ids.end());
       tokens.insert(tokens.end(), tail.generated.begin(),
                     tail.generated.begin() + std::ptrdiff_t(kept->length - tail.options.ids.size()));
-      resident_[size_t(tail.slot)] = Resident{Key(tail.options, tokens), kept->replay, kept->guarded, ++resident_tick_,
-                                              tail.options.tenant, RequestAddons(tail.options)};
+      resident_[size_t(tail.slot)] = Resident{TokensAreKey(tail.options) ? std::move(tokens) : Key(tail.options, tokens),
+                                              kept->replay, kept->guarded, ++resident_tick_, tail.options.tenant,
+                                              RequestAddons(tail.options)};
     }
     if (events)
       for (auto& event : *events)

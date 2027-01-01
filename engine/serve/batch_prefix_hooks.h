@@ -46,13 +46,17 @@ crucible::BatchCacheHooks BatchPrefixCacheT<E>::Hooks() {
     };
   }
   hooks.key = [](const crucible::ServeRequest& r, std::span<const int> tokens) { return Key(r, tokens); };
+  hooks.text_key = true;
   if (disk_)
     hooks.stage = [this](const crucible::ServeRequest& r, size_t floor, const crucible::BatchStageQueue& queue) {
       return Stage(r, floor, queue);
     };
   hooks.hold = [this](const crucible::ServeRequest* r) {
-    if (!r || r->cache_control != "auto" || r->ids.size() < 2) cache_.Hold({});
-    else cache_.Hold(Key(*r, r->ids));
+    if (!r || r->cache_control != "auto" || r->ids.size() < 2) cache_.Hold();
+    else {
+      std::vector<int> storage;
+      cache_.Hold(crucible::BatchPromptKey(*r, r->ids.size(), storage), r->tenant);
+    }
   };
   hooks.request = [this](uint64_t id) { request_ = id; };
   InstallLedgerHooks(hooks);
@@ -66,9 +70,14 @@ crucible::BatchCacheHooks BatchPrefixCacheT<E>::Hooks() {
 // Native PD: the receiver or the sender of this server, and the claim of a ticket.
 template <class E>
 void BatchPrefixCacheT<E>::InstallPdHooks(crucible::BatchCacheHooks& hooks) {
+  auto load_pd_cfg = [&] {
+    auto cfg = crucible::pd::LoadConfig(pd_);
+    if constexpr (requires { engine_.PeftLoraSha256(); }) cfg.lora_sha256 = engine_.PeftLoraSha256();
+    return cfg;
+  };
   if (pd_.role == "recv") {
     receiver_ = std::make_unique<crucible::pd::Receiver>(
-        crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows,
+        load_pd_cfg(), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows,
         [this](std::span<const int> ids, const crucible::StateTenant& tenant) {
           return cache_.FindLongestPrefix(ids, Policy(tenant), crucible::kStateBlockRows);
         });
@@ -81,7 +90,7 @@ void BatchPrefixCacheT<E>::InstallPdHooks(crucible::BatchCacheHooks& hooks) {
         return receiver_->SkipStage(r, front);
       };
   } else if (pd_.role == "send" && !session_replay_) {
-    sender_ = crucible::pd::LoadConfig(pd_);
+    sender_ = load_pd_cfg();
   } else throw std::invalid_argument("--pd-native send requires --session-replay 0 or a state directory with slot resume and checkpoints disabled");
   hooks.pd_claim = [this](const crucible::ServeRequest& r) { return ClaimPd(r); };
 }
@@ -147,7 +156,8 @@ void BatchPrefixCacheT<E>::InstallLedgerHooks(crucible::BatchCacheHooks& hooks) 
   // writer wait of the open's release or handover. Counters only; no decision of the cache changes.
   hooks.ledger = [this](const crucible::ServeRequest& r) -> crucible::LedgerTiers {
     if (r.cache_control != "auto" || r.ids.size() < 2) return {};
-    const auto key = Key(r, r.ids);
+    std::vector<int> storage;
+    const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
     return disk_ ? disk_->Ledger(cache_, Query(r, key)) : cache_.LedgerOf(key, Policy(r.tenant));
   };
   hooks.drained = [this] {

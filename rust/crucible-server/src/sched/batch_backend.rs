@@ -13,15 +13,16 @@ use super::clock::{Clock, SystemClock};
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
-use super::link::{stop_cause, EngineLink, SubprocessLink};
+use super::link::{stop_cause, EngineLink, LinkObserver, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
 use super::prefill_adapt;
 use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS};
 use super::sync::{lock, Event};
-use crate::error::{ApiError, Res};
+use crate::error::{ApiError, Fail, Res};
 use crate::request::{Request, MTP_WINDOW};
 use crate::traits::{Backend, JobRef};
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -340,6 +341,8 @@ pub struct ReadyCheck {
     /// (streams, context, conversation_cache_mib)
     pub requested_layout: (i64, i64, i64),
     pub requested_state_dir: Option<String>,
+    /// The checkpoint is NemoChonk Flash, not Nano.
+    pub nemochonk_flash: bool,
     // Results:
     pub memory_fit: Option<MemoryFit>,
     pub prefill_rows: Option<i64>,
@@ -386,6 +389,7 @@ impl ReadyCheck {
             short_ctx: options.short_ctx,
             requested_layout: (options.streams, options.context, options.conversation_cache_mib),
             requested_state_dir: options.state_dir.clone(),
+            nemochonk_flash: crate::cli::nemochonk::is_flash(Path::new(&options.checkpoint)),
             ..Self::default()
         }
     }
@@ -426,6 +430,7 @@ impl ReadyCheck {
         if nano || config.markers == [35, 9, 2] {
             use crate::cli::nemochonk::{MAX_STREAMS, PREFILL};
             let model = &config.model;
+            let (name, layers, hidden) = if self.nemochonk_flash { ("Flash", 92, 5632) } else { ("Nano", 72, 3072) };
             // One slot keeps the 16-row grid. Peers need the actual pass size for scheduling.
             let valid_rows = match self.streams {
                 1 => rows == Some(PREFILL),
@@ -436,9 +441,9 @@ impl ReadyCheck {
                 || !config.model_reported
                 || !valid_rows
                 || self.short_streams != 0
-                || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, 72, 3072)
+                || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, layers, hidden)
             {
-                return Err(SchedError::protocol("The engine did not report a valid NemoChonk Nano layout."));
+                return Err(SchedError::protocol(&format!("The engine did not report a valid NemoChonk {name} layout.")));
             }
         }
         // These plugins resolve --prefill 0 to their default grids before reporting ready.
@@ -526,7 +531,7 @@ impl Closer {
     pub(super) fn close(&self) -> SchedResult<()> {
         self.shared.close_jobs();
         let flush = self.shared.config().flush_seconds;
-        self.link.shutdown(flush, self.shared.sink.as_ref())?;
+        let shutdown_result = self.link.shutdown(flush, self.shared.sink.as_ref());
         // The engine has exited, so no request reads a pixel file any more.
         self.shared.pixels.close();
         let handle = lock(&self.worker).take();
@@ -540,7 +545,7 @@ impl Closer {
             }
         }
         self.link.join_reader(10.0);
-        Ok(())
+        shutdown_result
     }
 }
 
@@ -551,6 +556,44 @@ fn calibrated_host(env: &Environ, ready: &Value) -> Option<(Dict, f64, bool)> {
     }
     let exact = env.get("CRUCIBLE_EXACT").is_some_and(|v| v.trim() == "1");
     Some((ready.as_dict()?.clone(), high, exact))
+}
+
+/// Guarantees a backend worker thread sets fatal state, closes waiting jobs on unwind, and signals `worker_done`.
+pub(super) struct WorkerDoneGuard {
+    shared: Arc<Shared>,
+    worker_done: Arc<Event>,
+    cause: &'static str,
+}
+
+impl WorkerDoneGuard {
+    pub(super) fn new(shared: Arc<Shared>, worker_done: Arc<Event>, cause: &'static str) -> Self {
+        Self { shared, worker_done, cause }
+    }
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.shared.active_count.store(0, std::sync::atomic::Ordering::Relaxed);
+        if std::thread::panicking() && !self.shared.closed.is_set() {
+            self.shared.set_fatal_if_unset(self.cause);
+            self.shared.close_jobs();
+        }
+        self.worker_done.set();
+    }
+}
+
+/// Spawns a backend worker thread, closing the engine link cleanly if thread creation fails.
+pub(super) fn spawn_worker_or_close<F>(closer: &Closer, spawn: F) -> SchedResult<JoinHandle<()>>
+where
+    F: FnOnce() -> std::io::Result<JoinHandle<()>>,
+{
+    match spawn() {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            let _ = closer.close();
+            Err(error.into())
+        }
+    }
 }
 
 /// server/batch_backend.py: BatchedEngineBackend
@@ -741,9 +784,10 @@ impl BatchedEngineBackend {
             engine_arguments: arguments,
             worker_done: worker_done.clone(),
         });
-        let handle = std::thread::Builder::new().name("batch-worker".into()).spawn(move || {
-            work(&shared, &state, &closer);
-            worker_done.set();
+        let handle = spawn_worker_or_close(&backend.closer, || {
+            std::thread::Builder::new().name("batch-worker".into()).spawn(move || {
+                work(&shared, &state, &closer, &worker_done);
+            })
         })?;
         *lock(&backend.closer.worker) = Some(handle);
         Ok(backend)
@@ -861,7 +905,7 @@ pub fn batch_continue(
 ) -> SchedResult<Arc<SchedJob>> {
     let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
     if job.is_held() && !job.is_cancelled() {
-        let follow = build_job(shared, ids, &batched_request(request)?, &options)?;
+        let follow = build_job(shared, ids, batched_request(request)?.as_ref(), &options)?;
         super::append::enqueue_append(shared, &follow)?;
         return Ok(follow);
     }
@@ -871,8 +915,8 @@ pub fn batch_continue(
 }
 
 /// The speculation settings that the batched engine runs, or a 400 for the ones that only serial mode has.
-fn batched_request(request: &Request) -> SchedResult<Request> {
-    let mut request = request.clone();
+fn batched_request(request: &Request) -> SchedResult<Cow<'_, Request>> {
+    let mut request = Cow::Borrowed(request);
     if request.spec != 0 && request.max_tokens > 1 {
         // G6a: solo speculative steps with one fixed head; serial serve is the reference.
         let serial_only: Vec<(&str, &str)> = [
@@ -892,9 +936,32 @@ fn batched_request(request: &Request) -> SchedResult<Request> {
                 "spec",
             )));
         }
-        request.draft_adapt = Some(0);
+        if request.draft_adapt != Some(0) {
+            request.to_mut().draft_adapt = Some(0);
+        }
     }
     Ok(request)
+}
+
+fn check_submission(gone: bool) -> SchedResult<()> {
+    if gone {
+        return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+    }
+    Ok(())
+}
+
+// Preparation can take time. Check again before the queue takes ownership of the jobs and their pixel files.
+fn enqueue_checked(
+    shared: &Shared,
+    job: &Arc<SchedJob>,
+    reservation: Reservation<'_>,
+    gone: &mut dyn FnMut() -> bool,
+) -> SchedResult<()> {
+    let ticket_closed = job.payload.fields.contains_key("pd_ticket") && shared.closed.is_set();
+    check_submission(ticket_closed || gone()).inspect_err(|_| super::fork::remove_pixels(job))?;
+    enqueue(shared, job, Some(reservation))?;
+    shared.work_ready.set();
+    Ok(())
 }
 
 fn batch_submit_checked(
@@ -904,6 +971,7 @@ fn batch_submit_checked(
     options: &SubmitOptions,
     gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Arc<SchedJob>> {
+    check_submission(gone())?;
     let request = batched_request(request)?;
     let reservation = if options.after.is_some() {
         Reservation::for_continuation(shared, ids.len() as i64)?
@@ -913,12 +981,8 @@ fn batch_submit_checked(
     let mut job = build_job(shared, ids, &request, options)?;
     if let Some(router) = &shared.pd {
         router.dispatch(&mut job, ids, &request, options, &mut || shared.closed.is_set() || gone())?;
-        if job.payload.fields.contains_key("pd_ticket") && (shared.closed.is_set() || gone()) {
-            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
-        }
     }
-    enqueue(shared, &job, Some(reservation))?;
-    shared.work_ready.set();
+    enqueue_checked(shared, &job, reservation, gone)?;
     Ok(job)
 }
 
@@ -931,6 +995,7 @@ pub fn batch_submit_choices(
     options: &SubmitOptions,
     gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Vec<Arc<SchedJob>>> {
+    check_submission(gone())?;
     let requests = requests.iter().map(batched_request).collect::<SchedResult<Vec<_>>>()?;
     let (first, rest) = requests.split_first().ok_or_else(|| SchedError::value("no choices"))?;
     let reservation = Reservation::new(shared, ids.len() as i64)?;
@@ -938,9 +1003,6 @@ pub fn batch_submit_choices(
     if let Some(router) = &shared.pd {
         // Only the leader can use a remote prefill. The dispatch can replace the job.
         router.dispatch(&mut leader, ids, first, options, &mut || shared.closed.is_set() || gone())?;
-        if leader.payload.fields.contains_key("pd_ticket") && (shared.closed.is_set() || gone()) {
-            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
-        }
     }
     // The ID of the request belongs to the leader. Each sibling gets its own at its open.
     let options = SubmitOptions { fork_of: Some(leader.clone()), request_id: None, ..options.clone() };
@@ -956,14 +1018,14 @@ pub fn batch_submit_choices(
         }
     }
     leader.set_siblings(siblings.clone());
-    enqueue(shared, &leader, Some(reservation))?;
-    shared.work_ready.set();
+    enqueue_checked(shared, &leader, reservation, gone)?;
     siblings.insert(0, leader);
     Ok(siblings)
 }
 
 /// server/batch_backend.py: _work. The worker loop; an error fails the backend and closes it.
-fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
+fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer, worker_done: &Arc<Event>) {
+    let _done = WorkerDoneGuard::new(shared.clone(), worker_done.clone(), WORKER_FAILED);
     let result = loop {
         if shared.closed.is_set() {
             break Ok(());
@@ -1000,6 +1062,17 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
     lock(state).finish();
 }
 
+fn submission_error(shared: &Shared, error: SchedError, gone: &mut dyn FnMut() -> bool) -> Fail {
+    match error {
+        // Shutdown also interrupts a remote ticket wait. A connected caller still owns an HTTP reply.
+        SchedError::Os { kind: "BrokenPipeError", .. } if shared.closed.is_set() && !gone() => {
+            Fail::Api(ApiError::status("The engine is not available. Check its stderr log.", 503))
+        }
+        SchedError::Os { kind: "BrokenPipeError", .. } => Fail::Gone("BrokenPipeError"),
+        other => other.into(),
+    }
+}
+
 impl Backend for BatchedEngineBackend {
     fn reserve_request_id(&self) -> Option<u64> {
         Some(self.shared.claim_request_id(1))
@@ -1015,7 +1088,8 @@ impl Backend for BatchedEngineBackend {
         options: &Dict,
         gone: &mut dyn FnMut() -> bool,
     ) -> Res<JobRef> {
-        let job = batch_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)?;
+        let job = batch_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)
+            .map_err(|error| submission_error(&self.shared, error, gone))?;
         Ok(job)
     }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
@@ -1029,7 +1103,8 @@ impl Backend for BatchedEngineBackend {
         options: &Dict,
         gone: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
-        let jobs = batch_submit_choices(&self.shared, ids, requests, &SubmitOptions::from_dict(options), gone)?;
+        let jobs = batch_submit_choices(&self.shared, ids, requests, &SubmitOptions::from_dict(options), gone)
+            .map_err(|error| submission_error(&self.shared, error, gone))?;
         Ok(jobs.into_iter().map(|job| job as JobRef).collect())
     }
     fn has_continue_job(&self) -> bool {
@@ -1049,9 +1124,13 @@ impl Backend for BatchedEngineBackend {
         let (busy, total) = self.counts();
         Some(Value::List(vec![Value::Int(busy), Value::Int(total)]))
     }
+    fn choice_slots(&self) -> i64 {
+        if self.shared.config().kv_pool_op { crate::api::MAX_CHOICES } else { self.streams }
+    }
     fn health_load(&self) -> crate::traits::Load {
         let (active, queued) = self.shared.request_load();
-        crate::traits::Load { active, queued, sessions: Some(self.streams) }
+        let sessions = (!self.shared.config().kv_pool_op).then_some(self.streams);
+        crate::traits::Load { active, queued, sessions }
     }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
@@ -1113,6 +1192,7 @@ impl Backend for BatchedEngineBackend {
             streams: self.streams,
             prefill_rows: self.prefill_rows,
             engine_id: cfg.engine_id.clone(),
+            lora: cfg.lora.clone(),
             kv_pool_op: cfg.kv_pool_op,
             append_op: cfg.append_op,
             constraint_ready: cfg.constraint_ready,
@@ -1154,6 +1234,124 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batched_request_borrows_unless_it_changes_the_draft_policy() {
+        for (spec, max_tokens, adapt) in [(0, 8, None), (7, 1, Some(1)), (7, 8, Some(0)), (7, 8, None)] {
+            let mut req = Request::new("chat", "crucible", max_tokens, spec);
+            req.draft_adapt = adapt;
+            req.messages.push(Value::Dict(crate::dict! {"role" => "user", "content" => "hello"}));
+            req.tools.push(Value::Dict(crate::dict! {"type" => "function"}));
+            req.images.push(crate::vision::VisionImage {
+                height: 32,
+                width: 32,
+                unit: 32,
+                row_end: false,
+                downsample_ratio: 0,
+                rgb: Arc::from([0; 32 * 32 * 3]),
+                digest: "ab".repeat(32),
+            });
+            let checked = batched_request(&req).unwrap();
+            let changed = spec != 0 && max_tokens > 1 && adapt.is_none();
+            assert_eq!(checked.draft_adapt, if changed { Some(0) } else { adapt });
+            assert_eq!(req.draft_adapt, adapt);
+            if !changed {
+                assert_eq!(checked.messages.as_ptr(), req.messages.as_ptr());
+                assert_eq!(checked.tools.as_ptr(), req.tools.as_ptr());
+                assert_eq!(checked.images.as_ptr(), req.images.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn batched_request_choices_keep_wire_bytes_turns_and_order() {
+        use crate::sched::testkit::scripted;
+        use crucible_chat::pyjson::dumps;
+
+        let state = scripted();
+        state.clock.set(42.0);
+        let shared = state.batch.shared;
+        let ids = [11, 12, 13];
+        let opts = SubmitOptions::new();
+        for (spec, adapt) in [(0, None), (7, None), (7, Some(0))] {
+            let mut req = Request::new("chat", "crucible", 8, spec);
+            req.draft_adapt = adapt;
+            req.choice_seeds = vec![89, 37, 91];
+            let choices = req.choices();
+            let jobs = batch_submit_choices(&shared, &ids, &choices, &opts, &mut || false).unwrap();
+            assert_eq!(jobs.len(), choices.len());
+            assert!(Arc::ptr_eq(&shared.jobs.get_nowait().unwrap(), &jobs[0]));
+            assert!(shared.jobs.is_empty());
+            for (job, mut expected) in jobs.iter().zip(choices) {
+                if spec != 0 {
+                    expected.draft_adapt = Some(0);
+                }
+                let reference = build_job(&shared, &ids, &expected, &opts).unwrap();
+                let wire = reference.payload.prompt.as_ref().unwrap().line();
+                assert_eq!(job.payload.prompt.as_ref().unwrap().line(), wire);
+                let turn = |j: &SchedJob| dumps(&Value::Dict(lock(&j.turn).clone()));
+                assert_eq!(turn(job), turn(&reference));
+            }
+        }
+    }
+
+    #[test]
+    fn batched_request_checks_each_choice_before_admission() {
+        let shared = crate::sched::testkit::scripted().batch.shared;
+        lock(&shared.admission).limit = 0;
+        let valid = Request::new("chat", "crucible", 8, 7);
+        let invalid = Request { draft_head: "full".into(), draft_q: 0.0, draft_adapt: Some(1), ..valid.clone() };
+        let choices = [valid, invalid];
+        let result = batch_submit_choices(&shared, &[11], &choices, &SubmitOptions::new(), &mut || false);
+        let Err(SchedError::Api(err)) = result else { panic!("expected a speculation error") };
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("spec")));
+        assert_eq!(
+            err.message,
+            concat!(
+                "The batched server does not support draft_head full, draft_adapt 1, draft_q 0. ",
+                "Use draft_head 64k, draft_adapt 0, draft_q above 0, or start the server with --serial (rollback only)."
+            )
+        );
+        assert!(shared.jobs.is_empty());
+        assert_eq!(shared.pending_tokens(), 0);
+    }
+
+    #[test]
+    fn cancelled_submission_never_enters_the_local_queue() {
+        use crate::sched::testkit::{request, scripted};
+
+        for choices in [1, 3] {
+            for cancel_at in [1, 2] {
+                let shared = scripted().batch.shared;
+                let opts = SubmitOptions::new();
+                let mut polls = 0;
+                let mut gone = || {
+                    polls += 1;
+                    polls >= cancel_at
+                };
+                let result = if choices == 1 {
+                    batch_submit_checked(&shared, &[42], &request(3), &opts, &mut gone).map(drop)
+                } else {
+                    batch_submit_choices(&shared, &[42], &vec![request(3); choices], &opts, &mut gone).map(drop)
+                };
+                assert_eq!(result.unwrap_err().type_name(), "BrokenPipeError");
+                assert_eq!(shared.jobs.qsize(), 0);
+                assert_eq!(shared.pending_tokens(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_submission_reports_a_disconnect_to_the_handler() {
+        use crate::sched::testkit::{fake_options, request, start};
+
+        let local = start(fake_options(&[]));
+        let opts = Dict::new();
+        let single = local.backend.submit_checked(&[42], &request(3), &opts, &mut || true);
+        let choices = local.backend.submit_choices(&[42], &[request(3), request(3)], &opts, &mut || true);
+        assert!(matches!(single, Err(crate::error::Fail::Gone(_))));
+        assert!(matches!(choices, Err(crate::error::Fail::Gone(_))));
+    }
+
+    #[test]
     fn pd_disabled_uses_local_path_without_router_resources() {
         use crate::sched::testkit::{collect, fake_options, request, start, Scratch};
 
@@ -1163,10 +1361,8 @@ mod tests {
         // None means the router (including its key, socket path and history) is
         // never allocated. No producer or receiver thread can be started here.
         assert!(local.shared.pd.is_none());
-        let job = batch_submit_checked(&local.shared, &[42], &request(3), &SubmitOptions::new(), &mut || {
-            panic!("local dispatch must not enter the remote preparation wait")
-        })
-        .unwrap();
+        let job =
+            batch_submit_checked(&local.shared, &[42], &request(3), &SubmitOptions::new(), &mut || false).unwrap();
         assert_eq!(collect(&job), [43, 44, 45]);
         let commands = scratch.read("commands");
         assert!(!commands.contains("pd_ticket"));
@@ -1223,6 +1419,12 @@ mod tests {
             assert!(submit.join().unwrap().is_err());
             assert!(start.elapsed() < Duration::from_secs(1));
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            // A connected caller still needs an HTTP reply if shutdown interrupts remote admission.
+            let opts = Dict::new();
+            let single = server.backend.submit_checked(&[1, 2, 3], &req, &opts, &mut || false);
+            assert!(matches!(single, Err(Fail::Api(e)) if e.status == 503));
+            let group = server.backend.submit_choices(&[1, 2, 3], &[req.clone(), req.clone()], &opts, &mut || false);
+            assert!(matches!(group, Err(Fail::Api(e)) if e.status == 503));
             assert_eq!(server.pending_tokens(), 0);
         });
     }
@@ -1424,5 +1626,226 @@ mod tests {
             check.validate(&mut config, &ready).unwrap();
             assert_eq!(config.cache_breakpoints_op, expect_cap);
         }
+    }
+
+    #[test]
+    fn worker_spawn_error_closes_link_and_reaps_subprocess() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpyLink {
+            shutdowns: AtomicUsize,
+            joins: AtomicUsize,
+        }
+
+        impl EngineLink for SpyLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                Ok(())
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                Some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                Some(0)
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                self.shutdowns.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                self.joins.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(super::lines::CaptureSink::default()),
+        ));
+        let spy = Arc::new(SpyLink { shutdowns: AtomicUsize::new(0), joins: AtomicUsize::new(0) });
+        let closer = Closer::new(shared.clone(), spy.clone());
+        let err = spawn_worker_or_close(&closer, || Err(std::io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(err.is_err());
+        assert!(shared.closed.is_set());
+        assert_eq!(spy.shutdowns.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.joins.load(Ordering::SeqCst), 1);
+
+        // Also verify with a live SubprocessLink that worker spawn failure terminates and reaps the child.
+        let shared2 = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(super::lines::CaptureSink::default()),
+        ));
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), r#"printf '{"event":"ready"}\n'; exec sleep 60"#.into()],
+            &os_environ(),
+            shared2.clone(),
+        )
+        .expect("spawn");
+        assert!(shared2.next_event(process.as_ref()).is_ok());
+        process.set_term_seconds(0.2);
+        let pid = process.pid().expect("pid") as libc::pid_t;
+        let closer2 = Closer::new(shared2.clone(), process.clone());
+        let err2 = spawn_worker_or_close(&closer2, || Err(std::io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(err2.is_err());
+        assert!(shared2.closed.is_set());
+        assert!(process.poll().is_some());
+        assert!(process.stdin_closed());
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid(WNOHANG) checks whether the child is already reaped.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn batch_worker_panic_sets_fatal_notifies_waiting_job_and_signals_done() {
+        use crate::sched::testkit::request;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanicOnSendLink {
+            sent_ready: AtomicBool,
+        }
+
+        impl EngineLink for PanicOnSendLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                panic!("injected batch worker panic");
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                if !self.sent_ready.swap(true, Ordering::SeqCst) {
+                    return Some(
+                        crucible_chat::pyjson::loads(
+                            r#"{"event":"ready","protocol":"batch-v1","context":128,"streams":1,"prefill_rows":16,"slot_contexts":[128],"model":{"arch":"qwen4_moe","vocab":248320,"eos":248044,"layers":40,"hidden":2048}}"#,
+                        )
+                        .expect("ready json"),
+                    );
+                }
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                Some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                Some(0)
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                true
+            }
+        }
+
+        let opts = BatchOptions {
+            context: 128,
+            streams: 1,
+            prefill: Some(16),
+            sink: Some(Arc::new(super::lines::CaptureSink::default())),
+            ..BatchOptions::default()
+        };
+        let backend = BatchedEngineBackend::start_with_link(opts, |_argv, _env, _shared| {
+            Ok(Arc::new(PanicOnSendLink { sent_ready: AtomicBool::new(false) }))
+        })
+        .expect("start backend");
+        let job = backend.submit_job(&[1, 2], &request(2), &SubmitOptions::new()).expect("submit job");
+
+        let done = backend.worker_done.wait(2.0);
+        let fatal = backend.fatal_text();
+        let closed = backend.shared.closed.is_set();
+        let ev = job.events.get_timeout(0.5);
+        let _ = backend.close();
+
+        assert!(done, "worker_done must be set when batch worker panics");
+        assert_eq!(fatal.as_deref(), Some(WORKER_FAILED));
+        assert!(closed, "shared.closed must be set when batch worker panics");
+        let ev = ev.expect("waiting job must receive terminal error event");
+        assert_eq!(ev.get("event").and_then(Value::as_str), Some("error"));
+        assert_eq!(ev.get("error").and_then(Value::as_str), Some(WORKER_FAILED));
+    }
+
+    #[test]
+    fn closer_runs_full_cleanup_and_returns_error_when_shutdown_fails() {
+        use crate::sched::job::PixelFiles;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SpyPixels {
+            closes: AtomicUsize,
+        }
+
+        impl PixelStore for SpyPixels {
+            fn write(&self, _images: &[crate::vision::VisionImage]) -> SchedResult<Box<dyn PixelFiles>> {
+                Err(SchedError::value("unused"))
+            }
+            fn close(&self) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct FailingShutdownLink {
+            joins: AtomicUsize,
+        }
+
+        impl EngineLink for FailingShutdownLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                Ok(())
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                None
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                None
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                Err(SchedError::Os { kind: "OSError", text: "injected shutdown failure".into() })
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                self.joins.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let pixels = Arc::new(SpyPixels { closes: AtomicUsize::new(0) });
+        let mut shared = Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(super::lines::CaptureSink::default()),
+        );
+        shared.pixels = pixels.clone();
+        let shared = Arc::new(shared);
+        let link = Arc::new(FailingShutdownLink { joins: AtomicUsize::new(0) });
+        let closer = Closer::new(shared.clone(), link.clone());
+
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = worker_exited.clone();
+        let shared_w = shared.clone();
+        let handle = std::thread::spawn(move || {
+            shared_w.closed.wait(5.0);
+            exited_flag.store(true, Ordering::SeqCst);
+        });
+        *lock(&closer.worker) = Some(handle);
+
+        let result = closer.close();
+        assert!(
+            matches!(&result, Err(SchedError::Os { kind: "OSError", text }) if text.contains("injected shutdown failure")),
+            "expected original shutdown error, got {result:?}"
+        );
+        assert_eq!(pixels.closes.load(Ordering::SeqCst), 1, "pixels.close() must run even when shutdown fails");
+        assert!(worker_exited.load(Ordering::SeqCst), "worker thread must be joined even when shutdown fails");
+        assert!(lock(&closer.worker).is_none(), "worker handle must be taken during close");
+        assert_eq!(link.joins.load(Ordering::SeqCst), 1, "join_reader(10.0) must run even when shutdown fails");
     }
 }

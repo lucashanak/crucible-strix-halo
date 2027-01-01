@@ -1,7 +1,9 @@
 //! server/hy4_structured.py: the Hy4-flash call grammar, xgrammar structural tags in the Hy4 tag form
 //! (server/hy4_format.py). The calls sit back-to-back with no separator inside <tool_calls>...</tool_calls>. A strict
 //! tool's value gets its schema's grammar: raw text for a string, JSON for another type.
-use super::{const_string, crash, function_name, is_strict, parameter_value, strict_arguments};
+use super::{
+    closed_argument, const_string, crash, function_name, is_strict, parameter_value_with, strict_call_content, TagBudget,
+};
 use crate::dict;
 use crate::error::ApiError;
 use crucible_chat::{Dict, Value};
@@ -24,34 +26,39 @@ fn argument_tag(key: &str, value: Option<Value>) -> Value {
     let begin = format!("{ARG_KEY}{key}{ARG_KEY_END}{ARG_VALUE}");
     match value {
         None => tag(&begin, any_text(ARG_VALUE_END), ARG_VALUE_END),
-        Some(value) => Value::Dict(dict! {
-            "type" => "sequence", "elements" => vec![const_string(&begin), value, const_string(ARG_VALUE_END)],
-        }),
+        Some(value) => closed_argument(&begin, value, ARG_VALUE_END),
     }
 }
 
 /// hy4_structured.call_format: one call of \`tool\`. A tool that is not strict takes any argument text.
 pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
+    call_format_with(tool, strict, &mut TagBudget::default())
+}
+
+pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget) -> Result<Value, ApiError> {
     let begin = format!("{CALL}{}", function_name(tool));
     if !strict {
         return Ok(tag(&begin, any_text(CALL_END), CALL_END));
     }
     let default = Value::Dict(dict! {"type" => "object", "properties" => Dict::new()});
     let root = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
-    let mut budget = super::grammar_work_budget();
-    let elements = strict_arguments(root, &mut budget, |key, schema, budget| {
-        Ok(argument_tag(key, parameter_value(schema, root, "tools", budget, ARG_VALUE_END)?))
+    let content = strict_call_content(root, tags, |key, schema, root, budget, tags, via_ref| {
+        Ok(argument_tag(key, parameter_value_with(schema, root, "tools", budget, ARG_VALUE_END, tags, via_ref)?))
     })?;
-    let content = if elements.is_empty() {
-        const_string("")
-    } else {
-        Value::Dict(dict! {"type" => "sequence", "elements" => elements})
-    };
     Ok(tag(&begin, content, CALL_END))
 }
 
 /// hy4_structured.tool_format: the format for tool_choice auto, required or named; None for none or no tools.
 pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Option<Value>, ApiError> {
+    tool_format_limited(tools, choice, parallel, &mut TagBudget::default())
+}
+
+pub(super) fn tool_format_limited(
+    tools: &[Value],
+    choice: &Value,
+    parallel: bool,
+    budget: &mut TagBudget,
+) -> Result<Option<Value>, ApiError> {
     if tools.is_empty() || choice.as_str() == Some("none") {
         return Ok(None);
     }
@@ -59,11 +66,11 @@ pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Op
     if matches!(choice, Value::Dict(_)) && named.is_none() {
         return Err(crash("TypeError", "the named tool choice has no name"));
     }
-    let tags = tools
-        .iter()
-        .filter(|tool| named.is_none_or(|n| function_name(tool) == n))
-        .map(|tool| call_format(tool, is_strict(tool)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let selected = tools.iter().filter(|tool| named.is_none_or(|n| function_name(tool) == n));
+    let tags = super::collect_tags(selected, false, |tool| call_format_with(tool, is_strict(tool), budget))?;
+    if tags.is_empty() {
+        return Err(crash("StopIteration", ""));
+    }
     let calls = Value::Dict(dict! {
         "type" => "tags_with_separator", "tags" => tags, "separator" => "", "at_least_one" => true,
         "stop_after_first" => named.is_some() || !parallel,
@@ -220,5 +227,11 @@ mod tests {
         let qwen = chat_form(&body, None).unwrap().unwrap();
         let text = qwen.get("spec").and_then(Value::as_str).unwrap();
         assert!(text.contains("<tool_call>") && !text.contains(CALLS));
+    }
+
+    #[test]
+    fn missing_named_choice_is_refused_instead_of_empty_tags() {
+        let missing = v(r#"{"type": "function", "function": {"name": "missing"}}"#);
+        assert!(tool_format(&[v(READ)], &missing, true).is_err());
     }
 }

@@ -24,6 +24,7 @@
 #include "draft_caps.h"
 #include "draft_tally.h"
 #include "prefill_batch_plan.h"
+#include "prompt_matches.h"
 #include "serve_protocol.h"
 #include <algorithm>
 #include <array>
@@ -258,6 +259,13 @@ class BatchSession {
     const int cap = PackedPassRowCap(pass_rows_, wide_from_, decoders);
     return wide_from_ > 0 ? std::min(engine_max_pass_rows_, cap) : cap;
   }
+  // Largest packed verification pass width reachable for 1..slots_ active decoders (non-monotonic caps,
+  // e.g. Qwen4 C=3 at 24 vs C=4 at 16, require scanning 1..slots_ rather than only PackedCap(slots_)).
+  int MaxPackedCap() const {
+    int cap = 0;
+    for (int c = 1; c <= slots_; ++c) cap = std::max(cap, PackedCap(c));
+    return std::max(pass_rows_, cap);
+  }
 
   // One packed verification pass over every listed request (G6d). Speculative requests propose drafts within
   // their row caps; plain requests take one row. Each request's output equals its solo steps.
@@ -306,7 +314,7 @@ class BatchSession {
     uint64_t owner = id;  // the owner of its slot points: an append gets its own, as a new request does
     const int slot;
     const uint64_t generation;
-    const ServeRequest options;
+    ServeRequest options;  // the end of the request moves it to its tail (FinishedTail); no other step changes it
     int last = -1;
     bool forked = false;
     double tok_conf = 0;
@@ -367,11 +375,13 @@ class BatchSession {
     // A native prompt's tenant deliberately omits the decode width. Its partial page must
     // never enter the prefix tree after even one routed row has been written to the tail.
     bool PrivateDecode() const { return options.NativePrompt() || Route(phase) != Route(options.Initial()); }
+    // `penalties`: a history to use in place of a new one of the prompt (Append).
     Request(uint64_t id, int slot, uint64_t generation, const ServeRequest& options,
-            std::shared_ptr<Constraint> grammar = nullptr)
+            std::shared_ptr<Constraint> grammar = nullptr, std::optional<sampling::PenaltyHistory> penalties = {})
         : id(id), slot(slot), generation(generation), options(WithGrammar(options, std::move(grammar))),
           spec(options.spec > 0 && options.max_tokens > 1),
-          penalties(sampling::RequestPenalties(options.ids, options.sampling, options, kVocab)),
+          penalties(penalties ? std::move(*penalties)
+                              : sampling::RequestPenalties(options.ids, options.sampling, options, kVocab)),
           phase(options.Initial()) {}
     static ServeRequest WithGrammar(const ServeRequest& options, std::shared_ptr<Constraint> grammar) {
       ServeRequest copy = options;
@@ -534,17 +544,19 @@ class BatchSession {
   // One prefill launch: its rows, its joins and the save points in it.
   struct LaunchPlan {
     int step = 0, rows = 0;
-    bool bulk = false;
-    bool merges = false;  // whole grid chunks may share this launch
+    bool bulk = false, merged = false;  // merged: whole grid chunks can merge, here and in the launches after it
+    bool merges = false;                // whole grid chunks may share a launch of this pass
     std::optional<JoinedLaunch> joined;
     size_t pre = 0;  // the end Pre point that a chunk end can still save (0: none)
     bool pre_cut = false, header_cut = false;
+    size_t paged_cut = 0;  // the page boundary inside the launch whose state the engine copies (PlanPagedCut; 0: none)
     // A shorter launch keeps no join and no cut.
     void Limit(int limit) {
       if (limit >= rows) return;
       rows = limit;
       joined.reset();
       pre_cut = header_cut = false;
+      paged_cut = 0;
     }
   };
   // the Pre point at `pre` (inside the launch that just ran) from the cut buffer.
@@ -590,6 +602,15 @@ class BatchSession {
   }
   std::vector<int> Key(const ServeRequest& request, std::span<const int> tokens) const {
     return cache_.key ? cache_.key(request, tokens) : RequestCacheKey(request, tokens);
+  }
+  // Whether the key of the request's tokens is the tokens themselves.
+  bool TokensAreKey(const ServeRequest& request) const {
+    return request.images.empty() && (!cache_.key || cache_.text_key);
+  }
+  // The whole prompt's key for one decision. `request` and the states of the slots must not change while it lives.
+  PromptMatches Matches(const ServeRequest& request) const {
+    if (TokensAreKey(request)) return PromptMatches(std::span<const int>(request.ids));
+    return PromptMatches(Key(request, request.ids));
   }
   // a prompt state at `point` resumes a prompt of `length` tokens as a cold prefill does (bulk rows, no
   // small-row head): on a core-part cut (fix1), or off it where the QSA union tiles keep their 4-row grid and more than
@@ -643,8 +664,8 @@ class BatchSession {
   void OpenPagedSlot(uint64_t id, int slot, const ServeRequest& request, PagedOpen& paged);
   BatchCacheHooks::PdRestore ClaimPrompt(uint64_t id, const ServeRequest& submitted, int& slot, OpenPlan& plan,
                                          PagedOpen& paged, std::unique_ptr<ServeRequest>& local);
-  void PlanResume(int slot, const ServeRequest& request, OpenPlan& plan);
-  LedgerTiers NearestTiers(const ServeRequest& request, const AddonSet& addons, const std::vector<int>& key) const;
+  void PlanResume(int slot, const ServeRequest& request, const PromptMatches& prompt, OpenPlan& plan);
+  LedgerTiers NearestTiers(const ServeRequest& request, const AddonSet& addons, const PromptMatches& prompt) const;
   void OpenOnDevice(const ServeRequest& request, const OpenPlan& plan, const PagedOpen& paged,
                     const BatchCacheHooks::PdRestore& pd_restore, std::unique_ptr<Request>& state);
   void LeaveSlotState(int slot, const ServeRequest& request, const OpenPlan& plan);
@@ -666,13 +687,15 @@ class BatchSession {
   size_t PlainStateTokens(const ServeRequest& request) const;
 
   // batch_session_slots.h: the slot of a request and the states that a slot keeps
-  int FreeSlot(const ServeRequest& request) const;
-  bool Resumable(int slot, const ServeRequest& request, const std::vector<int>& key) const;
-  std::tuple<int, size_t, uint64_t> Affinity(int slot, const ServeRequest& request, const std::vector<int>& key) const;
-  std::optional<int> Checkpoint(int slot, const ServeRequest& request, const std::vector<int>& key) const;
+  int FreeSlot(const ServeRequest& request, const PromptMatches& prompt) const;
+  bool Resumable(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
+  std::tuple<int, size_t, uint64_t> Affinity(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
+  std::optional<int> Checkpoint(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
   size_t BulkEnd(size_t length) const;
-  std::optional<int> BestPoint(int slot, const ServeRequest& request, std::span<const int> key) const;
-  bool PointFits(const ServeRequest& request, std::span<const int> key, const SlotCheckpoint& point) const;
+  std::optional<int> BestPoint(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
+  template <class Accept>
+  std::optional<int> BestPoint(int slot, const ServeRequest& request, const PromptMatches& prompt, Accept accept) const;
+  bool PointFits(const ServeRequest& request, size_t length, const SlotCheckpoint& point) const;
   bool KeepFrontierAt(Request& state, size_t cursor, bool from_cut);
   void GuardFrontiers(int slot, const ServeRequest& request, const std::optional<BatchResident>& resident,
                       std::optional<int> point);
@@ -682,18 +705,19 @@ class BatchSession {
                       std::shared_ptr<const PromptOutputs> outputs = nullptr, size_t cut = 0);
 
   // batch_session_copies.h: the points that a request copies from another slot
-  std::optional<std::pair<int, int>> HeaderDonor(const Request& state, int own) const;
-  void HeaderCopy(Request& state);
-  std::optional<std::pair<int, int>> TwinDonor(const Request& state) const;
-  bool TwinCopy(Request& state);
-  bool SharedFrontierCopy(Request& state, size_t over);
-  std::optional<std::pair<int, int>> Donor(int slot, const ServeRequest& request, const std::vector<int>& key,
+  std::optional<std::pair<int, int>> HeaderDonor(const Request& state, int own, const PromptMatches& prompt) const;
+  void HeaderCopy(Request& state, const PromptMatches& prompt);
+  std::optional<std::pair<int, int>> TwinDonor(const Request& state, const PromptMatches& prompt) const;
+  bool TwinCopy(Request& state, std::optional<std::pair<int, int>> donor);
+  bool SharedFrontierCopy(Request& state, size_t over, const PromptMatches& prompt);
+  std::optional<std::pair<int, int>> Donor(int slot, const ServeRequest& request, const PromptMatches& prompt,
                                            std::span<const int> excluded = {}) const;
   BatchRestore CopyFrontier(int slot, const ServeRequest& request, std::pair<int, int> donor);
 
   // batch_session_launch.h: the rows, joins and save points of one prefill launch
   LaunchPlan PlanLaunch(const Request& state, bool alone, bool one_lane = false) const;
   int CorePointRows(const Request& state, int step, int rows) const;
+  bool MergesChunks(const Request& state, const LaunchPlan& launch) const;
   std::pair<int, std::optional<JoinedLaunch>> PlanRows(const Request& state, const LaunchPlan& launch, size_t point,
                                                        bool capture_cut) const;
   void PlanSavePoints(const Request& state, bool alone, LaunchPlan& launch) const;
@@ -707,6 +731,8 @@ class BatchSession {
   size_t HeaderPoint(const Request& state, int step) const;
   bool PreEndExact(const Request& state, int step) const;
   bool PreCutReady(const Request& state, bool alone) const;
+  void PlanPagedCut(const Request& state, bool alone, LaunchPlan& launch) const;
+  bool PagedCutReady(const Request& state, const LaunchPlan& launch, int cut, bool alone) const;
   size_t PreCutWindow(const Request& state, int step, size_t pre) const;
   static bool SplitAtCapture(size_t capture, size_t launch_end, size_t point);
   JoinedLaunch JoinLaunch(const Request& state, int step, bool capture_cut = true) const;
@@ -740,6 +766,7 @@ class BatchSession {
                                       const std::vector<std::pair<int32_t, int32_t>>& pages);
   void AdvancePrompt(Request& state, int rows, bool checkpoint);
   void KeepPagedPrompt(const Request& state, bool checkpoint);
+  void SavePagedCut(const Request& state, const LaunchPlan& launch);
   void SaveChunkEnd(Request& state, const LaunchPlan& launch, double start);
   void KeepForkOutputs(Request& state, int greedy, int row);
   std::vector<BatchEvent> ResumeEnd(Request& state);
@@ -765,8 +792,9 @@ class BatchSession {
                                                            const std::vector<int>& firsts,
                                                            const std::vector<VerifySpan>& spans, int rows);
   int Sample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved = nullptr,
-             sampling::ShortlistPackets packets = {});
-  int ConstrainedSample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved);
+             sampling::ShortlistPackets packets = {}, std::span<const uint32_t> prefilled_mask = {});
+  int ConstrainedSample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved,
+                        std::span<const uint32_t> prefilled_mask = {});
 
   // batch_session_publish.h: token publication and the end of a request
   void PublishOutputs(const std::vector<StepOutput>& outputs, std::vector<BatchEvent>& events);

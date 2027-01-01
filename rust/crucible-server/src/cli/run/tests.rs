@@ -444,7 +444,12 @@ impl super::super::sd_notify::WatchTarget for SpyWatch {
 
 struct SpyStartup {
     argv: Vec<String>,
+    stdout: String,
     stderr: String,
+    stderr_only: String,
+    stderr_is_tty: bool,
+    stderr_columns: Option<usize>,
+    stderr_at_tokenizer: Option<String>,
     engine_options: Vec<String>,
     updates_disabled: Option<bool>,
     answer_room: Option<i64>,
@@ -456,16 +461,23 @@ struct SpyStartup {
     write_budget: Option<i64>,
     backend_log_prefix_cache: Option<bool>,
     backend_paged_kv_pool: Option<bool>,
+    backend_step_width: Option<i64>,
+    backend_context: Option<i64>,
     tokenizer_reuses_pieces: Option<bool>,
+    tokenizer_system_prompt: Option<String>,
     backend_session_replay: Option<bool>,
     vision_family: Option<String>,
     vision_max_pixels: Option<i64>,
     service_has_vision: Option<bool>,
     service_max_body_mib: Option<i64>,
     service_extend_tool_tails: Option<bool>,
+    service_allowed_hosts: Option<Option<crate::hosts::Allowed>>,
+    uid: u32,
+    container_markers: Vec<String>,
     host_memory: Option<super::super::uma_fit::HostMemory>,
     home: Option<String>,
     env_extra: std::collections::HashMap<String, String>,
+    identity_flags: Option<Value>,
     serve_error: Option<crate::cli::startup::Raised>,
     closed_objs: Vec<&'static str>,
 }
@@ -474,7 +486,12 @@ impl SpyStartup {
     fn new(argv: Vec<String>) -> Self {
         Self {
             argv,
+            stdout: String::new(),
             stderr: String::new(),
+            stderr_only: String::new(),
+            stderr_is_tty: false,
+            stderr_columns: None,
+            stderr_at_tokenizer: None,
             engine_options: Vec::new(),
             updates_disabled: None,
             answer_room: None,
@@ -486,16 +503,23 @@ impl SpyStartup {
             write_budget: None,
             backend_log_prefix_cache: None,
             backend_paged_kv_pool: None,
+            backend_step_width: None,
+            backend_context: None,
             tokenizer_reuses_pieces: None,
+            tokenizer_system_prompt: None,
             backend_session_replay: None,
             vision_family: None,
             vision_max_pixels: None,
             service_has_vision: None,
             service_max_body_mib: None,
             service_extend_tool_tails: None,
+            service_allowed_hosts: None,
+            uid: 1000,
+            container_markers: Vec::new(),
             host_memory: None,
             home: None,
             env_extra: std::collections::HashMap::new(),
+            identity_flags: None,
             serve_error: None,
             closed_objs: Vec::new(),
         }
@@ -515,6 +539,11 @@ impl SpyStartup {
         self.env_extra.insert(key.to_string(), value.to_string());
         self
     }
+
+    fn with_container_markers(mut self, markers: Vec<String>) -> Self {
+        self.container_markers = markers;
+        self
+    }
 }
 
 impl Startup for SpyStartup {
@@ -524,7 +553,7 @@ impl Startup for SpyStartup {
     fn columns(&self) -> usize { 80 }
     fn pid(&self) -> i64 { 1 }
     fn cwd(&self) -> PathBuf { std::env::temp_dir() }
-    fn uid(&self) -> u32 { 1000 }
+    fn uid(&self) -> u32 { self.uid }
     fn root(&self) -> PathBuf { std::env::temp_dir() }
     fn env(&self, name: &str) -> Option<String> {
         if let Some(v) = self.env_extra.get(name) {
@@ -532,12 +561,20 @@ impl Startup for SpyStartup {
         }
         if name == "HOME" { self.home.clone() } else { None }
     }
-    fn env_pop(&mut self, _name: &str) -> Option<String> { None }
-    fn env_set(&mut self, _name: &str, _value: &str) {}
-    fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
+    fn env_pop(&mut self, name: &str) -> Option<String> { self.env_extra.remove(name) }
+    fn env_set(&mut self, name: &str, value: &str) { self.env_extra.insert(name.into(), value.into()); }
+    fn write(&mut self, stream: Stream, text: &str) {
+        match stream {
+            Stream::Stdout => self.stdout.push_str(text),
+            Stream::Stderr => self.stderr_only.push_str(text),
+        }
+        self.stderr.push_str(text);
+    }
+    fn stderr_is_tty(&self) -> bool { self.stderr_is_tty }
+    fn stderr_columns(&self) -> Option<usize> { self.stderr_columns }
     fn log(&self) -> super::super::sd_notify::LogFn { Arc::new(|_| {}) }
     fn host_memory(&self) -> Option<super::super::uma_fit::HostMemory> { self.host_memory.clone() }
-    fn container_markers(&mut self) -> Vec<String> { vec![] }
+    fn container_markers(&mut self) -> Vec<String> { self.container_markers.clone() }
     fn tower_fault(&mut self, checkpoint: &str) -> R<Option<String>> {
         Ok(formats::tower_fault(Path::new(checkpoint)).map(str::to_string))
     }
@@ -547,12 +584,18 @@ impl Startup for SpyStartup {
     fn draft_capture(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("cap") }
     fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
     fn tokenizer(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+        self.stderr_at_tokenizer = Some(self.stderr_only.clone());
         self.tokenizer_reuses_pieces = Some(super::super::native_tokenizer::pieces::reuse_in(&call));
+        if let Some(A::V(Value::Str(text))) = call.get("system_prompt") {
+            self.tokenizer_system_prompt = Some(text.clone());
+        }
         Ok("tok")
     }
     fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
     fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
         let int = |v: Option<&A<Self::Obj>>| match v { Some(A::V(Value::Int(n))) => Some(*n), _ => None };
+        self.backend_step_width = int(call.get("streams"));
+        self.backend_context = int(call.args.get(2));
         self.cache_mib = int(call.get("conversation_cache_mib").or_else(|| call.args.get(3)));
         self.max_temp = int(call.get("state_disk_max_temp_c"));
         self.write_budget = int(call.get("state_write_gib_per_day"));
@@ -606,13 +649,43 @@ impl Startup for SpyStartup {
         if let Some(A::V(Value::Bool(v))) = call.get("extend_tool_tails") {
             self.service_extend_tool_tails = Some(*v);
         }
+        self.service_allowed_hosts = call.get("allowed_hosts").map(|arg| match arg {
+            A::V(Value::Null) => None,
+            A::Tuple(items) => Some(
+                items
+                    .iter()
+                    .map(|entry| match entry {
+                        A::Tuple(pair) if pair.len() == 2 => {
+                            let host = match &pair[0] {
+                                A::V(Value::Str(s)) => s.clone(),
+                                other => panic!("unexpected allowed_hosts name: {other:?}"),
+                            };
+                            let port = match &pair[1] {
+                                A::V(Value::Str(s)) => Some(s.clone()),
+                                A::V(Value::Null) => None,
+                                other => panic!("unexpected allowed_hosts port: {other:?}"),
+                            };
+                            (host, port)
+                        }
+                        other => panic!("unexpected allowed_hosts entry: {other:?}"),
+                    })
+                    .collect(),
+            ),
+            other => panic!("unexpected allowed_hosts arg: {other:?}"),
+        });
         Ok("service")
+    }
+    fn set_identity(&mut self, _service: &Self::Obj, _checkpoint: &str, _load_seconds: f64, flags: Value) -> R<()> {
+        self.identity_flags = Some(flags);
+        Ok(())
     }
     fn handler_for(&mut self, _service: &Self::Obj) -> R<Self::Obj> { Ok("handler") }
     fn bind_server(&mut self, _host: Ip, _port: i64, _handler: &Self::Obj) -> R<Self::Obj> { Ok("server") }
     fn backend_fit(&mut self, _backend: &Self::Obj) -> R<Option<memory_fit::MemoryFit>> { Ok(None) }
     fn memory_holders_now(&mut self, _backend: &Self::Obj) -> R<Option<Vec<memory_fit::Holder>>> { Ok(None) }
-    fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> { Ok((None, None)) }
+    fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> {
+        Ok((self.backend_step_width, self.backend_context))
+    }
     fn update_check(&mut self, _version: &str, _label: &str, disabled: bool) -> R<()> {
         self.updates_disabled = Some(disabled);
         Ok(())
@@ -691,6 +764,20 @@ fn tool_loop_guard_defaults_and_exact_bypass() {
     assert_eq!(guard(&["--thinking-loop-guard", "off"], &[]), Some(true));
     assert_eq!(guard(&[], &exact), Some(false));
     assert_eq!(guard(&["--tool-loop-guard", "on"], &exact), Some(false));
+}
+
+#[test]
+fn identity_reports_the_kv_cache_dtype_that_the_engine_reads() {
+    let reported = |args: &[&str], env: &[(&str, &str)]| {
+        let flags = startup_options(args, env).identity_flags.expect("the start gives the identity flags");
+        flags.get("crucible_kv_cache_dtype").and_then(Value::as_str).map(str::to_string)
+    };
+    assert_eq!(reported(&[], &[]), None);
+    for dtype in ["fp16", "q8", "q8-q4_1"] {
+        assert_eq!(reported(&["--kv-cache-dtype", dtype], &[]).as_deref(), Some(dtype));
+        assert_eq!(reported(&[], &[("CRUCIBLE_QSA_KV_QUANT", dtype)]).as_deref(), Some(dtype));
+    }
+    assert_eq!(reported(&["--kv-cache-dtype", "q8"], &[("CRUCIBLE_QSA_KV_QUANT", "fp16")]).as_deref(), Some("q8"));
 }
 
 #[test]
@@ -1190,6 +1277,41 @@ fn qsa_checkpoint(tag: &str, model: &str, weights_gib: u64) -> Scratch {
 }
 
 #[test]
+fn lora_direct_start_checks_the_same_memory_boundary_and_requires_valid_files_without_a_probe() {
+    use crate::cli::moe_fit::MoeFit;
+    use crate::cli::uma_fit::{self, HostMemory, MemoryClass, QsaLayout};
+    let dir = crate::testkit::TestDir::checkpoint("lora-direct", FamilyId::FlashNext);
+    dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":21474836480}}"#);
+    let adapter = dir.0.join("adapter");
+    std::fs::create_dir(&adapter).unwrap();
+    let flag = format!("--lora={}", adapter.display());
+    let args = ["crucible-server", dir.0.to_str().unwrap(), "--no-update-check", "--no-vision", "--ctx=8192",
+        "--mtp-window=0", "--prefill=0", "--conversation-cache-mib=2048", "--host-reserve-mib=8192"].map(String::from);
+    let mut invalid = SpyStartup::new(args.to_vec());
+    invalid.argv.push(flag.clone());
+    assert_eq!(main(&mut invalid), Flow::Exit(2));
+    assert!(invalid.stderr.contains("--lora"));
+    uma_fit::lora_tests::write_gate(&adapter, false);
+    let base = MoeFit::resolve(None, Some(0), false);
+    let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(&dir.0, 0, None, base, false, None).unwrap();
+    for serial in [false, true] {
+        let layout = QsaLayout { streams: 1, ctx: 8192, reserve_mib: 8192, cache_mib: 2048,
+            static_backend: serial, ..Default::default() };
+        let bytes = layout.budget(&dir.0, &fp, storage, moe).total();
+        let host = HostMemory { mem_total_kb: Some(128 << 20), mem_available_kb: Some(120 << 20),
+            hard_cap_kb: Some(bytes.div_ceil(1024)), kfd_gfx: vec![], class: MemoryClass::Full128G };
+        let mut argv = args.to_vec();
+        if serial { argv.push("--serial".into()); }
+        let mut stock = SpyStartup::new(argv.clone()).with_host_memory(host.clone());
+        assert_eq!(main(&mut stock), Flow::Return(0), "{}", stock.stderr);
+        argv.push(flag.clone());
+        let mut adapted = SpyStartup::new(argv).with_host_memory(host);
+        assert_eq!(main(&mut adapted), Flow::Exit(2), "{}", adapted.stderr);
+        assert!(adapted.stderr.contains("UMA memory fit"), "{}", adapted.stderr);
+    }
+}
+
+#[test]
 fn opt_in_unknown_family_keeps_a_valid_preflight_layout() {
     use super::super::uma_fit::{HostMemory, MemoryClass};
     let dir = qsa_checkpoint("fallback", "qwen3_next", 20);
@@ -1215,7 +1337,8 @@ proptest::proptest! {
     #[test]
     fn qsa_replay_admitted_layouts_across_host_and_device_limits(
         flash: bool, weights in 16u64..=92, total in 88u64..=128, free in 20u64..=128,
-        cap in proptest::option::of(20u64..=128), vision: bool, streams in 1..=16i64,
+        cap in proptest::option::of(20u64..=128), vision: bool,
+        streams in proptest::prop_oneof![1i64..=16, 17i64..=65536],
         ctx in 4096..=262_144i64, reserve in 1..=20i64, floor in 0..=32u64,
     ) {
         use super::super::uma_fit::{classify_mem_kb, HostMemory};
@@ -1299,13 +1422,9 @@ fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
         .unwrap();
         let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_96.clone());
         let flow = main(&mut spy);
-        if streams == "1" {
-            assert_eq!(flow, Flow::Return(0), "{}", spy.stderr);
-            assert!(spy.engine_options.iter().any(|o| o == "--dflash-tree"));
-        } else {
-            assert_eq!(flow, Flow::Exit(2));
-            assert!(spy.stderr.contains("--dflash-tree"));
-        }
+        assert_eq!(flow, Flow::Return(0), "{}", spy.stderr);
+        assert_eq!(spy.backend_step_width, Some(1));
+        assert!(spy.engine_options.iter().any(|o| o == "--dflash-tree"));
     }
     let argv = ["crucible", "--offline", "--no-state-dir", ink_s, "--dflash", ink_s].map(String::from);
     let prepared = super::super::zero_config::prepare_serve_with(&argv, None, &host_96, &Default::default(), &Default::default()).unwrap();
@@ -1340,11 +1459,11 @@ fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
 fn qsa_replay_colocated_vision() {
     use super::super::uma_fit::{HostMemory, MemoryClass};
     let host = HostMemory {
-        mem_total_kb: Some(128 << 20), mem_available_kb: Some(54 << 20),
+        mem_total_kb: Some(128 << 20), mem_available_kb: Some(55 << 20),
         hard_cap_kb: None,
         kfd_gfx: vec![], class: MemoryClass::Full128G,
     };
-    let dir = qsa_checkpoint("colocated-54", "qwen4_moe", 20);
+    let dir = qsa_checkpoint("colocated-55", "qwen4_moe", 20);
     replay_qsa(&dir.0, &host, &["--streams=3", "--ctx=524288", "--vision", "--fit=off",
         "--admission-reserve-mib=20480"]).unwrap();
 }
@@ -1367,7 +1486,13 @@ fn qsa_replay_hard_caps_limit_cache_and_reject_oversized_text() {
         std::fs::write(dev.join("mem_info_gtt_total"), (gtt << 30).to_string()).unwrap();
         std::fs::write(dev.join("mem_info_gtt_used"), (10u64 << 30).to_string()).unwrap();
         let host = uma_fit::probe_host(root, root);
-        replay_qsa(root, &host, &["--streams=2", "--ctx=262144"]).unwrap();
+        // At 50 GiB, the joined prefill copy can force a narrower step. Keep the context.
+        replay_qsa(root, &host, &["--streams=65536", "--ctx=262144"]).unwrap();
+        replay_qsa(root, &host, &["--streams=2", "--ctx=262144", "--mtp-window=4096"]).unwrap();
+        if crate::cli::stage_fit::uses_paged_cut(None) {
+            let err = replay_qsa(root, &host, &["--streams=2", "--ctx=262144"]).unwrap_err();
+            assert!(err.contains("50.0 GiB budget"), "{err}");
+        }
         let err = replay_qsa(root, &host, &["--no-vision", "--conversation-cache-mib=16384"]).unwrap_err();
         assert!(err.contains("50.0 GiB budget"), "{err}");
         assert_eq!(uma_fit::effective_budget_bytes(&host), Some(50 << 30));
@@ -1400,9 +1525,10 @@ fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
     // Exact mode uses the FP32 indexer pool and omits the EXL3 head screen.
     let narrow = std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() == Ok("8");
     let (paged_need, static_need) = if std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") {
-        (if narrow { "needs 54.1 GiB" } else { "needs 54.2 GiB" }, "needs 75.4 GiB")
+        (if narrow { "needs 54.6 GiB" } else { "needs 54.7 GiB" }, "needs 75.9 GiB")
     } else {
-        (if narrow { "needs 53.9 GiB" } else { "needs 54.0 GiB" }, "needs 74.5 GiB")
+        let cut = crate::cli::stage_fit::uses_paged_cut(None);
+        (if narrow && !cut { "needs 54.4 GiB" } else { "needs 54.5 GiB" }, "needs 75.0 GiB")
     };
     for fit in ["off", "auto"] {
         let mut spy = serve(fit, 64);
@@ -1954,9 +2080,9 @@ fn the_tokenizer_reuses_pieces_where_the_engine_can_continue_a_conversation() {
         ("dsv41", DSV41, off, true, true),
         ("glm5", GLM5, off, true, true),
         ("muse", MUSE, &[], false, true),
-        ("muse-off", MUSE, off, false, false),
+        ("muse-off", MUSE, off, true, true),
         ("inkling", INKLING, &[], false, true),
-        ("inkling-off", INKLING, off, false, false),
+        ("inkling-off", INKLING, off, true, true),
         ("hy4", r#"{"model_type":"hy_v4_flash"}"#, &[], false, false),
     ] {
         let dir = Scratch::new(&format!("pieces-{tag}"));
@@ -1968,6 +2094,31 @@ fn the_tokenizer_reuses_pieces_where_the_engine_can_continue_a_conversation() {
         assert_eq!(spy.cache_mib == Some(0) && spy.backend_paged_kv_pool == Some(true), pool_only, "{tag}");
         assert_eq!(spy.tokenizer_reuses_pieces, Some(pieces), "{tag}");
     }
+}
+
+#[test]
+fn dflash_adaptive_requires_linear_muse_glimmer_and_reaches_plugin() {
+    let dir = Scratch::new("mg-dflash-adaptive");
+    let ckpt = dir.0.to_str().unwrap();
+    let run = |extra: &[&str], expected| {
+        let mut argv = vec!["crucible".into(), ckpt.into(), "--no-update-check".into(), "--streams".into(), "4".into()];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let mut spy = SpyStartup::new(argv);
+        assert_eq!(main(&mut spy), expected, "{}", spy.stderr);
+        if expected == Flow::Exit(2) {
+            assert!(spy.stderr.contains("--dflash-adaptive"), "{}", spy.stderr);
+        }
+        spy.engine_options.iter().any(|o| o == "--dflash-adaptive")
+    };
+    let config = dir.0.join("config.json");
+    std::fs::write(&config, r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#).unwrap();
+    assert!(!run(&["--dflash", ckpt], Flow::Return(0)));
+    let adaptive = ["--dflash", ckpt, "--dflash-adaptive"];
+    assert!(run(&adaptive, Flow::Return(0)));
+    run(&["--dflash-adaptive"], Flow::Exit(2));
+    run(&["--dflash", ckpt, "--dflash-tree", "--dflash-adaptive"], Flow::Exit(2));
+    std::fs::write(&config, r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+    run(&adaptive, Flow::Exit(2));
 }
 
 #[test]
@@ -1985,12 +2136,12 @@ fn muse_glimmer_dflash_tree_caps_streams_at_8() {
     ]);
     assert_eq!(main(&mut spy_ok), Flow::Return(0), "stderr={}", spy_ok.stderr);
 
-    let mut spy_bad = SpyStartup::new(vec![
+    let mut oversized = SpyStartup::new(vec![
         "crucible".into(), ckpt.clone(), "--no-update-check".into(),
         "--dflash".into(), ckpt, "--dflash-tree".into(), "--streams".into(), "9".into(),
     ]);
-    assert_eq!(main(&mut spy_bad), Flow::Exit(2), "expected --streams 9 with --dflash-tree to be rejected");
-    assert!(spy_bad.stderr.contains("--dflash-tree"), "stderr={}", spy_bad.stderr);
+    assert_eq!(main(&mut oversized), Flow::Return(0), "{}", oversized.stderr);
+    assert_eq!(oversized.backend_step_width, Some(1));
 }
 
 #[test]
@@ -2123,8 +2274,98 @@ fn admission_reserve_mib_forwards_only_to_supporting_backends() {
 }
 
 #[test]
+fn system_prompt_file_loads_trims_expands_user_and_reaches_the_tokenizer() {
+    let dir = Scratch::new("system-prompt-cli");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    std::fs::write(dir.0.join("prompt.txt"), "  \n\tRULE ONE\n  ").unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--no-update-check".into(),
+        "--no-vision".into(),
+        "--system-prompt-file".into(),
+        "~/prompt.txt".into(),
+    ])
+    .with_home(dir.0.to_string_lossy().into_owned());
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt.as_deref(), Some("RULE ONE"));
+    assert!(spy.stderr.contains("System prompt file: on"), "stderr={}", spy.stderr);
+
+    // A regular file of the maximum size is accepted; defaults leave the tokenizer argument empty.
+    let max_file = dir.0.join("max.txt");
+    std::fs::write(&max_file, vec![b'a'; SYSTEM_PROMPT_FILE_MAX as usize]).unwrap();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--no-update-check".into(),
+        "--no-vision".into(),
+        "--system-prompt-file".into(),
+        max_file.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt.as_deref().map(str::len), Some(SYSTEM_PROMPT_FILE_MAX as usize));
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt,
+        "--no-update-check".into(),
+        "--no-vision".into(),
+    ]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt, None);
+    assert!(!spy.stderr.contains("System prompt file: on"), "stderr={}", spy.stderr);
+}
+
+#[test]
+fn system_prompt_file_rejects_bad_files_before_start() {
+    let dir = Scratch::new("system-prompt-bad");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let run = |path: &str| {
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--no-update-check".into(),
+            "--no-vision".into(),
+            "--system-prompt-file".into(),
+            path.into(),
+        ]);
+        let flow = main(&mut spy);
+        (flow, spy.stderr)
+    };
+    let empty = dir.0.join("empty.txt");
+    std::fs::write(&empty, b"").unwrap();
+    let blank = dir.0.join("blank.txt");
+    std::fs::write(&blank, " \t\n ").unwrap();
+    let big = dir.0.join("big.txt");
+    std::fs::write(&big, vec![b'a'; SYSTEM_PROMPT_FILE_MAX as usize + 1]).unwrap();
+    let bad_utf8 = dir.0.join("bad.txt");
+    std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+    let valid = dir.0.join("valid.txt");
+    std::fs::write(&valid, b"RULE").unwrap();
+    let link = dir.0.join("link.txt");
+    std::os::unix::fs::symlink(&valid, &link).unwrap();
+    for (name, path) in [
+        ("missing", dir.0.join("missing.txt")),
+        ("directory", dir.0.clone()),
+        ("empty", empty),
+        ("whitespace", blank),
+        ("oversized", big),
+        ("non-utf8", bad_utf8),
+        ("non-regular", PathBuf::from("/dev/null")),
+        ("symlink", link),
+    ] {
+        let path = path.to_string_lossy().into_owned();
+        let (flow, stderr) = run(&path);
+        assert_eq!(flow, Flow::Exit(2), "{name}: {stderr}");
+        assert!(stderr.contains("--system-prompt-file"), "{name}: {stderr}");
+    }
+}
+
+#[test]
 fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
-    let plan = Plan {
+    let mut plan = Plan {
         serial: false,
         systemd: false,
         stall: 50,
@@ -2189,12 +2430,13 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         api_key_file: Some("/secret/api_key.txt".into()),
         open_in_container: false,
         no_update_check: true,
+        system_prompt: Some("RULE".into()),
     };
     let env = |k: &str| match k {
         "CRUCIBLE_EXACT" => Some("1".into()),
         "CRUCIBLE_MOE_TOP_K" => Some("12".into()),
         "CRUCIBLE_MOE_ALPHA_NORM" => Some("1".into()),
-        "CRUCIBLE_KV_CACHE_DTYPE" => Some("bf16".into()),
+        "CRUCIBLE_QSA_KV_QUANT" => Some("q8-q4_1".into()),
         "CRUCIBLE_PLE_HOST" => Some("1".into()),
         "CRUCIBLE_ABLATE" => Some("/secret/ablate.bin".into()),
         "CRUCIBLE_NEMO_TRUNK" => Some("/secret/trunk/dir".into()),
@@ -2212,9 +2454,11 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         "pd.json",
         "adapter.safetensors",
         "dflash/model",
+        "RULE",
     ] {
         assert!(!serialized.contains(forbidden), "leaked {forbidden} in {serialized}");
     }
+    assert!(matches!(flags.get("system_prompt_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("dflash_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("dflash_tree"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("lora_enabled"), Some(Value::Bool(true))));
@@ -2224,11 +2468,17 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
     assert!(matches!(flags.get("crucible_exact"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("tool_loop_guard"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_moe_top_k"), Some(Value::Int(12))));
-    assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "bf16"));
+    assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "q8-q4_1"));
     assert!(matches!(flags.get("crucible_ablate_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_nemo_trunk_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_pd_config_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("prefill_checkpoint_interval"), Some(Value::Int(4096))));
+
+    plan.engine_options = vec!["--dflash".into(), "/draft".into(), "--dflash-adaptive".into()];
+    let fast = plan.identity_flags(false, false, false, |_| None);
+    let exact = plan.identity_flags(false, false, false, env);
+    assert!(matches!(fast.get("dflash_adaptive"), Some(Value::Bool(true))));
+    assert!(matches!(exact.get("dflash_adaptive"), Some(Value::Bool(false))));
 }
 
 #[test]
@@ -2237,6 +2487,8 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
         ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
         ("flashnext", r#"{"model_type":"qwen4_exp"}"#),
         ("glm", r#"{"model_type":"glm5_next"}"#),
+        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
+        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
         ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
     ];
     for &(tag, cfg) in paged_cases {
@@ -2298,20 +2550,6 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
     ]);
     assert_eq!(main(&mut spy_split), Flow::Exit(2), "split QSA should fail");
 
-    // Non-paged families (Inkling 2 Mini, Muse-Glimmer) reject positive interval.
-    for &(tag, cfg) in &[
-        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
-        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
-    ] {
-        let dir = Scratch::new(&format!("pf-ckpt-nonpaged-{tag}"));
-        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
-        let mut spy_np = SpyStartup::new(vec![
-            "crucible".into(), dir.0.to_string_lossy().into_owned(),
-            "--no-update-check".into(), "--no-vision".into(),
-            "--prefill-checkpoint-interval".into(), "4096".into(),
-        ]);
-        assert_eq!(main(&mut spy_np), Flow::Exit(2), "{tag} non-paged should fail");
-    }
 }
 
 #[test]
@@ -2375,7 +2613,7 @@ fn plugin_families_skip_extend_tool_tails_by_default_and_inkling_defaults_cache_
         assert_eq!(spy_on.service_extend_tool_tails, Some(true), "{tag} must honor explicit --extend-tool-tails 1");
     }
 
-    // Inkling with --no-auto-fit has the same defaults. An explicit 0 turns the cache and session replay off.
+    // The paged pool remains active at zero, but Inkling needs a host checkpoint for replay.
     let ink = Scratch::new("inkling-no-auto-fit-cache");
     std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
     let ink_s = ink.0.to_string_lossy().into_owned();
@@ -2495,4 +2733,287 @@ fn uma_cli_01_serve_forever_panic_exits_nonzero_and_closes_backend() {
     assert_eq!(main(&mut spy), Flow::Return(1), "stderr={}", spy.stderr);
     assert!(spy.stderr.contains("the HTTP listener thread panicked"), "stderr={}", spy.stderr);
     assert!(spy.closed_objs.contains(&"backend"), "backend must close on listener panic: {:?}", spy.closed_objs);
+}
+
+#[test]
+fn serve_emits_5d_banner_to_stderr_before_engine_launch_on_tty() {
+    let dir = Scratch::new("banner-tty");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    spy.stderr_is_tty = true;
+    spy.stderr_columns = Some(100);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert!(spy.stdout.is_empty(), "banner must never pollute stdout: {:?}", spy.stdout);
+    let before_tok = spy.stderr_at_tokenizer.as_deref().expect("tokenizer must run");
+    assert!(before_tok.contains(crate::cli::banner::TERMINAL_ANS), "banner must precede engine load");
+
+    // Non-TTY never prints the banner.
+    let mut piped = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    assert_eq!(main(&mut piped), Flow::Return(0), "stderr={}", piped.stderr);
+    assert!(piped.stdout.is_empty());
+    assert!(!piped.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_banner_respects_no_color_term_dumb_narrow_width_and_no_banner_env() {
+    let dir = Scratch::new("banner-env");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let argv = vec!["crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into()];
+
+    let mut nc = SpyStartup::new(argv.clone()).with_env("NO_COLOR", "1");
+    nc.stderr_is_tty = true;
+    nc.stderr_columns = Some(100);
+    assert_eq!(main(&mut nc), Flow::Return(0));
+    assert!(nc.stdout.is_empty());
+    assert!(nc.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!nc.stderr_only.contains('\x1b'));
+
+    let mut dumb = SpyStartup::new(argv.clone()).with_env("TERM", "dumb");
+    dumb.stderr_is_tty = true;
+    dumb.stderr_columns = Some(100);
+    assert_eq!(main(&mut dumb), Flow::Return(0));
+    assert!(dumb.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!dumb.stderr_only.contains('\x1b'));
+
+    let mut narrow = SpyStartup::new(argv.clone()).with_env("COLUMNS", "60");
+    narrow.stderr_is_tty = true;
+    narrow.stderr_columns = Some(120);
+    assert_eq!(main(&mut narrow), Flow::Return(0));
+    assert!(narrow.stderr_only.contains(crate::cli::banner::MARK_TXT));
+    assert!(!narrow.stderr_only.contains(crate::cli::banner::TERMINAL_ANS));
+
+    let mut suppressed = SpyStartup::new(argv).with_env(crate::cli::banner::NO_BANNER_ENV, "1");
+    suppressed.stderr_is_tty = true;
+    suppressed.stderr_columns = Some(100);
+    assert_eq!(main(&mut suppressed), Flow::Return(0));
+    assert!(!suppressed.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_never_emits_banner_on_help_version_or_systemd() {
+    let dir = Scratch::new("banner-skip");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    for flag in ["--help", "--version"] {
+        let mut spy = SpyStartup::new(vec!["crucible".into(), flag.into()]);
+        spy.stderr_is_tty = true;
+        spy.stderr_columns = Some(100);
+        assert_eq!(main(&mut spy), Flow::Exit(0));
+        assert!(spy.stderr_only.is_empty(), "{flag} must not emit banner to stderr");
+        assert!(!spy.stdout.contains("C R U C I B L E"), "{flag} must not emit banner to stdout");
+    }
+
+    let sock_path = dir.0.join("notify.sock");
+    let _sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+    let mut systemd = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--systemd".into(), "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env("NOTIFY_SOCKET", &sock_path.to_string_lossy());
+    systemd.stderr_is_tty = true;
+    systemd.stderr_columns = Some(100);
+    assert_eq!(main(&mut systemd), Flow::Return(0), "stderr={}", systemd.stderr);
+    assert!(systemd.stderr_at_tokenizer.is_some(), "--systemd test must reach serve()");
+    assert!(!systemd.stderr_only.contains("C R U C I B L E"), "--systemd must skip interactive banner");
+}
+
+#[test]
+fn container_open_bind_without_key_keeps_loopback_host_allowlist() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = Scratch::new("ci-h1-container-hosts");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let marker = dir.0.join(".dockerenv");
+    std::fs::write(&marker, "").unwrap();
+    let key_path = dir.0.join("api-key");
+    std::fs::write(&key_path, format!("{}\n", "k".repeat(32))).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let key_uid = std::fs::metadata(&key_path).unwrap().uid();
+
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let markers = vec![marker.to_string_lossy().into_owned()];
+    let want_loopback: crate::hosts::Allowed =
+        vec![("localhost".into(), None), ("127.0.0.1".into(), None), ("[::1]".into(), None)];
+
+    for bind_host in ["0.0.0.0", "::"] {
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--host".into(), bind_host.into(),
+            "--no-update-check".into(), "--no-vision".into(),
+        ])
+        .with_env(crate::cli::api_key::CONTAINER_SWITCH, "1")
+        .with_container_markers(markers.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{bind_host}: {}", spy.stderr);
+        assert_eq!(spy.service_allowed_hosts, Some(Some(want_loopback.clone())), "{bind_host}");
+        let allowed = spy.service_allowed_hosts.as_ref().unwrap().as_deref();
+        for good in ["localhost:8790", "127.0.0.1:8790", "[::1]:8790"] {
+            assert!(crate::hosts::host_allowed(Some(good), allowed), "{bind_host} {good}");
+        }
+        for bad in [Some("attacker.example:8790"), Some("127.0.0.1.attacker.example"), None] {
+            assert!(!crate::hosts::host_allowed(bad, allowed), "{bind_host} {bad:?}");
+        }
+        assert!(spy.stderr.contains("Host check: only localhost, 127.0.0.1, [::1]"), "{}", spy.stderr);
+        assert!(!spy.stderr.contains("Host check: off"), "{}", spy.stderr);
+    }
+
+    let mut custom = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--host".into(), "0.0.0.0".into(),
+        "--allowed-host".into(), "proxy.internal,localhost".into(),
+        "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env(crate::cli::api_key::CONTAINER_SWITCH, "1")
+    .with_container_markers(markers.clone());
+    assert_eq!(main(&mut custom), Flow::Return(0), "{}", custom.stderr);
+    assert_eq!(
+        custom.service_allowed_hosts,
+        Some(Some(vec![("proxy.internal".into(), None), ("localhost".into(), None)])),
+    );
+
+    let mut keyed = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--host".into(), "0.0.0.0".into(),
+        "--api-key-file".into(), key_path.to_string_lossy().into_owned(),
+        "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env(crate::cli::api_key::CONTAINER_SWITCH, "1")
+    .with_container_markers(markers);
+    keyed.uid = key_uid;
+    assert_eq!(main(&mut keyed), Flow::Return(0), "{}", keyed.stderr);
+    assert_eq!(keyed.service_allowed_hosts, Some(None));
+    assert!(keyed.stderr.contains("Host check: off (any Host)"), "{}", keyed.stderr);
+}
+
+#[test]
+fn dsv41_draft_overlay_forwards_options_and_enforces_preflight() {
+    let s = Scratch::new("spy-dsv41-overlay");
+    std::fs::write(
+        s.0.join("config.json"),
+        r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128,"num_nextn_predict_layers":3}}"#,
+    )
+    .unwrap();
+    std::fs::write(s.0.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+    let overlay = s.0.join("dspark_overlay.safetensors");
+    std::fs::write(&overlay, b"placeholder").unwrap();
+    let ckpt = s.0.to_string_lossy().into_owned();
+    let sha_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    let sha_lower = sha_upper.to_ascii_lowercase();
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--draft-overlay".into(),
+        "~/dspark_overlay.safetensors".into(),
+        "--draft-overlay-sha256".into(),
+        sha_upper.into(),
+        "--no-update-check".into(),
+    ])
+    .with_home(ckpt.clone());
+    assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+    let expected_path = overlay.to_string_lossy().into_owned();
+    assert!(
+        spy.engine_options.windows(2).any(|w| w[0] == "--draft-overlay" && w[1] == expected_path),
+        "{:?}",
+        spy.engine_options
+    );
+    assert!(
+        spy.engine_options.windows(2).any(|w| w[0] == "--draft-overlay-sha256" && w[1] == sha_lower),
+        "{:?}",
+        spy.engine_options
+    );
+
+    // Exact mode permits --draft-overlay for DeepSeek-V4.1 and forwards both overlay flags.
+    let mut spy_exact = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--draft-overlay".into(),
+        expected_path.clone(),
+        "--draft-overlay-sha256".into(),
+        sha_upper.into(),
+        "--no-update-check".into(),
+    ])
+    .with_env("CRUCIBLE_EXACT", "1");
+    assert_eq!(main(&mut spy_exact), Flow::Return(0), "{}", spy_exact.stderr);
+    assert!(
+        spy_exact.engine_options.windows(2).any(|w| w[0] == "--draft-overlay" && w[1] == expected_path),
+        "{:?}",
+        spy_exact.engine_options
+    );
+    assert!(
+        spy_exact.engine_options.windows(2).any(|w| w[0] == "--draft-overlay-sha256" && w[1] == sha_lower),
+        "{:?}",
+        spy_exact.engine_options
+    );
+
+    // NemoChonk keeps exact-mode refusal for --draft-overlay.
+    let nemo = Scratch::new("spy-nemo-overlay-exact");
+    std::fs::write(
+        nemo.0.join("params.json"),
+        r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},"moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nemo.0.join("tekken.json"),
+        r#"{"config":{"default_vocab_size":262144},"vocab":[],"special_tokens":[]}"#,
+    )
+    .unwrap();
+    let mut spy_nemo_exact = SpyStartup::new(vec![
+        "crucible".into(),
+        nemo.0.to_string_lossy().into_owned(),
+        "--draft-overlay".into(),
+        expected_path.clone(),
+        "--no-update-check".into(),
+    ])
+    .with_env("CRUCIBLE_EXACT", "1");
+    assert_eq!(main(&mut spy_nemo_exact), Flow::Exit(2));
+    assert!(spy_nemo_exact.stderr.contains("exact"), "{}", spy_nemo_exact.stderr);
+
+    // --mtp-window 0 disables --draft-overlay.
+    let mut spy_mtp0 = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt,
+        "--mtp-window".into(),
+        "0".into(),
+        "--draft-overlay".into(),
+        expected_path,
+        "--no-update-check".into(),
+    ]);
+    assert_eq!(main(&mut spy_mtp0), Flow::Exit(2));
+    assert!(spy_mtp0.stderr.contains("--mtp-window 0"), "{}", spy_mtp0.stderr);
+}
+
+#[test]
+fn nemochonk_flash_start_options_name_the_sidecar_files_and_disable_a_missing_draft() {
+    use crate::cli::nemochonk::flash::tests::{host, parse, write_draft, write_pack, write_tower, PackKind};
+    use crate::cli::argparse::Arg;
+    use crate::cli::nemochonk::{flash, preflight};
+    let dir = write_pack("start", PackKind::Cglab);
+    let start = |flags: &[&str]| {
+        let mut args = parse(&dir.0, flags);
+        args.set("mtp_window", Arg::Int(4096));
+        args.set("model_name", Arg::Str("nemochonk-nano-95b-a7b-preview".into()));
+        let sidecars = preflight(&dir.0, &args, &host(128, 124)).unwrap().flash.unwrap();
+        let parser = options::parser("crucible", "test", 80);
+        let mut spy = SpyStartup::new(vec!["crucible".into()]);
+        let engine = family_init::set_flash_options(&mut Main { s: &mut spy, parser }, &mut args, &sidecars);
+        (engine, args, spy.stderr + &spy.stdout)
+    };
+    let (engine, args, _) = start(&[]);
+    assert_eq!(engine, ["--no-mtp"]);
+    assert_eq!(args.int("mtp_window"), Some(0));
+    assert_eq!(args.str("model_name").as_deref(), Some(flash::MODEL_NAME));
+
+    let (mtp, tower) = (dir.0.join("draft.st"), dir.0.join(flash::TOWER_FILE));
+    write_draft(&mtp);
+    write_tower(&tower);
+    let (mtp, tower) = (mtp.to_str().unwrap(), tower.to_str().unwrap());
+    let (engine, args, _) = start(&["--mtp", mtp]);
+    assert_eq!(engine, ["--mtp", mtp, "--vision-tower", tower]);
+    assert_eq!(args.int("mtp_window"), Some(4096));
+    // The vision setup reads the path of a tower that the search found.
+    assert_eq!(args.str("vision_tower").as_deref(), Some(tower));
 }

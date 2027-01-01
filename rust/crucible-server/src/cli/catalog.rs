@@ -145,7 +145,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "96 to 128 GB",
         disk_gb: 64,
         license: "Mistral 5 Ecosystem Open-Weight License",
-        modifiers: &["-prime", "MTP-3", "vision"],
+        modifiers: &["-prime", "MTP-5/3", "vision"],
         default_pick: true,
     },
     CatalogEntry {
@@ -187,7 +187,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         ram_tier: "64 to 128 GB",
         disk_gb: 18,
         license: "Apache-2.0",
-        modifiers: &["DFlash2"],
+        modifiers: &["DFlash2", "vision"],
         default_pick: true,
     },
     CatalogEntry {
@@ -353,8 +353,8 @@ pub const PICKS_96: &[&str] = &[
 ];
 /// The setup list of a 128 GB machine.
 pub const PICKS_128: &[&str] = &[
-    "nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05",
-    "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017", "hy4flash", "hy4flash-xylo",
+    "nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "hy4flash", "qwen4-4.5",
+    "qwen4-5.05", "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017", "hy4flash-xylo",
 ];
 
 /// Return the catalog entries that guided setup offers on `host`, best choice first.
@@ -477,7 +477,7 @@ fn resolve_catalog_family(dir: &Path, family: &str) -> FamilyId {
 fn has_mtp_assets(dir: &Path, fam: FamilyId) -> bool {
     match fam.catalog_policy().mtp_assets {
         MtpAssets::Dfly => formats::hy4flash_has_draft(dir),
-        MtpAssets::ShardFile(name) => dir.join(name).is_file(),
+        MtpAssets::ShardFile(name) => dir.join(name).is_file() || super::nemochonk::flash::has_draft(dir),
         MtpAssets::HeadFiles => has_mtp_head(dir),
         MtpAssets::HeadFilesOrConfig => {
             has_mtp_head(dir) || formats::deepseekv41_config(dir).is_ok_and(|cfg| cfg.num_nextn_predict_layers > 0)
@@ -513,7 +513,7 @@ fn has_vision_assets(dir: &Path, fam: FamilyId) -> bool {
         VisionTemplate::None => false,
         VisionTemplate::MuseGlimmer => formats::muse_glimmer_vision(dir),
         VisionTemplate::Hy4 => formats::hy4flash_vision(dir),
-        VisionTemplate::NemoChonk => super::nemochonk::is_nano(dir),
+        VisionTemplate::NemoChonk => super::nemochonk::is_nemochonk(dir) && formats::has_runnable_vision_tower(dir),
         VisionTemplate::DeepseekV41 => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
         VisionTemplate::Qwen | VisionTemplate::FlashNext | VisionTemplate::Glm5Next => {
             if formats::tower_fault(dir).is_some() {
@@ -1154,10 +1154,25 @@ mod tests {
             assert_eq!(super::super::uma_fit::classify_mem_kb(host.mem_total_kb), class);
             let got: Vec<&str> = setup_picks(&host).iter().map(|e| e.alias).collect();
             assert_eq!(got, picks);
+            // Setup shows the recommended models first, and the numbers of the list follow the order of the picks.
+            assert!(setup_picks(&host).is_sorted_by_key(|e| !e.default_pick), "{class:?}: {got:?}");
             let fitting = CATALOG.iter().filter(|e| fits_host(e, &host) == FitStatus::Yes).count();
             assert_eq!(fitting, picks.len(), "{class:?}");
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_catalog_modifiers_follow_the_family_capabilities() {
+        for entry in CATALOG {
+            let caps = FamilyId::from_plugin_name(entry.family).caps();
+            let has_vision = caps.vision_template != VisionTemplate::None;
+            assert_eq!(entry.modifiers.contains(&"vision"), has_vision, "{}: {:?}", entry.alias, entry.modifiers);
+        }
+        // One greedy stream drafts to the maximum depth. Every other start uses the default depth.
+        let caps = FamilyId::NemoChonk.caps();
+        let label = format!("MTP-{}/{}", caps.max_spec, caps.default_spec);
+        assert!(find_alias("nemochonk").unwrap().modifiers.contains(&label.as_str()), "{label}");
     }
 }

@@ -40,7 +40,61 @@ fn equivalent(v: &Value) -> Value {
     }
 }
 
+fn exact_nodes(v: &Value) -> usize {
+    match v {
+        Value::List(items) => 1 + items.iter().map(exact_nodes).sum::<usize>(),
+        Value::Dict(map) => 1 + map.len() + map.values().map(exact_nodes).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+fn exact_structural_bytes(v: &Value) -> usize {
+    match v {
+        Value::List(items) if items.is_empty() => VALUE_STRUCTURAL_BYTES,
+        Value::List(items) => {
+            VALUE_STRUCTURAL_BYTES
+                + NONEMPTY_ARRAY_OVERHEAD_BYTES
+                + items.iter().map(exact_structural_bytes).sum::<usize>()
+        }
+        Value::Dict(map) if map.is_empty() => VALUE_STRUCTURAL_BYTES,
+        Value::Dict(map) => {
+            VALUE_STRUCTURAL_BYTES
+                + NONEMPTY_OBJECT_OVERHEAD_BYTES
+                + map.len() * OBJECT_ENTRY_OVERHEAD_BYTES
+                + map.values().map(exact_structural_bytes).sum::<usize>()
+        }
+        _ => VALUE_STRUCTURAL_BYTES,
+    }
+}
+
 proptest! {
+    #[test]
+    fn node_and_structural_limits_match_exact_tree_cost(a in tree()) {
+        let encoded = dumps(&a);
+        let nodes = exact_nodes(&a);
+        let bytes = exact_structural_bytes(&a);
+        let ok = loads_with_limits(&encoded, LoadOptions::default(), LoadLimits::nodes(nodes)).unwrap();
+        prop_assert!(py_eq(&a, &ok));
+        let err = loads_with_limits(&encoded, LoadOptions::default(), LoadLimits::nodes(nodes - 1)).unwrap_err();
+        prop_assert!(err.is_too_many_nodes());
+
+        let ok_bytes = loads_with_limits(&encoded, LoadOptions::default(), LoadLimits::bounded(nodes, bytes)).unwrap();
+        prop_assert!(py_eq(&a, &ok_bytes));
+        let err_bytes =
+            loads_with_limits(&encoded, LoadOptions::default(), LoadLimits::bounded(nodes, bytes - 1)).unwrap_err();
+        prop_assert!(err_bytes.is_too_many_nodes());
+    }
+
+    #[test]
+    fn deep_validator_enforces_node_budget(depth in 901..912usize, objects in any::<bool>()) {
+        let (open, close, nodes) = if objects { (r#"{"k":"#, "}", depth * 2 + 1) } else { ("[", "]", depth + 1) };
+        let raw = format!("{}0{}", open.repeat(depth), close.repeat(depth));
+        let at_limit = loads_with_limits(&raw, LoadOptions::default(), LoadLimits::nodes(nodes)).unwrap_err();
+        prop_assert!(at_limit.is_too_deep());
+        let below = loads_with_limits(&raw, LoadOptions::default(), LoadLimits::nodes(nodes - 1)).unwrap_err();
+        prop_assert!(below.is_too_many_nodes());
+    }
+
     #[test]
     fn nested_round_trip(a in tree(), other in tree()) {
         for opts in [DumpOptions::python(true), DumpOptions::python(false), DumpOptions::compact()] {
@@ -57,6 +111,19 @@ proptest! {
         prop_assert!(py_eq(&b, &a));
         prop_assert_eq!(py_eq(&a, &other), py_eq(&other, &a));
         prop_assert_eq!(py_eq(&b, &other), py_eq(&a, &other));
+    }
+
+    #[test]
+    fn the_compact_length_is_the_length_of_the_compact_text(a in tree(), at in 0usize..5) {
+        prop_assert_eq!(compact_len(&a).unwrap(), dumps_compact(&a).unwrap().len());
+        // The first number that JSON cannot hold gives the error.
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Value::Float);
+        let mut items = vec![a.clone(), a];
+        items.extend(bad.iter().cycle().skip(at).take(2).cloned());
+        let dict = Value::Dict(items.iter().enumerate().map(|(i, item)| (i.to_string(), item.clone())).collect());
+        for value in [Value::List(items), dict] {
+            prop_assert_eq!(compact_len(&value).unwrap_err(), dumps_compact(&value).unwrap_err());
+        }
     }
 
     #[test]

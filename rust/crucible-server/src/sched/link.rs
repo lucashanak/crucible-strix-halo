@@ -20,9 +20,15 @@ use crucible_chat::Value;
 use indexmap::IndexMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Poll interval while waiting for a full engine stdin pipe to become writable.
+const STDIN_POLL_MS: libc::c_int = 50;
+/// Default upper bound on blocking writes to engine stdin.
+const DEFAULT_WRITE_TIMEOUT_SECONDS: f64 = 30.0;
 
 /// server/backend.py: the reader's fatal text for a line that is not one JSON value of at most 65536 characters.
 pub const INVALID_EVENT: &str = "The engine returned an invalid protocol event. Check its stderr log.";
@@ -32,6 +38,8 @@ pub const ENGINE_STOPPED: &str = "The engine stopped. Check its stderr log.";
 pub const ENGINE_EVENTS: usize = 128;
 /// server/backend.py _read: the longest event line (characters, with the newline).
 pub const MAX_EVENT_CHARS: usize = 65536;
+/// Upper byte bound for one UTF-8 event line of at most MAX_EVENT_CHARS scalar values.
+const MAX_EVENT_LINE_BYTES: usize = 4 * MAX_EVENT_CHARS;
 
 /// What the link tells the backend (the attributes that server/backend.py _read writes).
 pub trait LinkObserver: Send + Sync {
@@ -113,14 +121,17 @@ fn plain_token(text: &str) -> Option<Value> {
 pub struct InvalidEvent;
 
 /// The reader loop of server/backend.py _read over any line source.
-pub fn read_events(source: &mut dyn BufRead, events: &BoundedQueue<Value>, observer: &dyn LinkObserver) {
+pub fn read_events(mut source: &mut dyn BufRead, events: &BoundedQueue<Value>, observer: &dyn LinkObserver) {
     let result = (|| -> Result<(), InvalidEvent> {
         loop {
-            let mut line = Vec::new();
-            if source.read_until(b'\n', &mut line).map_err(|_| InvalidEvent)? == 0 {
+            let line = crate::conn::read_line(&mut source, MAX_EVENT_LINE_BYTES + 1).map_err(|_| InvalidEvent)?;
+            if line.is_empty() {
                 return Ok(());
             }
             observer.note_event();
+            if line.len() > MAX_EVENT_LINE_BYTES {
+                return Err(InvalidEvent);
+            }
             let mut event = parse_event_line(&line)?;
             while !observer.is_closed() {
                 match events.put_timeout(event, 0.1) {
@@ -164,30 +175,79 @@ struct Stdin {
     close_errno: Option<i32>,
 }
 
+fn set_nonblocking(stdin: &ChildStdin) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stdin.as_raw_fd();
+    // SAFETY: `fd` is the open pipe descriptor owned by `stdin`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is the open pipe descriptor owned by `stdin`; setting `O_NONBLOCK` only updates file status flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Stdin {
-    /// Write the buffer; the written bytes leave it.
-    fn flush(&mut self) -> std::io::Result<()> {
+    /// Write the buffer without blocking past `deadline` or shutdown; the written bytes leave it.
+    fn flush(&mut self, shutting_down: &AtomicBool, deadline: Instant) -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd;
         let Some(pipe) = self.pipe.as_mut() else { return Ok(()) };
+        let fd = pipe.as_raw_fd();
         while !self.unsent.is_empty() {
+            if shutting_down.load(Ordering::Acquire) {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
             match pipe.write(&self.unsent) {
                 Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
                 Ok(n) => {
                     self.unsent.drain(..n);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out writing to engine stdin",
+                        ));
+                    }
+                    let remaining_ms = deadline.saturating_duration_since(now).as_millis();
+                    let timeout_ms = remaining_ms.min(STDIN_POLL_MS as u128).max(1) as libc::c_int;
+                    let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                    // SAFETY: `pfd` points to one valid `pollfd` for the open pipe descriptor owned by `pipe`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::Interrupted {
+                            return Err(err);
+                        }
+                    } else if rc > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
         pipe.flush()
     }
 
-    /// file.close(): flush, then close the pipe even when the flush failed.
-    fn close(&mut self) -> std::io::Result<()> {
+    /// Drop stdin without flushing unsent bytes (used during shutdown/drop so a full pipe never blocks).
+    fn close_without_flush(&mut self) {
+        self.closed = true;
+        self.pipe = None;
+        self.unsent.clear();
+    }
+
+    /// file.close(): flush unless shutting down, then close the pipe even when the flush failed.
+    fn close(&mut self, shutting_down: &AtomicBool) -> std::io::Result<()> {
         if self.closed {
             return Ok(());
         }
         self.closed = true;
-        let result = self.flush();
+        let result = self.flush(shutting_down, Instant::now());
         self.pipe = None;
         self.unsent.clear();
         match self.close_errno.take() {
@@ -203,6 +263,9 @@ pub struct SubprocessLink {
     pid: u32,
     exit: Mutex<Option<i64>>,
     stdin: Mutex<Stdin>,
+    shutting_down: AtomicBool,
+    /// Upper bound on waiting for a full stdin pipe in `send()`; a test seam makes it short.
+    write_timeout_seconds: Mutex<f64>,
     events: Arc<BoundedQueue<Value>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_done: Arc<Event>,
@@ -217,6 +280,46 @@ fn exit_code(status: std::process::ExitStatus) -> i64 {
         (Some(code), _) => i64::from(code),
         (None, Some(signal)) => -i64::from(signal),
         (None, None) => -1,
+    }
+}
+
+/// Kills and reaps `child` if it has not already exited, avoiding double-reap and PID reuse races.
+fn reap_child(child: &mut Child) -> Option<i64> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(exit_code(status)),
+            Ok(None) => {
+                let _ = child.kill();
+                return child.wait().ok().map(exit_code);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// RAII guard that kills and reaps a spawned child if startup fails before `SubprocessLink` owns it.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn disarm(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = reap_child(&mut child);
+        }
     }
 }
 
@@ -236,31 +339,60 @@ impl SubprocessLink {
         observer: Arc<dyn LinkObserver>,
         streams: Option<[i32; 4]>,
     ) -> SchedResult<Arc<SubprocessLink>> {
+        Self::spawn_with_streams_and_reader(arguments, environment, observer, streams, |stdout, queue, done, obs| {
+            std::thread::Builder::new().name("engine-reader".into()).spawn(move || {
+                let mut source = BufReader::new(stdout);
+                read_events(&mut source, &queue, obs.as_ref());
+                done.set();
+            })
+        })
+    }
+
+    fn spawn_with_streams_and_reader<F>(
+        arguments: &[String],
+        environment: &IndexMap<String, String>,
+        observer: Arc<dyn LinkObserver>,
+        streams: Option<[i32; 4]>,
+        spawn_reader: F,
+    ) -> SchedResult<Arc<SubprocessLink>>
+    where
+        F: FnOnce(
+            std::process::ChildStdout,
+            Arc<BoundedQueue<Value>>,
+            Arc<Event>,
+            Arc<dyn LinkObserver>,
+        ) -> std::io::Result<JoinHandle<()>>,
+    {
         let (program, rest) = arguments.split_first().ok_or_else(|| SchedError::value("no engine command"))?;
         let mut command = Command::new(program);
         super::pd::inherit_streams(&mut command, streams);
-        let mut child = command
+        let child = command
             .args(rest)
             .env_clear()
             .envs(environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or_else(|| SchedError::value("the engine has no stdout pipe"))?;
+        let mut guard = ChildGuard::new(child);
+        let stdin = guard.as_mut().and_then(|c| c.stdin.take());
+        if let Some(ref pipe) = stdin {
+            set_nonblocking(pipe)?;
+        }
+        let stdout = guard
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .ok_or_else(|| SchedError::value("the engine has no stdout pipe"))?;
         let events = Arc::new(BoundedQueue::new(ENGINE_EVENTS));
         let reader_done = Arc::new(Event::new());
-        let (queue, done) = (events.clone(), reader_done.clone());
-        let reader = std::thread::Builder::new().name("engine-reader".into()).spawn(move || {
-            let mut source = BufReader::new(stdout);
-            read_events(&mut source, &queue, observer.as_ref());
-            done.set();
-        })?;
+        let reader = spawn_reader(stdout, events.clone(), reader_done.clone(), observer)?;
+        let child = guard.disarm().ok_or_else(|| SchedError::value("the engine child disappeared"))?;
         Ok(Arc::new(SubprocessLink {
             pid: child.id(),
             child: Mutex::new(child),
             exit: Mutex::new(None),
             stdin: Mutex::new(Stdin { pipe: stdin, unsent: vec![], closed: false, close_errno: None }),
+            shutting_down: AtomicBool::new(false),
+            write_timeout_seconds: Mutex::new(DEFAULT_WRITE_TIMEOUT_SECONDS),
             events,
             reader: Mutex::new(Some(reader)),
             reader_done,
@@ -270,8 +402,14 @@ impl SubprocessLink {
     }
 
     fn signal(&self, signal: libc::c_int) {
-        if self.poll().is_none() {
-            // SAFETY: kill(2) with the child's own pid, which is not reaped while poll() is None.
+        let mut exit = lock(&self.exit);
+        if exit.is_none() {
+            let mut child = lock(&self.child);
+            if let Ok(Some(status)) = child.try_wait() {
+                *exit = Some(exit_code(status));
+                return;
+            }
+            // SAFETY: kill(2) targets self.pid while self.exit and self.child are locked and unreaped.
             unsafe { libc::kill(self.pid as libc::pid_t, signal) };
         }
     }
@@ -286,15 +424,15 @@ impl SubprocessLink {
         self.signal(libc::SIGKILL);
     }
 
-    /// stdin.close() without the error (the flush path of close: except OSError: pass).
+    /// stdin.close() without blocking flush or error (the flush path of close and Drop).
     fn close_stdin_quietly(&self) {
-        let _ignored = lock(&self.stdin).close();
+        lock(&self.stdin).close_without_flush();
     }
 
     /// server/backend.py: _close_stdin. A BrokenPipeError of an exited engine is logged once with its exit code;
     /// any other error, or a pipe error of a live engine, is raised.
     fn close_stdin(&self, sink: &dyn LineSink) -> SchedResult<()> {
-        let result = lock(&self.stdin).close();
+        let result = lock(&self.stdin).close(&self.shutting_down);
         match result {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => match self.poll() {
@@ -318,21 +456,43 @@ impl SubprocessLink {
         *lock(&self.term_seconds) = seconds;
     }
 
+    /// A test seam: the write timeout for a full stdin pipe.
+    pub fn set_write_timeout_seconds(&self, seconds: f64) {
+        *lock(&self.write_timeout_seconds) = seconds;
+    }
+
     /// The stdin of a test: true when it is closed.
     pub fn stdin_closed(&self) -> bool {
         lock(&self.stdin).closed
     }
 }
 
+impl Drop for SubprocessLink {
+    fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.close_stdin_quietly();
+        let mut exit = lock(&self.exit);
+        if exit.is_none() {
+            let mut child = lock(&self.child);
+            if let Some(code) = reap_child(&mut child) {
+                *exit = Some(code);
+            }
+        }
+    }
+}
+
 impl EngineLink for SubprocessLink {
     fn send(&self, line: &str) -> SchedResult<()> {
+        let timeout = *lock(&self.write_timeout_seconds);
+        let timeout_s = if timeout.is_finite() { timeout.clamp(0.0, 1e9) } else { DEFAULT_WRITE_TIMEOUT_SECONDS };
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
         let mut stdin = lock(&self.stdin);
         if stdin.closed {
             return Err(SchedError::value("I/O operation on closed file."));
         }
         stdin.unsent.extend_from_slice(line.as_bytes());
         stdin.unsent.push(b'\n');
-        stdin.flush().map_err(SchedError::from)
+        stdin.flush(&self.shutting_down, deadline).map_err(SchedError::from)
     }
 
     fn recv(&self, timeout: f64) -> Option<Value> {
@@ -367,6 +527,7 @@ impl EngineLink for SubprocessLink {
     }
 
     fn shutdown(&self, flush_seconds: f64, sink: &dyn LineSink) -> SchedResult<()> {
+        self.shutting_down.store(true, Ordering::Release);
         let _close = lock(&self.close_lock);
         if self.poll().is_none() && flush_seconds > 0.0 {
             self.close_stdin_quietly();
@@ -541,5 +702,362 @@ mod token_tests {
         for invalid in ["00", "01", "+1", "", "1 ", "１２"] {
             assert!(plain_token(&line.replace(":0}", &format!(":{invalid}}}"))).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::super::testkit::scripted;
+    use super::*;
+    use std::io::{self, BufRead, Read};
+
+    struct NoNewlineStream {
+        prefix: Vec<u8>,
+        prefix_pos: usize,
+        remaining_filler: usize,
+        chunk: Vec<u8>,
+        consumed: usize,
+    }
+
+    impl NoNewlineStream {
+        fn new(prefix: &[u8], filler_bytes: usize) -> Self {
+            Self {
+                prefix: prefix.to_vec(),
+                prefix_pos: 0,
+                remaining_filler: filler_bytes,
+                chunk: vec![b'a'; 8192],
+                consumed: 0,
+            }
+        }
+    }
+
+    impl Read for NoNewlineStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let n = available.len().min(buf.len());
+            buf[..n].copy_from_slice(&available[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for NoNewlineStream {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.prefix_pos < self.prefix.len() {
+                return Ok(&self.prefix[self.prefix_pos..]);
+            }
+            if self.remaining_filler == 0 {
+                return Ok(&[]);
+            }
+            let n = self.remaining_filler.min(self.chunk.len());
+            Ok(&self.chunk[..n])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.consumed += amt;
+            if self.prefix_pos < self.prefix.len() {
+                self.prefix_pos = (self.prefix_pos + amt).min(self.prefix.len());
+            } else {
+                self.remaining_filler = self.remaining_filler.saturating_sub(amt);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_megabyte_non_newline_stream_stops_at_event_byte_cap() {
+        let s = scripted();
+        let queue = BoundedQueue::new(8);
+        let mut stream = NoNewlineStream::new(b"", 4 * 1024 * 1024);
+        read_events(&mut stream, &queue, s.batch.shared.as_ref());
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(INVALID_EVENT));
+        assert!(
+            stream.consumed <= 4 * MAX_EVENT_CHARS + 1,
+            "reader consumed {} bytes without newline, exceeding cap {}",
+            stream.consumed,
+            4 * MAX_EVENT_CHARS + 1
+        );
+        assert!(queue.get_timeout(0.0).is_none());
+    }
+
+    #[test]
+    fn valid_event_followed_by_runaway_line_delivers_first_then_stops_bounded() {
+        let s = scripted();
+        let queue = BoundedQueue::new(8);
+        let prefix = b"{\"event\":\"ready\"}\n";
+        let mut stream = NoNewlineStream::new(prefix, 4 * 1024 * 1024);
+        read_events(&mut stream, &queue, s.batch.shared.as_ref());
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(INVALID_EVENT));
+        let first = queue.get_timeout(0.0).expect("first valid event delivered");
+        assert_eq!(first.get("event").and_then(Value::as_str), Some("ready"));
+        assert!(
+            stream.consumed <= prefix.len() + 4 * MAX_EVENT_CHARS + 1,
+            "reader consumed {} bytes total, exceeding bounded cap",
+            stream.consumed
+        );
+    }
+
+    #[test]
+    fn max_utf8_event_chars_line_succeeds_and_one_more_char_fails() {
+        // 4-byte UTF-8 JSON string of exact MAX_EVENT_CHARS chars (quotes + 65533 emoji + newline = 65536 chars, 262135 bytes).
+        let ok_line = format!("\"{}\"\n", "😀".repeat(MAX_EVENT_CHARS - 3));
+        assert_eq!(ok_line.chars().count(), MAX_EVENT_CHARS);
+        let s = scripted();
+        let queue = BoundedQueue::new(8);
+        read_events(&mut ok_line.as_bytes(), &queue, s.batch.shared.as_ref());
+        assert!(queue.get_timeout(0.0).is_some(), "exact MAX_EVENT_CHARS multibyte line must parse");
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(ENGINE_STOPPED));
+
+        let too_long = format!("\"{}\"\n", "😀".repeat(MAX_EVENT_CHARS - 2));
+        assert_eq!(too_long.chars().count(), MAX_EVENT_CHARS + 1);
+        let s2 = scripted();
+        let queue2 = BoundedQueue::new(8);
+        read_events(&mut too_long.as_bytes(), &queue2, s2.batch.shared.as_ref());
+        assert_eq!(s2.batch.shared.fatal().as_deref(), Some(INVALID_EVENT));
+        assert!(queue2.get_timeout(0.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod drop_reap_tests {
+    use super::super::backend::{os_environ, EngineConfig, Shared};
+    use super::super::clock::SystemClock;
+    use super::super::lines::CaptureSink;
+    use super::*;
+
+    fn child_reaped(pid: libc::pid_t) -> bool {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid(WNOHANG) queries whether pid is still an unreaped child of this process.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+            let exists = unsafe { libc::kill(pid, 0) };
+            return exists == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        }
+        false
+    }
+
+    fn force_cleanup(pid: libc::pid_t) {
+        // SAFETY: test cleanup for an unreaped child created in this test.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[test]
+    fn dropping_live_subprocess_link_kills_and_reaps_child() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let script = r#"printf '{"event":"ready"}\n'; exec sleep 60"#;
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &os_environ(),
+            shared.clone(),
+        )
+        .expect("spawn");
+        let ready = shared.next_event(process.as_ref()).expect("ready event");
+        assert_eq!(ready.get("event").and_then(Value::as_str), Some("ready"));
+        let pid = process.pid().expect("pid") as libc::pid_t;
+        // SAFETY: kill(pid, 0) checks the live child spawned above.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child should be alive before drop");
+
+        drop(process);
+
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "dropping SubprocessLink must kill and reap live child pid {pid}");
+    }
+
+    #[test]
+    fn dropping_already_shutdown_subprocess_link_does_not_double_reap() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let script = r#"printf '{"event":"ready"}\n'; exec sleep 60"#;
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &os_environ(),
+            shared.clone(),
+        )
+        .expect("spawn");
+        assert!(shared.next_event(process.as_ref()).is_ok());
+        let pid = process.pid().expect("pid") as libc::pid_t;
+        process.set_term_seconds(0.2);
+        process.shutdown(0.0, shared.sink.as_ref()).expect("shutdown");
+        assert!(process.poll().is_some());
+        assert!(process.join_reader(5.0));
+
+        drop(process);
+        assert!(child_reaped(pid));
+    }
+
+    #[test]
+    fn spawn_reader_failure_kills_and_reaps_child() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let observed_pid = Arc::new(Mutex::new(None::<libc::pid_t>));
+        let pid_slot = observed_pid.clone();
+        let result = SubprocessLink::spawn_with_streams_and_reader(
+            &["/bin/sh".into(), "-c".into(), "echo $$; exec sleep 60".into()],
+            &os_environ(),
+            shared,
+            None,
+            move |stdout, _queue, _done, _obs| {
+                let mut line = String::new();
+                BufReader::new(stdout).read_line(&mut line).expect("read child pid");
+                let pid: libc::pid_t = line.trim().parse().expect("parse child pid");
+                *lock(&pid_slot) = Some(pid);
+                Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+            },
+        );
+        assert!(result.is_err(), "reader thread spawn failure must return Err");
+        let pid = lock(&observed_pid).expect("child pid observed before reader spawn failed");
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "ChildGuard must kill and reap child pid {pid} when engine-reader spawn fails");
+    }
+
+    #[test]
+    fn child_guard_kills_and_reaps_when_stdout_pipe_missing() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        let result: SchedResult<()> = (|| {
+            let mut guard = ChildGuard::new(child);
+            let _stdout = guard
+                .as_mut()
+                .and_then(|c| c.stdout.take())
+                .ok_or_else(|| SchedError::value("the engine has no stdout pipe"))?;
+            Ok(())
+        })();
+        assert!(result.is_err());
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "ChildGuard must kill and reap child pid {pid} when stdout take fails");
+    }
+
+    #[test]
+    fn shutdown_unblocks_wedged_send_and_reaps_child() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let script = r#"printf '{"event":"ready"}\n'; exec sleep 60"#;
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &os_environ(),
+            shared.clone(),
+        )
+        .expect("spawn");
+        let ready = shared.next_event(process.as_ref()).expect("ready event");
+        assert_eq!(ready.get("event").and_then(Value::as_str), Some("ready"));
+        let pid = process.pid().expect("pid") as libc::pid_t;
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (send_tx, send_rx) = std::sync::mpsc::channel();
+        let p_send = process.clone();
+        let sender = std::thread::spawn(move || {
+            let payload = "x".repeat(2 * 1024 * 1024);
+            started_tx.send(()).expect("signal sender start");
+            let _ = send_tx.send(p_send.send(&payload));
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("sender started");
+
+        // Wait deterministically until the sender thread holds `self.stdin` blocked on the full pipe.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_deadline {
+            if process.stdin.try_lock().is_err() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(process.stdin.try_lock().is_err(), "sender must hold stdin mutex on full pipe");
+
+        let (shut_tx, shut_rx) = std::sync::mpsc::channel();
+        let p_shut = process.clone();
+        let sink = shared.sink.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            let _ = shut_tx.send(p_shut.shutdown(0.2, sink.as_ref()));
+        });
+
+        let shut_res = shut_rx.recv_timeout(Duration::from_secs(5));
+        if shut_res.is_err() {
+            force_cleanup(pid);
+            let _ = sender.join();
+            let _ = shutdown_thread.join();
+            panic!("shutdown deadlocked while send() was blocked on a full stdin pipe");
+        }
+        shut_res.expect("shutdown completed").expect("shutdown returned Ok");
+        let send_res = send_rx.recv_timeout(Duration::from_secs(5)).expect("sender unblocked");
+        assert!(
+            matches!(&send_res, Err(SchedError::Os { kind: "BrokenPipeError", .. })),
+            "expected BrokenPipeError from unblocked send, got {send_res:?}"
+        );
+        sender.join().expect("sender joined");
+        shutdown_thread.join().expect("shutdown joined");
+        assert!(process.poll().is_some(), "child must have exited");
+        assert!(process.stdin_closed(), "stdin must be closed");
+        assert!(process.join_reader(5.0), "reader must exit");
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "child pid {pid} must be reaped after shutdown");
+    }
+
+    #[test]
+    fn send_times_out_on_full_pipe_and_shutdown_does_not_block_on_unsent() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let script = r#"printf '{"event":"ready"}\n'; exec sleep 60"#;
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &os_environ(),
+            shared.clone(),
+        )
+        .expect("spawn");
+        let ready = shared.next_event(process.as_ref()).expect("ready event");
+        assert_eq!(ready.get("event").and_then(Value::as_str), Some("ready"));
+        let pid = process.pid().expect("pid") as libc::pid_t;
+
+        process.set_write_timeout_seconds(0.05);
+        let payload = "y".repeat(2 * 1024 * 1024);
+        let send_res = process.send(&payload);
+        assert!(
+            matches!(&send_res, Err(SchedError::Os { kind: "TimeoutError", .. })),
+            "expected TimeoutError on full pipe, got {send_res:?}"
+        );
+        // Unsent bytes remain buffered on a still-live non-reading child; shutdown must not block on flush.
+        process.shutdown(0.2, shared.sink.as_ref()).expect("shutdown after timed-out send");
+        assert!(process.poll().is_some(), "child must have exited");
+        assert!(process.stdin_closed(), "stdin must be closed");
+        assert!(process.join_reader(5.0), "reader must exit");
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "child pid {pid} must be reaped");
     }
 }

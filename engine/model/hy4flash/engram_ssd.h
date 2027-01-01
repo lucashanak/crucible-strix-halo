@@ -46,10 +46,13 @@ inline TokenWindow Hy4EngramWindow(Hy4EngramHistory& history, int32_t token) {
 
 namespace engram_ssd {
 using Path = std::filesystem::path;
+using PackedCacheK3 = engram::RawRowCache<38>;
 using PackedCache = engram::RawRowCache<50>;
 using DenseCache = engram::RawRowCache<192>;
-static_assert(sizeof(PackedCache) <= (254u << 20) && sizeof(DenseCache) <= (254u << 20));
-static_assert(sizeof(PackedCache::Row) == 2 * kPackedWords && sizeof(DenseCache::Row) == 2 * kChannels);
+static_assert(sizeof(PackedCacheK3) <= (254u << 20) && sizeof(PackedCache) <= (254u << 20) &&
+              sizeof(DenseCache) <= (254u << 20));
+static_assert(sizeof(PackedCacheK3::Row) == 2 * PackedWordsForK(3) &&
+              sizeof(PackedCache::Row) == 2 * kPackedWords && sizeof(DenseCache::Row) == 2 * kChannels);
 static_assert(sizeof(off_t) >= 8 && std::endian::native == std::endian::little);
 
 struct Counters {
@@ -69,17 +72,51 @@ inline void PreadExact(int fd, uint64_t offset, void* dst, size_t bytes, Counter
   }
 }
 
-// Do not print the parent directory of a private sidecar in a load error.
-inline std::filesystem::file_status Status(const Path& path) {
-  std::error_code ec;
-  const auto status = std::filesystem::symlink_status(path, ec);
-  if (ec && ec != std::errc::no_such_file_or_directory)
-    throw std::system_error(ec, "Hy4.1: stat " + path.filename().string());
-  return status;
-}
+// Pin directories as O_DIRECTORY FDs so manifest sidecars never reopen by path.
+struct DirFd {
+  int fd = -1;
+
+  DirFd() = default;
+  explicit DirFd(int raw_fd) noexcept : fd(raw_fd) {}
+  DirFd(const DirFd&) = delete;
+  DirFd& operator=(const DirFd&) = delete;
+  DirFd(DirFd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+  DirFd& operator=(DirFd&& o) noexcept {
+    if (this != &o) {
+      if (fd >= 0) ::close(fd);
+      fd = o.fd;
+      o.fd = -1;
+    }
+    return *this;
+  }
+  ~DirFd() {
+    if (fd >= 0) ::close(fd);
+  }
+
+  // Caller-supplied checkpoint/external directory: allow symlinks (HF snapshot dirs).
+  static DirFd OpenDir(const Path& dir) {
+    const int d = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (d < 0) {
+      const int error = errno;
+      throw std::system_error(error, std::generic_category(), "Hy4.1: open dir " + dir.filename().string());
+    }
+    return DirFd(d);
+  }
+
+  // Untrusted nested sidecar directory (external_engram): refuse symlinks with O_NOFOLLOW.
+  static DirFd OpenDirAt(const DirFd& parent, const std::string& name) {
+    const int d = ::openat(parent.fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (d < 0) {
+      const int error = errno;
+      throw std::system_error(error, std::generic_category(), "Hy4.1: open dir " + name);
+    }
+    return DirFd(d);
+  }
+};
 
 struct File {
-  int fd;
+  int fd = -1;
+  explicit File(int raw_fd) noexcept : fd(raw_fd) {}
   explicit File(const Path& path, bool external = false)
       : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (external ? O_NOFOLLOW : 0))) {
     if (fd < 0) {
@@ -89,7 +126,40 @@ struct File {
   }
   File(const File&) = delete;
   File& operator=(const File&) = delete;
-  ~File() { ::close(fd); }
+  File(File&& o) noexcept : fd(o.fd) { o.fd = -1; }
+  File& operator=(File&& o) noexcept {
+    if (this != &o) {
+      if (fd >= 0) ::close(fd);
+      fd = o.fd;
+      o.fd = -1;
+    }
+    return *this;
+  }
+  ~File() {
+    if (fd >= 0) ::close(fd);
+  }
+
+  // Returns nullopt ONLY on ENOENT; ELOOP (symlink under O_NOFOLLOW) and all other errors throw.
+  static std::optional<File> TryOpenAt(const DirFd& dir, const std::string& name, bool nofollow) {
+    const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (nofollow ? O_NOFOLLOW : 0);
+    const int raw = ::openat(dir.fd, name.c_str(), flags);
+    if (raw < 0) {
+      const int error = errno;
+      if (error == ENOENT) return std::nullopt;
+      throw std::system_error(error, std::generic_category(), "Hy4.1: open " + name);
+    }
+    return File(raw);
+  }
+
+  static File OpenAt(const DirFd& dir, const std::string& name, bool nofollow) {
+    const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (nofollow ? O_NOFOLLOW : 0);
+    const int raw = ::openat(dir.fd, name.c_str(), flags);
+    if (raw < 0) {
+      const int error = errno;
+      throw std::system_error(error, std::generic_category(), "Hy4.1: open " + name);
+    }
+    return File(raw);
+  }
 
   uint64_t Size() const {
     struct stat sb{};
@@ -108,25 +178,29 @@ struct File {
 // index. Parse the bounded header and validate each range before binding it.
 class Shard {
  public:
-  explicit Shard(const Path& path, bool external = false)
-      : file_(path, external), size_(file_.Size()), json_(Header()), fields_(json_) {}
+  explicit Shard(File file)
+      : file_(std::move(file)), size_(file_.Size()), json_(Header()), fields_(json_) {}
+  explicit Shard(const Path& path, bool external = false) : Shard(File(path, external)) {}
 
   int Fd() const { return file_.fd; }
   const config::Fields& Fields() const { return fields_; }
 
   // Match CheckTableMetadata, but validate the header we already read. Reopening
   // the path could check the metadata of a different file after a replacement.
-  void CheckPackedMetadata(const Hy4FlashConfig& cfg) const {
+  int CheckPackedMetadata(const Hy4FlashConfig& cfg) const {
     Require(json_.size() <= (1u << 20), "Engram header size");
     const config::Fields metadata(fields_.Get("__metadata__"));
     metadata.Text("format", "exl3_ngram_trellis");
     metadata.Text("version", "1");
-    metadata.Text("K", "4");
+    const std::string ks = metadata.Reader("K").Str();
+    Require(ks == "3" || ks == "4", "K");
+    const int k = ks[0] - '0';
     metadata.Text("codebook", "mul1");
     metadata.Text("row_dim", std::to_string(kChannels));
     int64_t total = 0;
     for (int i = 0; i < kEngramLayerCount; ++i) total += cfg.Rows(i);
     metadata.Text("rows", std::to_string(total));
+    return k;
   }
 
   uint64_t Bind(const std::string& key, const char* dtype, const std::vector<int64_t>& shape, uint64_t bytes) {
@@ -155,7 +229,7 @@ class Shard {
     if (rc) throw std::system_error(rc, std::generic_category(), "Hy4.1: Engram random access advice");
     uint64_t n;
     PreadExact(Fd(), 0, &n, sizeof(n));
-    Require(n > 0 && n <= (64u << 20) && n + 8 <= size_, "Engram header size");
+    Require(n > 0 && n <= (64u << 20) && size_ >= 8 && n <= size_ - 8, "Engram header size");
     return file_.Text(8, n);
   }
 
@@ -173,16 +247,17 @@ inline std::string TableKey(int i) { return LayerKey(i) + "multi_head_embedding.
 
 struct Layout {
   bool packed = false, manifest = false;
-  std::array<Path, kEngramLayerCount> files;
+  std::array<Path, kEngramLayerCount> files{};
+  std::vector<File> opened_files;
+  std::array<size_t, kEngramLayerCount> layer_file{};
 };
 
 // Like the other NVMe packs, the manifest names local files, never URLs or
 // paths. A partial manifest is an error even if a packed table is present.
-inline Layout ReadManifest(const Path& root) {
-  const File file(root / "external_engram.json", true);
-  const auto size = file.Size();
+inline Layout ReadManifest(const Path& root, const DirFd& root_fd, File manifest_file) {
+  const auto size = manifest_file.Size();
   Require(size <= (64u << 10), "external_engram.json size");
-  const auto json = file.Text(0, size);
+  const auto json = manifest_file.Text(0, size);
   const config::Fields doc(json);
   auto sc = doc.Reader("weight_map");
   sc.Expect('{');
@@ -200,16 +275,33 @@ inline Layout ReadManifest(const Path& root) {
   Require(names.size() == kEngramLayerCount, "external Engram weight_map");
   Layout layout;
   layout.manifest = true;
+  std::optional<DirFd> nested_fd;
+  std::map<std::string, std::pair<size_t, Path>> opened;
   for (int i = 0; i < kEngramLayerCount; ++i) {
     const auto key = TableKey(i) + "weight";
     Require(names.contains(key), key);
-    auto& path = layout.files[i];
-    path = root / names.at(key);
-    if (!std::filesystem::exists(Status(path))) {
-      const auto nested = root / "external_engram";
-      Require(std::filesystem::is_directory(Status(nested)), "external_engram directory");
-      path = nested / names.at(key);
+    const std::string& fname = names.at(key);
+    if (auto it = opened.find(fname); it != opened.end()) {
+      layout.layer_file[i] = it->second.first;
+      layout.files[i] = it->second.second;
+      continue;
     }
+    if (auto f = File::TryOpenAt(root_fd, fname, /*nofollow=*/true)) {
+      const size_t idx = layout.opened_files.size();
+      const Path resolved = root / fname;
+      layout.opened_files.push_back(std::move(*f));
+      opened.emplace(fname, std::make_pair(idx, resolved));
+      layout.layer_file[i] = idx;
+      layout.files[i] = resolved;
+      continue;
+    }
+    if (!nested_fd) nested_fd.emplace(DirFd::OpenDirAt(root_fd, "external_engram"));
+    const size_t idx = layout.opened_files.size();
+    const Path resolved = root / "external_engram" / fname;
+    layout.opened_files.push_back(File::OpenAt(*nested_fd, fname, /*nofollow=*/true));
+    opened.emplace(fname, std::make_pair(idx, resolved));
+    layout.layer_file[i] = idx;
+    layout.files[i] = resolved;
   }
   return layout;
 }
@@ -217,20 +309,43 @@ inline Layout ReadManifest(const Path& root) {
 inline Layout Resolve(const Path& root, const Path& external) {
   Layout layout;
   if (!external.empty()) {
+    const DirFd ext_fd = DirFd::OpenDir(external);
     constexpr std::array ids{"00102", "00072", "00040", "00001"};
+    std::array<std::optional<File>, kEngramLayerCount> found_files;
+    std::array<Path, kEngramLayerCount> found_paths;
     int found = 0;
     for (int i = 0; i < kEngramLayerCount; ++i) {
-      auto& path = layout.files[i];
-      path = external / (std::string("model-") + ids[i] + "-of-00132.safetensors");
-      found += std::filesystem::exists(Status(path));
+      const std::string fname = std::string("model-") + ids[i] + "-of-00132.safetensors";
+      found_paths[i] = external / fname;
+      // Omit O_NOFOLLOW on explicit HF BF16 Engram directories so snapshot symlinks keep working.
+      found_files[i] = File::TryOpenAt(ext_fd, fname, /*nofollow=*/false);
+      if (found_files[i]) ++found;
     }
     Require(found == 0 || found == kEngramLayerCount, "incomplete BF16 Engram directory");
-    if (found) return layout;
-  } else if (std::filesystem::exists(Status(root / "external_engram.json"))) {
-    return ReadManifest(root);
+    if (found) {
+      layout.opened_files.reserve(kEngramLayerCount);
+      for (int i = 0; i < kEngramLayerCount; ++i) {
+        layout.files[i] = std::move(found_paths[i]);
+        layout.layer_file[i] = size_t(i);
+        layout.opened_files.push_back(std::move(*found_files[i]));
+      }
+      return layout;
+    }
+    layout.packed = true;
+    layout.files.fill(external / "ngram_embedding.safetensors");
+    layout.opened_files.push_back(File::OpenAt(ext_fd, "ngram_embedding.safetensors", /*nofollow=*/false));
+    layout.layer_file.fill(0);
+    return layout;
+  }
+  const DirFd root_fd = DirFd::OpenDir(root);
+  if (auto mf = File::TryOpenAt(root_fd, "external_engram.json", /*nofollow=*/true)) {
+    return ReadManifest(root, root_fd, std::move(*mf));
   }
   layout.packed = true;
-  layout.files.fill((external.empty() ? root : external) / "ngram_embedding.safetensors");
+  layout.files.fill(root / "ngram_embedding.safetensors");
+  // Omit O_NOFOLLOW on HF checkpoint packed ngram_embedding.safetensors so snapshot symlinks keep working.
+  layout.opened_files.push_back(File::OpenAt(root_fd, "ngram_embedding.safetensors", /*nofollow=*/false));
+  layout.layer_file.fill(0);
   return layout;
 }
 
@@ -243,7 +358,7 @@ struct Layer {
   Moduli offsets{};
   EngramRows bias{};
 
-  void BindPacked(Shard& table, const std::string& key) {
+  void BindPacked(Shard& table, const std::string& key, int packed_k) {
     Moduli sizes;
     Multipliers multipliers;
     std::array<uint16_t, kEngramDim> values;
@@ -258,7 +373,8 @@ struct Layer {
       base += sizes[h];
       for (int j = 0; j < kChannels; ++j) bias[h][j] = exl3_host::HalfBitsToF32(values[h * kChannels + j]);
     }
-    offset = table.Bind(key + "trellis", "I16", {rows, kPackedWords}, rows * sizeof(PackedCache::Row));
+    const int words = PackedWordsForK(packed_k);
+    offset = table.Bind(key + "trellis", "I16", {rows, words}, uint64_t(rows) * uint64_t(words) * 2ULL);
   }
 };
 
@@ -288,12 +404,19 @@ class Hy4EngramReader {
 
   Hy4EngramReader(const Hy4FlashConfig& cfg, const std::filesystem::path& model_dir,
                   const std::filesystem::path& external_dir = {}, const st::Checkpoint* index = nullptr) {
-    const auto layout = engram_ssd::Resolve(model_dir, external_dir);
+    auto layout = engram_ssd::Resolve(model_dir, external_dir);
+    tables_.reserve(layout.opened_files.size());
+    for (auto& file : layout.opened_files) {
+      tables_.push_back(std::make_unique<engram_ssd::Shard>(std::move(file)));
+    }
     std::optional<st::Checkpoint> local;
     if (!index) index = &local.emplace(model_dir.string());
     std::map<engram_ssd::Path, engram_ssd::Shard> backbone;
+    if (layout.packed) {
+      packed_k_ = tables_.at(layout.layer_file[0])->CheckPackedMetadata(cfg);
+    }
     Sha256 digest;
-    const uint8_t format = layout.packed ? 4 : 16;
+    const uint8_t format = layout.packed ? uint8_t(packed_k_) : 16;
     digest.Update(&format, sizeof(format));
     for (int i = 0; i < kEngramLayerCount; ++i) {
       auto& layer = layers_[i];
@@ -302,35 +425,35 @@ class Hy4EngramReader {
       const uint64_t entries = map.size();
       digest.Update(reinterpret_cast<const uint8_t*>(&entries), sizeof(entries));
       digest.Update(reinterpret_cast<const uint8_t*>(map.data()), entries * sizeof(int32_t));
-      const auto& path = layout.files[i];
-      auto& table = tables_.try_emplace(path, path, layout.manifest).first->second;
+      auto& table = *tables_.at(layout.layer_file[i]);
       layer.fd = table.Fd();
       layer.rows = cfg.Rows(i);
       const auto key = engram_ssd::TableKey(i);
-      if (layout.packed) layer.BindPacked(table, key);
+      if (layout.packed) layer.BindPacked(table, key, packed_k_);
       else layer.offset = table.Bind(key + "weight", "BF16", {layer.rows, kChannels},
                                      layer.rows * sizeof(engram_ssd::DenseCache::Row));
     }
     const auto id = digest.Digest();
     std::memcpy(&hash_, id.data(), sizeof(hash_));
     if (layout.packed) {
-      tables_.at(layout.files[0]).CheckPackedMetadata(cfg);
-      packed_ = std::make_unique_for_overwrite<engram_ssd::PackedCache>();
+      if (packed_k_ == 3) packed_k3_ = std::make_unique_for_overwrite<engram_ssd::PackedCacheK3>();
+      else packed_ = std::make_unique_for_overwrite<engram_ssd::PackedCache>();
     } else {
       dense_ = std::make_unique_for_overwrite<engram_ssd::DenseCache>();
     }
   }
 
-  bool IsOpen() const noexcept { return packed_ || dense_; }
-  bool Packed() const noexcept { return bool(packed_); }
+  bool IsOpen() const noexcept { return packed_ || packed_k3_ || dense_; }
+  bool Packed() const noexcept { return bool(packed_) || bool(packed_k3_); }
   uint64_t Hash() const noexcept { return hash_; }
   const auto& Layers() const noexcept { return layers_; }
 
   // Count row reads, not header reads or physical NVMe commands. Drain first for a complete pass.
   RowStats Stats() const noexcept {
+    const size_t cbytes = packed_k3_ ? sizeof(*packed_k3_) : packed_ ? sizeof(*packed_) : sizeof(*dense_);
     return {io_.hits.load(std::memory_order_relaxed), io_.pread_calls.load(std::memory_order_relaxed),
             io_.pread_bytes.load(std::memory_order_relaxed), io_.advice_calls.load(std::memory_order_relaxed),
-            Packed() ? sizeof(*packed_) : sizeof(*dense_)};
+            cbytes};
   }
 
   std::vector<int64_t> Hashes(std::span<const TokenWindow> windows) const {
@@ -358,8 +481,13 @@ class Hy4EngramReader {
     if (row == kMasked) return true;
     const auto& layer = layers_[slot];
     if (row < 0 || row >= layer.rows) return false;
-    if (Packed() ? packed_->Find(slot, row, nullptr) : dense_->Find(slot, row, nullptr)) return true;
-    const size_t width = Packed() ? sizeof(engram_ssd::PackedCache::Row) : sizeof(engram_ssd::DenseCache::Row);
+    const bool hit = packed_k3_ ? packed_k3_->Find(slot, row, nullptr)
+                   : packed_    ? packed_->Find(slot, row, nullptr)
+                                : dense_->Find(slot, row, nullptr);
+    if (hit) return true;
+    const size_t width = packed_k3_ ? sizeof(engram_ssd::PackedCacheK3::Row)
+                       : packed_    ? sizeof(engram_ssd::PackedCache::Row)
+                                    : sizeof(engram_ssd::DenseCache::Row);
     io_.advice_calls.fetch_add(1, std::memory_order_relaxed);
     return ::posix_fadvise(layer.fd, off_t(layer.offset + row * width), off_t(width), POSIX_FADV_WILLNEED) == 0;
   }
@@ -372,7 +500,13 @@ class Hy4EngramReader {
       return;
     }
     if (row < 0 || row >= layer.rows) throw std::out_of_range("Hy4.1: Engram row");
-    if (Packed()) {
+    if (packed_k3_) {
+      const auto words = Read(*packed_k3_, slot, row);
+      const auto& offsets = layer.offsets;
+      const auto h = std::upper_bound(offsets.begin(), offsets.end(), row) - offsets.begin() - 1;
+      const auto values = DecodeK3(words.data(), layer.bias[h]);
+      std::copy(values.begin(), values.end(), dst);
+    } else if (packed_) {
       const auto words = Read(*packed_, slot, row);
       const auto& offsets = layer.offsets;
       const auto h = std::upper_bound(offsets.begin(), offsets.end(), row) - offsets.begin() - 1;
@@ -401,8 +535,10 @@ class Hy4EngramReader {
   }
 
   uint64_t hash_ = 0;
-  std::map<engram_ssd::Path, engram_ssd::Shard> tables_;
+  std::vector<std::unique_ptr<engram_ssd::Shard>> tables_;
   std::array<engram_ssd::Layer, kEngramLayerCount> layers_;
+  int packed_k_ = 4;
+  std::unique_ptr<engram_ssd::PackedCacheK3> packed_k3_;
   std::unique_ptr<engram_ssd::PackedCache> packed_;
   std::unique_ptr<engram_ssd::DenseCache> dense_;
   mutable engram_ssd::Counters io_;

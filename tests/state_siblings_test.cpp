@@ -2,6 +2,7 @@
 // (kv_spill_io.h) and the slot-state store (state_disk.h) count and remove the unused identity folders of both, keep the
 // folders of live engines, and never follow a link or remove a foreign file.
 #undef _FORTIFY_SOURCE  // this file defines openat, which the fortified headers define too
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdarg>
@@ -37,8 +38,10 @@ int hipStreamSynchronize(int) { return 0; }
 // A test cannot chown. An inode in this set belongs to another user for every fstat and fstatat of this program (these
 // definitions come before the C library's).
 std::set<ino_t> foreign_inodes;
+std::set<ino_t> negative_size_inodes;
 static int Disown(int result, struct stat* info) {
   if (result == 0 && foreign_inodes.contains(info->st_ino)) info->st_uid = ::geteuid() + 1;
+  if (result == 0 && negative_size_inodes.contains(info->st_ino)) info->st_size = -1;
   return result;
 }
 // What another engine does just before the next fstat call or the next exclusive flock on a file of this program (one time).
@@ -49,9 +52,28 @@ std::function<void(int fd, int operation)> on_flock;
 std::function<int(const char* name, int flags)> openat_fault;
 std::function<int(const char* name)> mkdirat_fault;
 std::function<void(const char* name)> after_mkdirat, after_unlinkat;
+// The directories look this many seconds older to an fstat (a change time cannot be set), and the fstatat calls so far.
+int directory_age_s = 0;
+std::atomic<uint64_t> file_stats{0};
+// A file system with coarse time steps: with a value, each directory has this change time (seconds). What another engine does
+// just before the next fstatat of a store file (one time), and how far CLOCK_REALTIME is ahead.
+int64_t directory_time_s = 0;
+std::function<void()> before_file_stat;
+int file_stat_error = 0;  // the next fstatat of a store file fails with this
+int64_t clock_ahead_s = 0;
+bool clock_fails = false;
+extern "C" int clock_gettime(clockid_t clock, struct timespec* time) noexcept {
+  if (clock_fails && clock == CLOCK_REALTIME) return errno = EINVAL, -1;
+  const int result = int(::syscall(SYS_clock_gettime, clock, time));
+  if (result == 0 && clock == CLOCK_REALTIME) time->tv_sec += clock_ahead_s;
+  return result;
+}
 extern "C" int fstat(int fd, struct stat* info) noexcept {
   if (before_fstat) std::exchange(before_fstat, nullptr)();
-  return Disown(int(::syscall(SYS_fstat, fd, info)), info);
+  const int result = Disown(int(::syscall(SYS_fstat, fd, info)), info);
+  if (result == 0 && S_ISDIR(info->st_mode)) info->st_mtim.tv_sec -= directory_age_s, info->st_ctim.tv_sec -= directory_age_s;
+  if (result == 0 && S_ISDIR(info->st_mode) && directory_time_s) info->st_mtim = info->st_ctim = {directory_time_s, 0};
+  return result;
 }
 extern "C" int flock(int fd, int operation) noexcept {
   struct stat info{};
@@ -89,6 +111,9 @@ extern "C" int unlinkat(int dir, const char* name, int flags) noexcept {
   return result;
 }
 extern "C" int fstatat(int dir, const char* name, struct stat* info, int flags) noexcept {
+  ++file_stats;
+  if (before_file_stat && std::strstr(name, ".state")) std::exchange(before_file_stat, nullptr)();
+  if (file_stat_error && std::strstr(name, ".state")) return errno = std::exchange(file_stat_error, 0), -1;
   return Disown(int(::syscall(SYS_newfstatat, dir, name, info, flags)), info);
 }
 
@@ -993,6 +1018,136 @@ void ScanPeriod() {
   assert(!fs::exists(root / KvFolder("b")) && store.SpilledPagesOnDisk() == 4);
 }
 
+// A scan may take the count of an earlier walk of a folder that did not change. Random changes by other engines never make
+// that count differ from the one of a full walk, a held folder is left out at once, and an unchanged tree needs no fstatat
+// of a tier file.
+void UnchangedFoldersKeepTheirCount() {
+  struct Restore { ~Restore() { directory_age_s = 0; } } restore;
+  const fs::path root = NewRoot("walks");
+  std::mt19937 rng(44);
+  std::vector<fs::path> folders;
+  for (int i = 0; i < 6; ++i)
+    folders.push_back(Unused(root, i % 2 ? SlotFolder(char('1' + i)) : KvFolder("w" + std::to_string(i)), 3 + i, 4000 - i));
+  const auto open_root = [&] { return StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); };
+  StateSiblings kept(open_root(), "none", logs.Sink(), 0), fresh(open_root(), "none", logs.Sink(), 0);
+  const auto text = [](const std::vector<StateSiblings::Folder>& list) {
+    std::string out;
+    for (const auto& f : list)
+      out += f.name + " " + std::to_string(f.bytes) + " " + std::to_string(f.files) + " " + std::to_string(f.used_ns) +
+             (f.lock ? " lock\n" : "\n");
+    return out;
+  };
+  const auto same = [&] { assert(text(kept.Scan(true, true)) == text(fresh.Scan())); };
+  same();
+  // A folder that changed less than 2 seconds ago gets a full walk each time.
+  uint64_t before = file_stats;
+  kept.Scan(true, true);
+  assert(file_stats - before >= 33);
+  directory_age_s = 10;
+  same();
+  before = file_stats;
+  assert(kept.Scan(true, true).size() == 6);
+  const uint64_t reused = file_stats - before;
+  assert(reused <= 12);  // only the names of the .lock files
+  int serial = 0;
+  for (int step = 0; step < 120; ++step) {
+    const fs::path& folder = folders[rng() % folders.size()];
+    const std::string extension = folder.parent_path().filename() == "kv_pages_v1" ? ".kvp" : ".state";
+    std::vector<fs::path> files;
+    if (fs::exists(folder))
+      for (const auto& item : fs::directory_iterator(folder))
+        if (item.path().extension() == extension) files.push_back(item.path());
+    std::optional<StateFd> hold;
+    switch (rng() % 6) {
+      case 0: case 1: {  // a write: a temporary file, then its name
+        fs::create_directories(folder);
+        const fs::path name = folder / (std::to_string(serial++) + std::string(59, 'b') + extension);
+        Put(name.string() + ".tmp.1", 100 + rng() % 5000);
+        fs::rename(name.string() + ".tmp.1", name);
+        break;
+      }
+      case 2: if (!files.empty()) fs::remove(files[rng() % files.size()]); break;
+      case 3: if (fs::exists(folder)) Put(folder / "note.txt", 10); break;
+      case 4: if (rng() % 3 == 0) fs::remove_all(folder); break;
+      default:
+        if (fs::exists(folder / ".lock")) {
+          hold.emplace(::open((folder / ".lock").c_str(), O_RDWR | O_CLOEXEC));
+          assert(::flock(hold->Get(), LOCK_EX | LOCK_NB) == 0);
+          ::futimens(hold->Get(), nullptr);  // a start of an engine marks the use of its folder
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(12));  // more than one clock step of an old kernel
+    same();
+    hold.reset();
+    same();
+  }
+  // The count of a folder that something else removed leaves with the next scan.
+  for (const auto& folder : folders) fs::create_directories(folder), Put(folder / "note.txt", 10);
+  const fs::path removed = Unused(root, SlotFolder('8'), 2, 80);
+  kept.Scan(true, true);
+  const size_t counts = kept.KeptCounts();
+  assert(counts > 0);
+  fs::remove_all(removed);
+  same();
+  assert(kept.KeptCounts() == counts - 1);
+  // A choice to remove always comes from a full walk: a file that changed in place counts with its size of now.
+  const fs::path big = Unused(root, SlotFolder('9'), 2, 90);
+  uint64_t total = 0;
+  for (const auto& folder : kept.Scan(true, true)) total += folder.bytes;
+  fs::resize_file(big / (std::string(63, 'a') + "0.state"), 10 * kSlotFile);
+  kept.Trim(0, 1, total, /*force=*/false);
+  assert(UnheldBytes(root) == kept.Bytes() && kept.Bytes() < total);
+}
+
+// A walk can take longer than the settle time. A change in the time step of the fstat before that walk gives the directory no
+// new time, so the count of the walk must not stay.
+void SlowWalkKeepsNoCount() {
+  struct Restore { ~Restore() { directory_time_s = clock_ahead_s = 0, before_file_stat = nullptr; } } restore;
+  const fs::path root = NewRoot("slow-walk");
+  const fs::path folder = Unused(root, SlotFolder('1'), 2, 50);
+  const auto open_root = [&] { return StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); };
+  StateSiblings kept(open_root(), "none", logs.Sink(), 0), fresh(open_root(), "none", logs.Sink(), 0);
+  directory_time_s = int64_t(::time(nullptr)) + 60;  // not settled, also when this process waits
+  before_file_stat = [&] {
+    Put(folder / (std::string(64, 'c') + ".state"), kSlotFile);
+    clock_ahead_s = 120;
+  };
+  kept.Scan(true, true);
+  assert(!before_file_stat && kept.KeptCounts() == 0);
+  assert(kept.Scan(true, true).at(0).bytes == fresh.Scan().at(0).bytes);
+  assert(kept.KeptCounts() == 1);  // the directory is settled now
+}
+
+// A file whose size could not be read is not in the count of that walk, so the count must not stay.
+void UnreadFileKeepsNoCount() {
+  const fs::path root = NewRoot("unread-file");
+  Unused(root, SlotFolder('1'), 2, 50);
+  StateSiblings kept(StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), "none", logs.Sink(), 0);
+  directory_age_s = 60;
+  file_stat_error = EIO;
+  const uint64_t part = kept.Scan(true, true).at(0).bytes;
+  assert(!file_stat_error && part < UnheldBytes(root) && kept.KeptCounts() == 0);
+  assert(kept.Scan(true, true).at(0).bytes == UnheldBytes(root) && kept.KeptCounts() == 1);
+  directory_age_s = 0;
+}
+
+// Without a clock no directory is settled, also one with a time before 1970 or at the end of the range.
+void NoClockKeepsNoCount() {
+  struct Restore { ~Restore() { directory_time_s = 0, clock_fails = false; } } restore;
+  const fs::path root = NewRoot("no-clock");
+  Unused(root, SlotFolder('1'), 2, 50);
+  StateSiblings kept(StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), "none", logs.Sink(), 0);
+  for (const int64_t time : {int64_t(-60), INT64_MIN / 1'000'000'000}) {
+    directory_time_s = time;
+    clock_fails = true;
+    kept.Scan(true, true);
+    assert(kept.KeptCounts() == 0);
+    clock_fails = false;
+    kept.Scan(true, true);
+    assert(kept.KeptCounts() == 1);
+  }
+}
+
 // Engines of many identities start, write and stop at the same time on one root with a small cap. Each start gets its
 // folder, each write lands, and a live engine keeps its newest page.
 void ConcurrentEngines() {
@@ -1021,6 +1176,45 @@ void ConcurrentEngines() {
   for (auto& engine : engines) engine.join();
   KvPageSpillStore last(KvConfig(root, "last", 3 * kKvFile));
   assert(UnheldBytes(root) <= 3 * kKvFile);
+}
+
+// CRU-M9: StateSiblings must clamp negative st_size to 0 in ScanFolder and UnlinkTierFiles instead of wrapping uint64_t.
+void NegativeStSizeClampedToZero() {
+  const fs::path root = NewRoot("negative-size");
+  const fs::path sibling_rel = KvFolder("neg");
+  const fs::path sibling_dir = root / sibling_rel;
+  fs::create_directories(sibling_dir);
+  fs::permissions(root / "kv_pages_v1", fs::perms::owner_all);
+  fs::permissions(sibling_dir, fs::perms::owner_all);
+  const fs::path good_file = sibling_dir / "good0001.kvp";
+  const fs::path neg_file = sibling_dir / "neg00002.kvp";
+  { std::ofstream(good_file, std::ios::binary) << std::string(4096, 'g'); }
+  { std::ofstream(neg_file, std::ios::binary) << std::string(4096, 'n'); }
+  struct stat st{};
+  assert(::lstat(neg_file.c_str(), &st) == 0);
+  negative_size_inodes.insert(st.st_ino);
+
+  StateFd root_fd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  assert(root_fd.Valid());
+  StateSiblings siblings(std::move(root_fd), KvFolder("own").string(), logs.Sink(), 0);
+
+  // 1. ScanFolder must clamp neg_file's negative st_size to 0 rather than wrapping folder.bytes.
+  auto scanned = siblings.Scan();
+  assert(scanned.size() == 1 && scanned[0].files == 2 && scanned[0].bytes == 4096);
+
+  // 2. UnlinkTierFiles left_bytes path (read-only dir causes OpenStateLock to fail EACCES -> counts staying files).
+  fs::permissions(sibling_dir, fs::perms::owner_read | fs::perms::owner_exec);
+  auto blocked = scanned[0];
+  assert(siblings.Remove(blocked, "cap"));
+  assert(blocked.left_files == 2 && blocked.left_bytes == 4096);
+
+  // 3. UnlinkTierFiles removed_bytes path (writable dir unlinks both files -> clamps neg_file size to 0).
+  fs::permissions(sibling_dir, fs::perms::owner_all);
+  auto removable = scanned[0];
+  assert(siblings.Remove(removable, "cap"));
+  assert(removable.removed_files == 2 && removable.removed_bytes == 4096 && removable.gone);
+
+  negative_size_inodes.erase(st.st_ino);
 }
 
 // Random starts, writes, stops and restarts of 5 paged and 4 slot-state identities, up to 3 live at once. After each
@@ -1115,7 +1309,9 @@ int main(int argc, char** argv) {
       TEST(UnlinkedLockIsNoHold), TEST(FolderChangesAfterScan), TEST(SizeChangesAfterScan),
       TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskRemovalKeepsHeldFolder), TEST(BusyFolderStillCounts),
       TEST(RemovalWaitsForScans), TEST(EndlessScanStillCounts), TEST(FullDiskCountsOnlyFilesThatStay), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
-      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(ConcurrentEngines)};
+      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(UnchangedFoldersKeepTheirCount), TEST(SlowWalkKeepsNoCount), TEST(UnreadFileKeepsNoCount), TEST(NoClockKeepsNoCount),
+      TEST(ConcurrentEngines),
+      TEST(NegativeStSizeClampedToZero)};
 #undef TEST
   bool found = argc < 2;
   for (const auto& [name, test] : tests)

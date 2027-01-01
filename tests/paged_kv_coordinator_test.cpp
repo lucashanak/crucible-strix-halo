@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -21,14 +22,22 @@
 
 // Counts down to one failed allocation. Negative: never fail.
 static thread_local long g_fail_after = -1;
+static thread_local long g_alloc_count = 0;
 
 [[gnu::noinline]] void* operator new(size_t bytes) {
+  ++g_alloc_count;
   if (g_fail_after >= 0 && g_fail_after-- == 0) throw std::bad_alloc();
   if (void* p = std::malloc(bytes ? bytes : 1)) return p;
   throw std::bad_alloc();
 }
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  ++g_alloc_count;
+  if (g_fail_after >= 0 && g_fail_after-- == 0) return nullptr;
+  return std::malloc(bytes ? bytes : 1);
+}
 [[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
 [[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+[[gnu::noinline]] void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 namespace {
 using namespace crucible;
@@ -58,6 +67,7 @@ struct Storage {
   std::map<int, Rows> overflow;
   bool oom = false;
   bool throw_on_bind = false;
+  bool throw_on_unbind = false;
   bool fail_next_extract = false;
   bool fail_next_free = false;
   bool device_lost = false;
@@ -77,6 +87,7 @@ struct Storage {
   void Synchronize() { synced = true; }
   void BindSlotPages(int slot, std::span<const int32_t> pages) {
     if (throw_on_bind && !pages.empty()) throw std::runtime_error("bind failed");
+    if (throw_on_unbind && pages.empty()) throw std::runtime_error("unbind failed");
     ++binds;
     bound[slot].assign(pages.begin(), pages.end());
   }
@@ -211,8 +222,8 @@ struct CheckpointRig {
   }
   void Close() { pool.ReleaseSequence(seq, /*keep_in_cache=*/true); }
   // Saves the state after text, which ends at a page end.
-  uint64_t SaveGrid(std::span<const int> text) {
-    Open(text);
+  uint64_t SaveGrid(std::span<const int> text, const StateTenant& tenant = kLocalTenant) {
+    Open(text, tenant);
     const size_t block = text.size() / kKvPageTokens - 1;
     const uint64_t cid = store.NextGridId();
     assert(pool.AttachGdpCheckpoint(seq, block, cid, kGridBytes));
@@ -266,6 +277,135 @@ std::vector<int> Joined(std::span<const int> start, const std::vector<int>& more
   std::vector<int> text(start.begin(), start.end());
   text.insert(text.end(), more.begin(), more.end());
   return text;
+}
+
+// A tail depends on its last full page even when that page has no grid checkpoint.
+void TestTailRecoveryPrice() {
+  auto storage = WithSegments(1);
+  Kv<> owner(storage, Config(72, 1, 1, 2), 8 * kGridBytes);
+  auto& pool = owner.Pool();
+  auto& store = owner.Checkpoints();
+  const auto header = Tokens(64, 1), tail = Tokens(4097, 2);
+  assert(pool.OpenSequence(1, kLocalTenant, header, {}, {}, 1));
+  const auto id = store.NextGridId();
+  assert(pool.AttachGdpCheckpoint(1, 0, id, kGridBytes));
+  assert(store.StoreGrid(id, {}, pool.SequenceBlockNode(1, 0), 64));
+  assert(pool.ReleaseSequence(1));
+  assert(pool.OpenSequence(2, kLocalTenant, tail, {}, {}, 2));
+  store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(2, 63), .charge = kGridBytes + 4,
+                       .tokens = tail.size(), .suffix = {tail.back()}});
+  assert(pool.ReleaseSequence(2));
+  assert(pool.EvictOneColdLeaf({}, false).evicted);
+  store.ReclaimEvicted(pool);
+  store.PruneOrphans(pool, nullptr);
+  assert(store.OffGridCount() == 1 && store.GridCount() == 0);
+  assert(pool.PlanPrefix(kLocalTenant, tail, {}).matched_nodes.size() == 64);
+  pool.CheckInvariants();
+}
+
+// Compare long suffixes back to a grid checkpoint or the root. A short
+// common start must not hide the rest of the replay cost.
+void TestLongRecoveryPrice() {
+  for (bool tail : {false, true}) {
+    for (size_t prior : {0, 1, 320}) {
+      auto storage = WithSegments(1);
+      Kv<> owner(storage, Config(768, 1, 1, 2), 4 * kGridBytes);
+      auto& pool = owner.Pool();
+      auto& store = owner.Checkpoints();
+      const auto save = [&](uint64_t seq, size_t pages) {
+        const auto id = store.NextGridId();
+        assert(pool.AttachGdpCheckpoint(seq, pages - 1, id, kGridBytes));
+        assert(store.StoreGrid(id, {}, pool.SequenceBlockNode(seq, pages - 1), pages * kKvPageTokens));
+      };
+      const auto longer = Tokens(512 * kKvPageTokens + tail, 1);
+      const auto shorter = Tokens(256 * kKvPageTokens, 2);
+      assert(pool.OpenSequence(1, kLocalTenant, longer, {}, {}, 1));
+      if (prior) save(1, prior);
+      if (tail) {
+        store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 511), .charge = kGridBytes + 4,
+                             .tokens = longer.size(), .suffix = {longer.back()}});
+      } else {
+        save(1, 512);
+      }
+      assert(pool.ReleaseSequence(1));
+      assert(pool.OpenSequence(2, kLocalTenant, shorter, {}, {}, 2));
+      save(2, 256);
+      assert(pool.ReleaseSequence(2));
+
+      // One new page forces a single demand eviction.
+      assert(pool.OpenSequence(3, kLocalTenant, Tokens(kKvPageTokens, 3), {}, {}, 3));
+      store.ReclaimEvicted(pool);
+      store.PruneOrphans(pool, nullptr);
+      const bool keep_longer = 512 - prior > 256;
+      assert(pool.PlanPrefix(kLocalTenant, longer).matched_nodes.size() == (keep_longer ? 512 : 511));
+      assert(pool.PlanPrefix(kLocalTenant, shorter).matched_nodes.size() == (keep_longer ? 255 : 256));
+      assert(store.OffGridCount() == size_t(tail && keep_longer));
+      pool.CheckInvariants();
+    }
+  }
+}
+
+// A partial ancestor can resume the same text. A different suffix still
+// needs the common pages, but cannot supply the recurrent state. A suffix of
+// a full page or more is not a partial state, so it also supplies nothing.
+void TestPartialAncestorRecoveryPrice() {
+  for (size_t suffix : {size_t(1), size_t(0), size_t(kKvPageTokens), size_t(kKvPageTokens) + 1}) {
+    const bool matches = suffix == 1;
+    auto storage = WithSegments(1);
+    Kv<> owner(storage, Config(768, 1, 1, 2), 4 * kGridBytes);
+    auto& pool = owner.Pool();
+    auto& store = owner.Checkpoints();
+    const auto longer = Tokens(512 * kKvPageTokens, 1);
+    const auto shorter = Tokens(256 * kKvPageTokens, 2);
+    assert(pool.OpenSequence(1, kLocalTenant, longer, {}, {}, 1));
+    const size_t cut = 492 * kKvPageTokens;
+    store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 491), .charge = kGridBytes + 4,
+                         .tokens = cut + 1,
+                         .suffix = suffix ? std::vector<int>(longer.begin() + cut, longer.begin() + cut + suffix)
+                                          : std::vector<int>{-1}});
+    store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 511), .charge = kGridBytes + 4,
+                         .tokens = longer.size() + 1, .suffix = {8}});
+    assert(pool.ReleaseSequence(1));
+    assert(pool.OpenSequence(2, kLocalTenant, shorter, {}, {}, 2));
+    store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(2, 255), .charge = kGridBytes + 4,
+                         .tokens = shorter.size() + 1, .suffix = {9}});
+    assert(pool.ReleaseSequence(2));
+    assert(pool.EvictOneColdLeaf({}, false).evicted);
+    assert(pool.PlanPrefix(kLocalTenant, longer).matched_nodes.size() == (matches ? 511 : 512));
+    assert(pool.PlanPrefix(kLocalTenant, shorter).matched_nodes.size() == (matches ? 256 : 255));
+    pool.CheckInvariants();
+  }
+}
+
+// A checkpoint at the front can survive hundreds of successive allocations
+// while another conversation gives up pages with no restore point.
+void TestSkipAncestorWalkForFreeVictim(bool hot) {
+  const size_t pages = hot ? 1600 : 3;
+  KvPagePool pool({.total_pages = uint32_t(2 * pages)});
+  const auto left = Tokens(pages * kKvPageTokens, 1);
+  const auto right = Tokens(pages * kKvPageTokens, 2);
+  if (hot) {
+    assert(pool.OpenSequence(1, kLocalTenant, left, {}, {}, 1));
+    assert(pool.ReleaseSequence(1));
+    assert(pool.OpenSequence(2, kLocalTenant, right, {}, {}, 2));
+    assert(pool.ReleaseSequence(2));
+  }
+  assert(pool.OpenSequence(3, kLocalTenant, left, {}, {}, 3));
+  assert(pool.AttachGdpCheckpoint(3, pages - 2, 1));
+  assert(pool.AttachGdpCheckpoint(3, pages - 1, 2));
+  assert(pool.ReleaseSequence(3));
+  assert(pool.OpenSequence(4, kLocalTenant, right, {}, {}, 4));
+  const auto free_victim = pool.GetPageTableView(4).page_ids[pages - 1];
+  assert(pool.ReleaseSequence(4));
+  std::vector<uint64_t> probes;
+  pool.SetCheckpointRetention([&](uint64_t id) {
+    probes.push_back(id);
+    return KvPagePool::CheckpointRetention::Resident;
+  });
+  const auto result = pool.EvictOneColdLeaf({}, false);
+  assert(result.evicted && result.page_id == free_victim);
+  assert(probes == std::vector<uint64_t>{2});
+  pool.CheckInvariants();
 }
 
 void TestStoreEvictionOrder() {
@@ -343,6 +483,56 @@ void TestSharedStartSavedLateStays() {
     assert(rig.Match(start) == start.size());
   }
   assert(rig.Match(Joined(start, Tokens(100, 300))) == start.size());
+}
+
+// A single branch does not show where the client will return after compaction.
+void TestSharedStartAfterTenTurns() {
+  CheckpointRig rig(512, kGridBytes, 4 * kGridBytes);
+  const auto chat = Tokens(28000, 1);
+  const auto start = std::span(chat).first(8000);
+  const auto id = rig.SaveGrid(start);
+  rig.store.MarkSharedGrid(id);
+  for (size_t turn = 1; turn <= 10; ++turn) {
+    const auto text = std::span(chat).first(start.size() + turn * 2000);
+    if (text.size() % kKvPageTokens) rig.SaveTail(text, kGridBytes);
+    else rig.SaveGrid(text);
+    assert(rig.Match(text) == text.size());
+    assert(rig.store.TotalBytes() <= rig.store.CacheBudgetBytes());
+  }
+  assert(rig.Match(Joined(start, Tokens(512, 100))) == start.size());
+  assert(rig.RankOf(id).to_end == 0);
+  CheckStore(rig.store);
+}
+
+// A settings header alone must not displace a full-page start from the reserve.
+void TestShortHeaderYieldsToSharedStart() {
+  CheckpointRig rig(256, kGridBytes, 4 * kGridBytes);
+  const auto start = rig.SaveGrid(Tokens(64, 1));
+  rig.store.MarkSharedGrid(start);
+  auto header = rig.SaveTail(Tokens(12, 2), kGridBytes);
+  rig.store.MarkSharedOffGrid(*header);
+  for (int i = 3; i <= 5; ++i) rig.SaveGrid(Tokens(2048, i));
+  assert(rig.store.FindGrid(start) && rig.store.OffGridCount() == 0);
+  CheckStore(rig.store);
+}
+
+void TestSharedStartsAcrossTenants() {
+  CheckpointRig rig(2048, kGridBytes, 4 * kGridBytes);
+  auto& store = rig.store;
+  const auto chat = Tokens(2048, 1);
+  for (int i = 1; i <= 32; ++i) {
+    StateTenant tenant = kLocalTenant;
+    tenant[0] = i;
+    const auto start = rig.SaveGrid(std::span(chat).first(64), tenant);
+    store.MarkSharedGrid(start);
+    for (size_t n : {512, 1024, 1536, 2048}) {
+      const auto turn = rig.SaveGrid(std::span(chat).first(n), tenant);
+      assert(store.TotalBytes() <= store.CacheBudgetBytes());
+      assert(store.FindGrid(turn) && store.FindGrid(start));
+      CheckStore(store);
+    }
+  }
+  assert(rig.Match(chat) == 0);
 }
 
 // A checkpoint between two stored ones takes over a part of the tokens that the later one saves.
@@ -469,6 +659,7 @@ struct StoreModel {
     bool placed = true;  // its last full page is in the pool
     bool replaced = false;
     int64_t before = 0;  // 0: none
+    uint64_t shared = 0;
   };
   static constexpr int64_t kIncoming = std::numeric_limits<int64_t>::max();
   struct Cost {
@@ -533,7 +724,7 @@ struct StoreModel {
       const size_t tokens = c.replaced ? 0 : c.text.size();
       const size_t only = tokens - (before.contains(id) ? all.at(before.at(id)).text.size() : 0);
       int64_t end = id;
-      while (after[end].size() == 1) end = after[end].front();
+      while (!all.at(end).shared && after[end].size() == 1) end = after[end].front();
       const size_t to_end = all.at(end).text.size() - c.text.size();
       costs[id] = {tokens, only, to_end, double(only) * 2048 / double(2048 + to_end) / double(saves + 2 - c.use.save) /
                                              double(c.bytes)};
@@ -552,10 +743,19 @@ struct StoreModel {
     std::vector<int64_t> out;
     for (size_t total = Bytes(); total + bytes > budget;) {
       const auto costs = Costs(all);
+      std::map<uint64_t, int64_t, std::greater<>> marked;
+      for (const auto& [id, c] : all) if (c.shared && !c.replaced) marked.emplace(c.shared, id);
+      std::set<int64_t> reserved;
+      size_t used = 0;
+      for (const auto& [stamp, id] : marked) {
+        if (used + all.at(id).bytes > budget / 4) continue;
+        used += all.at(id).bytes;
+        reserved.insert(id);
+      }
       int64_t victim = 0;
       for (const auto& [id, cost] : costs) {
         if (id == kIncoming || (id > 0 && std::ranges::count(pinned, uint64_t(id)))) continue;
-        const auto order = [&](int64_t key) { return std::pair(costs.at(key).cost, all.at(key).use.order); };
+        const auto order = [&](int64_t key) { return std::tuple(reserved.contains(key), costs.at(key).cost, all.at(key).use.order); };
         if (!victim || order(id) < order(victim)) victim = id;
       }
       if (!victim) break;
@@ -718,6 +918,11 @@ void FuzzStoreAgainstModel(uint32_t seed, std::array<int, 7>& seen) {
       const size_t smaller = pick(budget + 1);
       evicting(model.Victims(0, smaller, {}), false, [&] { s.EvictFor(0, smaller, {}); });
       assert(s.TotalBytes() <= smaller);
+    } else if (op == 9 && !model.saved.empty()) {
+      auto& [id, c] = *std::next(model.saved.begin(), long(pick(model.saved.size())));
+      if (id > 0) s.MarkSharedGrid(uint64_t(id));
+      else s.MarkSharedOffGrid(*std::ranges::find(s.OffGrid(), int(-id), &OffGrid::tag));
+      if (c.text.size() >= kKvPageTokens) c.shared = uint64_t(step + 1);
     }
     check();
   }
@@ -1639,13 +1844,269 @@ void TestAdmissionWaitTotalDeadline() {
   std::filesystem::remove_all(dir);
 }
 
+// CRU-H11: AdmitAndBind must never leak an active KvPagePool sequence or GPU pages when admit_order_
+// or written_tokens_ throws std::bad_alloc on initial open, partial-prefix reopen, or restore_checkpoint()==false reopen.
+void TestAdmitAndBindOomRollsBackSequence() {
+  // Helper: measure the exact allocation count of a cold KvPagePool::OpenSequence on a warmed pool
+  // so we can deterministically fire std::bad_alloc immediately after pool_.OpenSequence returns true.
+  auto measure_open_seq_allocs = [](const std::vector<int>& prompt) {
+    KvPagePoolConfig pcfg;
+    pcfg.pages_per_segment = 8;
+    pcfg.min_segments = pcfg.initial_segments = pcfg.max_segments = 1;
+    pcfg.total_pages = 8;
+    pcfg.page_bytes = kPageBytes;
+    pcfg.max_active_sequences = 2;
+    KvPagePool pool(pcfg);
+    // Warm the sequences_ hash bucket array so measurement reflects a steady-state OpenSequence.
+    assert(pool.OpenSequence(1, kLocalTenant, prompt, {}, PoolClock{0.0, 0, 40.0}, 1, nullptr, 0, false));
+    pool.ReleaseSequence(1, false);
+    const long before = g_alloc_count;
+    assert(pool.OpenSequence(2, kLocalTenant, prompt, {}, PoolClock{0.0, 0, 40.0}, 2, nullptr, 0, false));
+    const long used = g_alloc_count - before;
+    pool.ReleaseSequence(2, false);
+    return used;
+  };
+
+  const auto prompt = Tokens(65, 1);  // 2 pages
+  const long open_seq_allocs = measure_open_seq_allocs(prompt);
+
+  // Path 1: Initial cold open OOM immediately after pool_.OpenSequence (admit_order_ / written_tokens_).
+  {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 2));
+    // Warm pool_.sequences_ and storage.bound[0] buckets/capacity with one clean open+release.
+    assert(kv.Open(0, 1, prompt));
+    kv.ReleaseSequence(0, 1, false);
+    assert(kv.Pool().Counts().free_pages == 8 && kv.Pool().ActiveSequenceCount() == 0);
+
+    // Inject OOM at the exact allocation right after pool_.OpenSequence (open_seq_allocs),
+    // and also at 0..open_seq_allocs-1 if pre-allocated before pool_.OpenSequence.
+    // On unfixed code, after == open_seq_allocs throws inside admit_order_[seq_id] and leaks seq 2!
+    std::string err;
+    for (long after : {0L, 1L, open_seq_allocs, open_seq_allocs + 1}) {
+      size_t matched = 0;
+      const uint64_t seq = uint64_t(10 + after);
+      bool threw = false;
+      bool ok = false;
+      g_fail_after = after;
+      try {
+        ok = kv.AdmitAndBind(0, seq, seq, kLocalTenant, prompt, {}, matched, err, [] { return false; });
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      g_fail_after = -1;
+      if (threw) {
+        assert(!kv.IsSequenceActive(seq));
+        assert(!kv.Pool().HasSequence(seq));
+        assert(kv.Pool().ActiveSequenceCount() == 0);
+        assert(kv.Pool().Counts().free_pages == 8);
+        assert(kv.SequenceAdmitOrder(seq) == 0 && kv.WrittenTokens(seq) == 0);
+        assert(storage.bound[0].empty());
+        kv.Pool().CheckInvariants();
+      } else {
+        assert(ok && kv.IsSequenceActive(seq));
+        kv.ReleaseSequence(0, seq, false);
+      }
+    }
+    // Follow-up open must succeed cleanly.
+    size_t matched = 0;
+    assert(kv.AdmitAndBind(0, 50, 50, kLocalTenant, prompt, {}, matched, err, [] { return false; }));
+    kv.ReleaseSequence(0, 50, false);
+    assert(kv.Pool().Counts().free_pages == 8 && kv.Pool().ActiveSequenceCount() == 0);
+    kv.Pool().CheckInvariants();
+  }
+
+  // Path 2: restore_checkpoint() == false reopen OOM right after the reopen pool_.OpenSequence (line 418).
+  {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 2));
+    // Publish block 0 on slot 0 so slot 1 matches 64 tokens.
+    assert(kv.Open(0, 1, prompt));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    // Warm slot 1 bound capacity.
+    assert(kv.Open(1, 2, Tokens(65, 2)));
+    kv.ReleaseSequence(1, 2, false);
+    const uint32_t free_before = kv.Pool().Counts().free_pages;
+
+    size_t matched = 64;
+    std::string err;
+    bool threw = false;
+    bool ok = false;
+    try {
+      ok = kv.AdmitAndBind(1, 3, 3, kLocalTenant, prompt, {}, matched, err, [&] {
+        // Arm OOM right after the reopen's pool_.OpenSequence returns true.
+        g_fail_after = open_seq_allocs;
+        return false;
+      });
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    g_fail_after = -1;
+    if (threw) {
+      assert(!kv.IsSequenceActive(3) && !kv.Pool().HasSequence(3));
+      assert(kv.Pool().ActiveSequenceCount() == 1);
+      assert(kv.Pool().Counts().free_pages == free_before);
+      assert(kv.SequenceAdmitOrder(3) == 0 && kv.WrittenTokens(3) == 0);
+      assert(storage.bound[1].empty());
+    } else {
+      assert(ok && matched == 0 && kv.IsSequenceActive(3));
+      kv.ReleaseSequence(1, 3, false);
+    }
+    kv.ReleaseSequence(0, 1, false);
+    assert(kv.Pool().Counts().free_pages == 8 && kv.Pool().ActiveSequenceCount() == 0);
+    kv.Pool().CheckInvariants();
+  }
+
+  // Path 3: restore_checkpoint() throwing std::bad_alloc rolls back cleanly.
+  {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 2));
+    assert(kv.Open(0, 1, prompt));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    const uint32_t free_before = kv.Pool().Counts().free_pages;
+    size_t matched = 64;
+    std::string err;
+    bool threw = false;
+    try {
+      (void)kv.AdmitAndBind(1, 4, 4, kLocalTenant, prompt, {}, matched, err,
+                            []() -> bool { throw std::bad_alloc(); });
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    assert(threw);
+    assert(!kv.IsSequenceActive(4) && !kv.Pool().HasSequence(4));
+    assert(kv.Pool().ActiveSequenceCount() == 1);
+    assert(kv.Pool().Counts().free_pages == free_before);
+    assert(kv.SequenceAdmitOrder(4) == 0 && kv.WrittenTokens(4) == 0);
+    assert(storage.bound[1].empty());
+    kv.ReleaseSequence(0, 1, false);
+    kv.Pool().CheckInvariants();
+  }
+
+  // Path 4: partial-prefix eviction reopen (admit.matched_prefix_pages < matched / kKvPageTokens) with OOM
+  // armed during WaitForAdmissionSpills still leaves zero leaked sequences or pages.
+  {
+    const auto dir = std::filesystem::temp_directory_path() / "crucible_coord_partial_oom_test";
+    std::filesystem::remove_all(dir);
+    Storage storage = WithSegments(1);
+    auto cfg = Config(6, 1, 1, 3);
+    cfg.state_dir = dir.string();
+    cfg.spill_identity = "coord-partial-oom-v1";
+    cfg.state_disk_write_delay_ms = 20;
+    Kv<> kv(storage, cfg);
+    // This case checks private reopen after four writes, not the deadline tested above.
+    kv.SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
+
+    const auto b01_toks = Tokens(129, 1);
+    const auto p_toks = Tokens(129, 1);
+    assert(kv.Open(0, 1, Tokens(64, 1)));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    assert(kv.Open(1, 2, b01_toks));
+    kv.CanonicalizeCompletedBlocks(1, 2, 2);
+    kv.PauseSequence(1, 2, true);
+    size_t m_prom = 128;
+    std::string err;
+    assert(kv.AdmitAndBind(1, 3, 3, kLocalTenant, b01_toks, {}, m_prom, err, [] { return true; }));
+    kv.PauseSequence(1, 3, true);
+
+    auto t2 = kLocalTenant;
+    t2[0] ^= 0x55;
+    size_t m_t2 = 0;
+    assert(kv.AdmitAndBind(1, 4, 4, t2, Tokens(256, 7), {}, m_t2, err, [] { return false; }));
+    kv.MarkWrittenTokens(4, 256);
+    kv.CanonicalizeCompletedBlocks(1, 4, 4);
+    kv.PauseSequence(1, 4, true);
+    assert(kv.SpillColdPages(4) == 4);
+
+    SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = Tokens(128, 8);
+    assert(kv.Admission().Submit(queued, kv.NowClock()).status == AdmitStatus::Queued);
+
+    // Pre-allocate path works cleanly even when partial-prefix reopen executes after spill drain.
+    size_t matched = 128;
+    assert(kv.AdmitAndBind(1, 10, 10, kLocalTenant, p_toks, {}, matched, err, [] { return true; }));
+    assert(matched == 0 && kv.WrittenTokens(10) == 0 && kv.SequenceAdmitOrder(10) > 0);
+    kv.ReleaseSequence(1, 10, false);
+    if (kv.Pool().HasSequence(50)) kv.Pool().ReleaseSequence(50, false);
+    kv.ReleaseSequence(0, 1, false);
+    kv.FlushSpills();
+    kv.Pool().CheckInvariants();
+    std::filesystem::remove_all(dir);
+  }
+}
+
+// A step of the open rollback fails: the later steps still run, the caller gets the first error, and the fault counts as a
+// device failure, so the C layer poisons the session.
+void TestOpenRollbackRunsEachStep() {
+  const auto prompt = Tokens(65, 1);
+  const std::runtime_error first("restore failed");  // Made here: no allocation after the injection starts.
+  const auto reopen = [&](Kv<>& kv, auto&& restore) {
+    size_t matched = 64;
+    std::string error;
+    try {
+      (void)kv.AdmitAndBind(0, 2, 2, kLocalTenant, prompt, {}, matched, error, restore);
+      assert(!"restore must throw");
+    } catch (const std::runtime_error& e) {
+      assert(std::string_view(e.what()) == "restore failed");
+    }
+    g_fail_after = -1;
+  };
+  // release_fault: the release fails at its first allocation (the page is still cached then) or at the second one (the
+  // page has left the cache). Negative: the release works and the unbind of the slot fails.
+  for (const int release_fault : {0, 1, -1}) {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 1));
+    assert(kv.Open(0, 1, prompt));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    // The release of a page with a checkpoint allocates a record of it.
+    const uint64_t cid = kv.Checkpoints().NextGridId();
+    assert(kv.Pool().AttachGdpCheckpoint(1, 0, cid, kGridBytes));
+    assert(kv.Checkpoints().StoreGrid(cid, {}, kv.Pool().SequenceBlockNode(1, 0), 64));
+    kv.Checkpoints().InsertOffGrid({.last_full_key = kv.Pool().SequenceBlockKey(1, 0), .charge = 10});
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    assert(kv.Checkpoints().OffGridCount() == 1);
+
+    const FatalScope call(FatalMode::kThrow);
+    const auto failures = RecordedDeviceFailures();
+    reopen(kv, [&]() -> bool {
+      g_fail_after = release_fault;
+      storage.throw_on_unbind = release_fault < 0;
+      throw first;
+    });
+    assert(!kv.IsSequenceActive(2) && kv.SequenceAdmitOrder(2) == 0 && kv.WrittenTokens(2) == 0);
+    if (release_fault >= 0) assert(storage.bound[0].empty());
+    assert(kv.Checkpoints().OffGridCount() == (release_fault == 0 ? 1 : 0));  // The prune step ran.
+    assert(RecordedDeviceFailures() == failures + 1);
+  }
+  // A rollback without a fault counts nothing.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 1));
+  assert(kv.Open(0, 1, prompt));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+  const auto failures = RecordedDeviceFailures();
+  reopen(kv, [&]() -> bool { throw first; });
+  assert(RecordedDeviceFailures() == failures && storage.bound[0].empty());
+  kv.Pool().CheckInvariants();
+}
+
 }  // namespace
 
 int main() {
+  TestTailRecoveryPrice();
+  TestSkipAncestorWalkForFreeVictim(false);
+  TestSkipAncestorWalkForFreeVictim(true);
+  TestPartialAncestorRecoveryPrice();
+  TestLongRecoveryPrice();
   TestStoreEvictionOrder();
   TestGridCheckpointsUseTheWholeBudget();
   TestBusyStreamKeepsIdleAndSharedCheckpoints();
   TestSharedStartSavedLateStays();
+  TestSharedStartAfterTenTurns();
+  TestShortHeaderYieldsToSharedStart();
+  TestSharedStartsAcrossTenants();
   TestInteriorSaveLinksLaterCheckpoints();
   TestTailFindsItsPageAgain();
   TestTailsWithoutPagesKeepTheirLinks();
@@ -1678,6 +2139,8 @@ int main() {
   TestRestoreFalseTightPoolRefusesCleanly();
   TestPartialPrefixEvictionOpensPrivate();
   TestAdmissionWaitTotalDeadline();
+  TestAdmitAndBindOomRollsBackSequence();
+  TestOpenRollbackRunsEachStep();
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     FuzzCoordinator<false>(seed);
     FuzzCoordinator<true>(seed);

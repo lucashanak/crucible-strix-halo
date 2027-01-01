@@ -1,6 +1,7 @@
 //! Muse-Glimmer device arenas. Keep layout selection and final startup on the same estimate.
 use super::formats::MuseGlimmerConfig;
 use super::mtp_fetch::read_safetensors_header;
+use super::uma_fit::for_each_shard;
 use crucible_chat::{pyjson, Value};
 use std::path::Path;
 
@@ -81,11 +82,17 @@ fn arenas(path: &Path) -> Option<(u64, u64)> {
 impl Draft {
     pub fn inspect(dir: &Path, tree: bool) -> Result<Self, String> {
         let path = dir.join("config.json");
-        if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
-            return Err("Muse-Glimmer --dflash needs a config.json of at most 1 MiB".into());
-        }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read --dflash config.json: {e}"))?;
-        let cfg = pyjson::loads(&text).map_err(|e| format!("Invalid --dflash config.json: {e}"))?;
+        let text = crucible_chat::fs_bounded::read_regular_utf8_bounded(
+            &path,
+            crucible_chat::fs_bounded::MAX_PARAMS_BYTES,
+        )
+        .map_err(|e| format!("Muse-Glimmer --dflash needs a regular config.json of at most 1 MiB: {e}"))?;
+        let cfg = pyjson::loads_with_limits(
+            &text,
+            pyjson::LoadOptions::default(),
+            crucible_chat::fs_bounded::CONFIG_JSON_LIMITS,
+        )
+        .map_err(|e| format!("Invalid --dflash config.json: {e}"))?;
         let (weights, upload) = arenas(&dir.join("model.safetensors"))
             .ok_or("Invalid Muse-Glimmer --dflash model.safetensors header or payload")?;
         let mut draft = Self::geometry(&cfg).ok_or("Invalid Muse-Glimmer --dflash geometry")?;
@@ -194,8 +201,8 @@ pub(super) struct VisionWeights {
 impl VisionWeights {
     // The ordinary shard estimate already contains the packed tower. Replace only known image ranges.
     // For a metadata-only checkpoint the full SC4 reserve is additional to the reported file size.
-    pub fn charge(&mut self, path: &Path) {
-        if let Some(shard) = Self::shard(path) {
+    pub fn charge_all(&mut self, paths: &[impl AsRef<Path> + Sync]) {
+        for shard in for_each_shard(paths, |path| Self::shard(path.as_ref())).into_iter().flatten() {
             self.packed = self.packed.saturating_add(shard.packed);
             self.device = self.device.saturating_add(shard.device);
         }
@@ -267,8 +274,7 @@ fn vision_host(context: i64, rows: i64, hidden: i64) -> u64 {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Layout {
-    pub full: (i64, i64),
-    pub short: (i64, i64),
+    pub kv: super::memory_fit::Bf16Layout,
     pub cache_mib: i64,
     pub prefill_rows: i64,
     pub draft: Option<Draft>,
@@ -278,18 +284,18 @@ pub(super) struct Layout {
 
 impl Layout {
     pub fn fits(self, budget: u64, weights: u64, reserve: u64, cfg: &MuseGlimmerConfig) -> Result<u64, u64> {
-        let Self { full, short, cache_mib, prefill_rows, draft, exact, vision } = self;
+        let Self { kv, cache_mib, prefill_rows, draft, exact, vision } = self;
+        let (full, short) = (kv.full, kv.short);
         let streams = full.0.max(0).saturating_add(short.0.max(0)).max(1);
         let rows = if prefill_rows > 0 { prefill_rows } else { full.1.clamp(1, if exact { 256 } else { 2048 }) };
         let slots = |(count, ctx): (i64, i64)| {
-            let target = super::memory_fit::muse_glimmer_stream_bytes(cfg, ctx);
             let host = if vision { vision_host(ctx, rows, cfg.hidden_size) } else { 0 };
-            (count.max(0) as u64)
-                .saturating_mul(target.saturating_add(draft.map_or(0, Draft::slot)).saturating_add(host))
+            (count.max(0) as u64).saturating_mul(draft.map_or(0, Draft::slot).saturating_add(host))
         };
         // The loader releases the one-tensor upload buffer before the session allocates its slots.
         let session = workspace(cfg, streams, rows, draft, exact)
             .saturating_add(if vision { vision_workspace(full.1) } else { 0 })
+            .saturating_add(kv.muse(cfg))
             .saturating_add(slots(full))
             .saturating_add(slots(short))
             .saturating_add((cache_mib.max(0) as u64).saturating_mul(1 << 20));
@@ -381,7 +387,8 @@ mod tests {
         }
         let cfg = MuseGlimmerConfig::model_15_30b();
         for rows in [1, 128, 2048] {
-            let plan = Layout { full: (1, 4096), short: (2, 1024), prefill_rows: rows, ..Default::default() };
+            let kv = crate::cli::memory_fit::Bf16Layout { full: (1, 4096), short: (2, 1024), ..Default::default() };
+            let plan = Layout { kv, prefill_rows: rows, ..Default::default() };
             let text = plan.fits(u64::MAX, 0, 0, &cfg).unwrap();
             let delta = 807_272_448 + (4096 + 2 * 1024) * (3 * 28 * 28 * 3 + 6656 * 4);
             let active = Layout { vision: true, ..plan };
@@ -397,5 +404,82 @@ mod tests {
             let expected: u64 = [588, 44, 6656, 6144, 35840].map(|n| (p * n).div_ceil(256) * 256).iter().sum();
             prop_assert_eq!(vision_workspace(ctx), expected);
         }
+    }
+
+    #[test]
+    fn charge_all_adds_the_shards_that_it_can_read() {
+        let dir = std::env::temp_dir().join(format!("crucible-muse-shards-{}", std::process::id()));
+        // A run that stopped early can leave a folder with this process ID.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut expected = (0, 0);
+        let paths: Vec<_> = (0..12u64)
+            .map(|i| {
+                let path = dir.join(format!("{i}.safetensors"));
+                let size = 512 * (i + 1);
+                let (name, dtype) = [("w.weight", "F16"), ("ln_1.x", "BF16"), ("a.trellis", "I16")][i as usize % 3];
+                let header = format!(
+                    r#"{{"model.vision_tower.{name}": {{"dtype": "{dtype}", "shape": [1], "data_offsets": [0, {size}]}}}}"#
+                );
+                // Every fourth shard is shorter than its header says.
+                let payload = if i % 4 == 3 { size - 1 } else { size };
+                let bytes = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &vec![0; payload as usize]];
+                std::fs::write(&path, bytes.concat()).unwrap();
+                if i % 4 != 3 {
+                    expected.0 += size;
+                    expected.1 += if dtype == "I16" { size } else { 2 * size };
+                }
+                path
+            })
+            .chain([dir.join("missing.safetensors")])
+            .collect();
+        let mut tower = VisionWeights::default();
+        tower.charge_all(&paths);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((tower.packed, tower.device), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cru_h2_draft_inspect_rejects_fifo_and_oversized_config() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-cru2-muse-draft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("config.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(Draft::inspect(&dir_clone, true).is_err());
+        });
+        let rejected = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("muse_fit::Draft::inspect blocked on FIFO");
+            }
+        };
+        assert!(rejected, "Draft::inspect must reject FIFO config.json");
+        std::fs::remove_file(&fifo).unwrap();
+
+        let big = std::fs::File::create(&fifo).unwrap();
+        big.set_len((1 << 20) + 1).unwrap();
+        drop(big);
+        assert!(Draft::inspect(&dir, true).is_err(), "Draft::inspect must reject > 1 MiB config.json");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

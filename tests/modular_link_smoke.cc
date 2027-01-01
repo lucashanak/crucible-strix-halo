@@ -36,7 +36,7 @@ void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream);
 void LaunchPrefillMoeTilePairModular(int kmax, const PrefillMoe& a, int lead);
 void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
 void LaunchPrefillMoePcEngineModular(int kmax, const PrefillMoe& a, int lead);
-void LaunchPrefillMoePcDownEngineModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
+void LaunchPrefillMoePcDownEngineModular(int kmax, const PrefillMoe& a);
 
 namespace prefill {
 struct GdnPrefill;
@@ -73,6 +73,7 @@ int main() {
       reinterpret_cast<uintptr_t>(&crucible::LaunchPrefillPleRing),
       reinterpret_cast<uintptr_t>(&crucible::LaunchAblateWrite),
       reinterpret_cast<uintptr_t>(&crucible::LaunchAblateWriteRank2),
+      reinterpret_cast<uintptr_t>(&crucible::LaunchAblateWriteFp16),
       reinterpret_cast<uintptr_t>(&crucible::LaunchPrefillPack),
       reinterpret_cast<uintptr_t>(&crucible::LaunchHcFragFn),
       reinterpret_cast<uintptr_t>(&crucible::LaunchHcFragUp),

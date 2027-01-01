@@ -18,6 +18,7 @@
 #include "../../engine/model/muse_glimmer/pack_reader.h"
 #include "../../engine/model/muse_glimmer/state.h"
 #include "../../engine/model/muse_glimmer/verify_plan.h"
+#include "../../engine/runtime/kv_page_pool_types.h"
 
 #include "vision_fixture.h"
 
@@ -29,8 +30,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <random>
 #include <string>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -639,6 +644,361 @@ void TestReviewRegressionsH6M3() {
   assert(std::fabs(parsed.rope_theta - 250000.0f) < 1.0f);
 }
 
+template <class Fn>
+int CountOpens(const fs::path& path, Fn&& fn) {
+  const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  assert(fd >= 0 && ::inotify_add_watch(fd, path.c_str(), IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE) >= 0);
+  fn();
+  int opens = 0;
+  alignas(inotify_event) char buf[4096];
+  for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) > 0;) {
+    for (ssize_t i = 0; i < n;) {
+      const auto* e = reinterpret_cast<const inotify_event*>(buf + i);
+      assert((e->mask & IN_Q_OVERFLOW) == 0);
+      opens += (e->mask & IN_OPEN) != 0;
+      i += ssize_t(sizeof(inotify_event) + e->len);
+    }
+  }
+  ::close(fd);
+  return opens;
+}
+
+template <class Fn>
+void ExpectThrows(Fn&& fn) {
+  bool threw = false;
+  try {
+    fn();
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  assert(threw);
+}
+
+void TestSecurityPr9(const fs::path& root) {
+  // IMH-02 & L4: saturating DFlashRingKvBytes and sliding_window <= max_context guard.
+  {
+    auto bad_sw = kMuseGlimmerTinyDFlash;
+    bad_sw.sliding_window = bad_sw.max_context + 1;
+    assert(!bad_sw.IsValid());
+
+    auto huge = kMuseGlimmerTinyDFlash;
+    huge.layers = 1 << 20;
+    huge.sliding_window = 1 << 28;
+    huge.max_context = 1 << 28;
+    huge.q_heads = 1 << 20;
+    huge.kv_heads = 1 << 20;
+    huge.head_dim = 2;
+    assert(huge.IsValid());
+    assert(DFlashRingKvBytes(huge) == std::numeric_limits<uint64_t>::max());
+
+    // IMH-02: checked Align256, CheckedAlignUp, and CheckedIntSize throw std::overflow_error.
+    auto expect_ovf = [](auto&& fn) {
+      bool threw = false;
+      try {
+        (void)fn();
+      } catch (const std::overflow_error&) {
+        threw = true;
+      }
+      assert(threw);
+    };
+    assert(Align256(0) == 0 && Align256(1) == 256 && Align256(256) == 256);
+    assert(CheckedAlignUp(202048, 128) == 202112);
+    assert(CheckedIntSize(size_t(std::numeric_limits<int>::max())) == std::numeric_limits<int>::max());
+    expect_ovf([] { return Align256(std::numeric_limits<size_t>::max() - 10); });
+    expect_ovf([] { return CheckedAlignUp(std::numeric_limits<size_t>::max(), 128); });
+    expect_ovf([] { return CheckedIntSize(size_t(std::numeric_limits<int>::max()) + 1); });
+  }
+
+  // IMH-07: fail-closed DFlash & target config parsers.
+  {
+    // rope_parameters.rope_type="yarn" + top-level rope_theta must throw.
+    std::string df_yarn = MakeTinyDFlashConfigJson(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers);
+    const size_t rp = df_yarn.find(R"("rope_type":"default")");
+    assert(rp != std::string::npos);
+    df_yarn.replace(rp, 21, R"("rope_type":"yarn")");
+    df_yarn.insert(1, R"("rope_theta":500000.0,)");
+    ExpectThrows([&] { (void)ParseDFlashConfigText(df_yarn, kMuseGlimmerTiny); });
+
+    // rope_parameters missing rope_type + top-level rope_theta must throw.
+    std::string df_no_type = MakeTinyDFlashConfigJson(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers);
+    const size_t rt = df_no_type.find(R"(,"rope_type":"default")");
+    assert(rt != std::string::npos);
+    df_no_type.erase(rt, 22);
+    df_no_type.insert(1, R"("rope_theta":500000.0,)");
+    ExpectThrows([&] { (void)ParseDFlashConfigText(df_no_type, kMuseGlimmerTiny); });
+
+    // Mismatched top-level and rope_parameters rope_theta must throw.
+    std::string df_mismatch = MakeTinyDFlashConfigJson(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers);
+    df_mismatch.insert(1, R"("rope_theta":10000.0,)");
+    ExpectThrows([&] { (void)ParseDFlashConfigText(df_mismatch, kMuseGlimmerTiny); });
+
+    // hidden_activation="gelu" + hidden_act="silu" must throw.
+    const std::string base_target = MakeTinyTargetConfigJson(kMuseGlimmerTiny);
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("hidden_activation":"silu")");
+      assert(p != std::string::npos);
+      s.replace(p, 26, R"("hidden_activation":"gelu","hidden_act":"silu")");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    // Unknown RoPE key (factor) must throw (outer and leaf).
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("rope_type":"default")");
+      assert(p != std::string::npos);
+      s.replace(p, 21, R"("rope_type":"default","factor":2.0)");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    ExpectThrows([&] {
+      (void)ParseMuseGlimmerConfigText(R"({
+        "model_type": "muse_glimmer",
+        "text_config": {
+          "model_type": "muse_glimmer_text",
+          "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 8,
+          "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 250,
+          "sliding_window": 8, "max_position_embeddings": 64,
+          "rope_parameters": {
+            "sliding_attention": {"rope_type": "default", "rope_theta": 500000.0, "factor": 2.0},
+            "full_attention": {"rope_theta": 0.0}
+          }
+        }
+      })");
+    });
+    // Duplicate RoPE keys and duplicate top-level keys must throw.
+    ExpectThrows([&] {
+      (void)ParseMuseGlimmerConfigText(R"({
+        "model_type": "muse_glimmer",
+        "text_config": {
+          "model_type": "muse_glimmer_text",
+          "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 8,
+          "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 250,
+          "sliding_window": 8, "max_position_embeddings": 64,
+          "rope_parameters": {
+            "sliding_attention": {"rope_type": "yarn", "rope_type": "default", "rope_theta": 500000.0},
+            "full_attention": {"rope_theta": 0.0}
+          }
+        }
+      })");
+    });
+    {
+      std::string s = base_target;
+      s.insert(1, R"("model_type":"muse_glimmer",)");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    // Invalid top-level model_type and non-object text_config must throw.
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("model_type":"muse_glimmer")");
+      assert(p != std::string::npos);
+      s.replace(p, 27, R"("model_type":"llama")");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(R"({"model_type":"muse_glimmer","text_config":null})"); });
+    // eos_token_id: [4294967298] and [] must throw.
+    for (const char* bad_eos : {"[4294967298]", "[]"}) {
+      std::string s = base_target;
+      const std::string want = R"("eos_token_id":)" + std::to_string(kMuseGlimmerTiny.eos);
+      const size_t p = s.find(want);
+      assert(p != std::string::npos);
+      s.replace(p, want.size(), std::string(R"("eos_token_id":)") + bad_eos);
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    // Empty layer_types: [] and layer_rope_theta: [] must throw.
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("layer_types":[)");
+      const size_t q = s.find(']', p);
+      assert(p != std::string::npos && q != std::string::npos);
+      s.replace(p, q - p + 1, R"("layer_types":[])");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("layer_rope_theta":[)");
+      const size_t q = s.find(']', p);
+      assert(p != std::string::npos && q != std::string::npos);
+      s.replace(p, q - p + 1, R"("layer_rope_theta":[])");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+  }
+
+  // SEC-19 & IMH-04: bpe==0, malformed JSON, single-open load, HF symlinks, FIFO reject.
+  {
+    const std::string bad_dtype = R"({"x":{"dtype":"Q99","shape":[4096],"data_offsets":[0,0]}})";
+    ExpectThrows([&] { (void)ParseDFlashSafetensorsHeader(bad_dtype, bad_dtype.size(), 8 + bad_dtype.size(), "bad"); });
+    const std::string bad_json = "{bad";
+    ExpectThrows([&] { (void)ParseDFlashSafetensorsHeader(bad_json, bad_json.size(), 8 + bad_json.size(), "bad"); });
+
+    const fs::path sec_dir = root / "sec_pr9";
+    fs::remove_all(sec_dir);
+    const fs::path raw_df = CreateSyntheticDFlashPack(sec_dir / "raw_df", kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers,
+                                                      /*exl3=*/true, 901);
+    const fs::path blobs = sec_dir / "blobs";
+    const fs::path snap = sec_dir / "snapshots" / "rev1";
+    fs::create_directories(blobs);
+    fs::create_directories(snap);
+    const fs::path blob_st = blobs / "df_st";
+    const fs::path blob_cfg = blobs / "df_cfg";
+    fs::copy_file(raw_df / "model.safetensors", blob_st);
+    fs::copy_file(raw_df / "config.json", blob_cfg);
+    const fs::path sym_st = snap / "model.safetensors";
+    const fs::path sym_cfg = snap / "config.json";
+    fs::create_symlink("../../blobs/df_st", sym_st);
+    fs::create_symlink("../../blobs/df_cfg", sym_cfg);
+
+    assert(ParseDFlashConfigJson(sym_cfg.string(), kMuseGlimmerTiny) == kMuseGlimmerTinyDFlash);
+    assert(CountOpens(blob_st, [&] {
+             const auto sum = ValidateDFlashPack(sym_st.string(), kMuseGlimmerTinyDFlash);
+             assert(sum.format == PackFormat::kExl3Mul1);
+           }) == 1);
+    assert(CountOpens(blob_st, [&] {
+             const auto w = LoadDFlashWeights(sym_st.string(), kMuseGlimmerTinyDFlash);
+             assert(w.format == PackFormat::kExl3Mul1);
+           }) == 1);
+
+    // Shape mismatch in ReadFloatF32 / ReadFloatAsBf16 fails closed.
+    {
+      const dflash_detail::ScopedFd sfd(sym_st.string());
+      const auto hdr = dflash_detail::ReadHeaderFromFd(sfd, sym_st.string());
+      assert(dflash_detail::ReadFloatF32(hdr, sfd.fd, "norm.weight", {kMuseGlimmerTinyDFlash.hidden}).size() ==
+             size_t(kMuseGlimmerTinyDFlash.hidden));
+      ExpectThrows([&] {
+        (void)dflash_detail::ReadFloatF32(hdr, sfd.fd, "norm.weight", {kMuseGlimmerTinyDFlash.hidden - 1});
+      });
+      ExpectThrows([&] {
+        (void)dflash_detail::ReadFloatAsBf16(hdr, sfd.fd, "norm.weight", {kMuseGlimmerTinyDFlash.hidden + 1});
+      });
+    }
+
+    // IsMuseGlimmerCheckpoint rejects malformed trailing JSON after valid model_type.
+    {
+      const fs::path bad_chk = sec_dir / "bad_chk";
+      fs::create_directories(bad_chk);
+      std::ofstream out(bad_chk / "config.json", std::ios::binary);
+      out << R"({"model_type":"muse_glimmer", GARBAGE)";
+      out.close();
+      assert(!IsMuseGlimmerCheckpoint(bad_chk.string()));
+    }
+
+    // FIFO must fail immediately without blocking.
+    const fs::path fifo_cfg = sec_dir / "fifo_config.json";
+    const fs::path fifo_st = sec_dir / "fifo_model.safetensors";
+    assert(::mkfifo(fifo_cfg.c_str(), 0600) == 0);
+    assert(::mkfifo(fifo_st.c_str(), 0600) == 0);
+    ::alarm(10);
+    ExpectThrows([&] { (void)ReadConfigFileBounded(fifo_cfg.string()); });
+    ExpectThrows([&] { (void)ParseDFlashConfigJson(fifo_cfg.string(), kMuseGlimmerTiny); });
+    ExpectThrows([&] { (void)ReadDFlashSafetensorsHeader(fifo_st.string()); });
+    ExpectThrows([&] { (void)ValidateDFlashPack(fifo_st.string(), kMuseGlimmerTinyDFlash); });
+    ExpectThrows([&] { (void)LoadDFlashWeights(fifo_st.string(), kMuseGlimmerTinyDFlash); });
+    ::alarm(0);
+  }
+}
+
+void TestDraftWidth() {
+  MuseDraftCosts costs;
+  auto width = [&](std::initializer_list<const MuseDraftHistory*> histories, int limit = 15) {
+    MuseDraftWidth plan;
+    for (auto h : histories) plan.Include(*h, limit);
+    return plan.Cap(costs);
+  };
+  assert(width({}) == crucible::ffi::muse_glimmer::kMuseMaxSpecDrafts);
+  MuseDraftHistory low, code, high;
+  for (int n : {10, 2, 6, 2}) {
+    assert(width({&low}) == 15);
+    low.Observe(1, 0);
+    code.Observe(n, 0);
+    high.Observe(12, 0);
+  }
+
+  // Learn each eligible width once. Don't probe through sustained full accepts.
+  assert(width({&low}) == 15);
+  costs.Observe(15, 0.108);
+  assert(width({&high}) == 15);
+  assert(width({&low}) == 7);
+  costs.Observe(7, 0.101);
+  assert(width({&low}) == 3);
+  costs.Observe(3, 0.100);
+  assert(width({&low}) == 15);  // An 8% gain is within the noise margin.
+  assert(width({&code}) == 15);
+  assert(width({&code, &code, &code, &code}) == 15);
+  costs.Observe(15, 0.144);
+  assert(width({&low}) == 3);
+  assert(width({&code}) == 15);  // One slow pass does not replace the running estimate.
+
+  // Same prefixes, different costs. Seven retains 21 of 24 tokens,
+  // including one target token per pass. Three retains only 14.
+  costs = {};
+  costs.Observe(15, 0.207);
+  costs.Observe(7, 0.155);
+  costs.Observe(3, 0.132);
+  assert(width({&code}) == 7);
+  assert(width({&code, &code, &code, &code}) == 7);
+  assert(width({&low, &low, &low, &high}) == 15);
+  assert(width({&low}, 7) == 3);
+  assert(width({&low}, 3) == 3);
+  assert(width({&low}, -1) == 1);
+  assert(width({&high}, 99) == kMaxSpecDrafts);
+  MuseDraftHistory fresh;
+  assert(width({&low, &fresh}) == 15);
+
+  for (int i = 0; i < 8; ++i) {
+    assert(width({&low}) == 3);
+    low.Observe(0, 3);
+  }
+  assert(width({&low}) == 15);
+  low.Observe(0, 0);
+  assert(width({&low}) == 3);
+  low.Observe(3, 3);
+  low.Observe(3, 3);
+  assert(width({&low}) == 7);
+  low.Observe(7, 7);
+  low.Observe(7, 7);
+  assert(width({&low}) == 15);
+
+  // One 15/15 probe amid three 7/7 samples used to send three copying
+  // lanes and one prose lane straight back to 7 for eight more passes.
+  MuseDraftHistory copy, prose, limited;
+  for (int i = 0; i < 8; ++i) {
+    copy.Observe(7, 7);
+    prose.Observe(1, 7);
+    limited.Observe(3, 0);
+  }
+  assert(width({&copy, &copy, &copy, &prose}) == 15);
+  for (int i = 0; i < 4; ++i) {
+    copy.Observe(15, 0);
+    prose.Observe(1, 0);
+    assert(width({&copy, &copy, &copy, &prose}) == 15);
+  }
+
+  // A slot at its own spec=3 limit must not prevent a peer from widening.
+  for (int i = 0; i < 4; ++i) copy.Observe(7, 7);
+  MuseDraftWidth mixed;
+  mixed.Include(copy, 15);
+  mixed.Include(limited, 3);
+  assert(mixed.Cap(costs) == 15);
+
+  costs = {};
+  costs.Observe(-1, 1);
+  costs.Observe(kMaxSpecDrafts + 1, 1);
+  for (double dt : {0.0, -1.0, double(NAN), double(INFINITY)}) costs.Observe(7, dt);
+  assert(costs.seconds[7] == 0);
+
+  // A new short request warms only the wide graph. Re-probe both widths
+  // even when neither wins with the old long-context timings.
+  costs.Observe(15, 0.500);
+  costs.Observe(7, 0.400);
+  costs.Observe(3, 0.350);
+  for (int i = 0; i < 4; ++i) costs.Observe(15, 0.207);
+  assert(width({&prose}) == 15);
+  for (int i = 0; i < 64; ++i) costs.Observe(15, 0.207);
+  assert(width({&prose}) == 7);
+  costs.Observe(7, 0.155);
+  assert(width({&prose}) == 3);
+  costs.Observe(3, 0.132);
+  assert(width({&prose}) == 3);
+}
+
 void TestVerifyDispatch() {
   constexpr auto g = kMuseGlimmer15_30B;
   constexpr size_t cap = 32u * 2 * 2 * g.intermediate;
@@ -674,6 +1034,53 @@ void TestVerifyDispatch() {
   ratio_two.kv_heads = 16;
   assert(!UseMuseSpecGqa4(ratio_two, 8, 32, false));
   assert(!UseMuseSpecGqa4(g, 8, 33, false));
+}
+
+template <class Kv>
+void TestKvRemap() {
+  static_assert(kMuseKvPageTokens == crucible::kKvPageTokens);
+  static_assert(MuseKvTableEntries(64) == 2 && MuseKvTableEntries(65) == 3);
+  constexpr int dim = kMuseGlimmer15_30B.KvDim();
+  constexpr int visits = kMuseGlimmer15_30B.TotalFullLayers();
+  constexpr int rows = 64;
+  constexpr int page_size = visits * 2 * rows * dim;
+  std::vector<Kv> pool(3 * page_size);
+  uint8_t* pages[3]{};
+  const MuseKvView<Kv> captured{nullptr, nullptr, pages, visits - 1};
+  std::array<int, 3> physical{0, 1, 2};
+  std::mt19937 rng(731);
+  for (int turn = 0; turn < 32; ++turn) {
+    std::shuffle(physical.begin(), physical.end(), rng);
+    for (int p = 0; p < 3; ++p) pages[p] = reinterpret_cast<uint8_t*>(pool.data() + physical[p] * page_size);
+    for (int pos = 0; pos < 3 * rows; ++pos) {
+      const auto row = captured.At(pos, dim);
+      const int base = physical[pos / rows] * page_size + (visits - 1) * 2 * rows * dim;
+      assert(row.k == pool.data() + base + (pos % rows) * dim);
+      assert(row.v == pool.data() + base + (rows + pos % rows) * dim);
+      for (const int anchor : {pos / rows * rows, pos / rows * rows + rows - 1}) {
+        const auto page = captured.Page(anchor, dim);
+        assert(page.first == size_t(pos / rows * rows) && page.k == pool.data() + base);
+        const auto same = page.At(pos, dim);
+        assert(same.k == row.k && same.v == row.v);
+      }
+    }
+    // A tree path can copy the last speculative row across a page boundary.
+    const int channel = int(rng() % dim);
+    const auto src = captured.At(93, dim);
+    src.k[channel] = Kv(10 + turn);
+    src.v[channel] = Kv(50 + turn);
+    captured.CopyChannel(63, 93, dim, channel);
+    const auto dst = captured.At(63, dim);
+    assert(dst.k[channel] == Kv(10 + turn) && dst.v[channel] == Kv(50 + turn));
+  }
+  const MuseKvView<Kv> flat{pool.data(), pool.data() + page_size};
+  assert(flat.Page(130, dim).At(64, dim).k == flat.At(64, dim).k);
+  assert(flat.At(64, dim).k == pool.data() + 64 * dim);
+  assert(flat.At(64, dim).v == pool.data() + page_size + 64 * dim);
+  assert(flat.Current(63, 3, 8, dim, false, {}).k == flat.At(2, dim).k);
+  const MuseKvView<Kv> stage{pool.data() + 2 * page_size, pool.data() + 2 * page_size + 8 * dim};
+  assert(flat.Current(63, 3, 8, dim, false, stage).v == stage.At(3, dim).v);
+  assert(captured.Current(63, 3, 8, dim, true, stage).v == captured.At(66, dim).v);
 }
 
 void TestFrontSplitsAndGraphCache() {
@@ -717,6 +1124,9 @@ void TestFrontSplitsAndGraphCache() {
   k4 = k1;
   k4.slot_stage_max_rows[0] = 32;
   assert(!(k4 == k1));
+  auto paged = k1;
+  paged.slot_page_table[0] = 0x4000;
+  assert(!(paged == k1));
 
   assert(cache.Find(k1) == nullptr);
   cache.Insert(k1, 101);
@@ -758,6 +1168,7 @@ void TestWarmLongPrefill(const fs::path& root) {
   st::Checkpoint ck(dir.string());
   const auto weights = LoadHostModelWeights(ck, g);
   constexpr int rows = 2048, prefix = 148, length = 117290;
+  assert(g.TotalFullLayers() == 0);
   crucible::ffi::muse_glimmer::MuseGlimmerHostSession session(weights, 1, g.max_context, rows, 64, nullptr);
   crucible::ffi::OpenRequest request;
   request.ids.assign(prefix + 1, 7);
@@ -1122,7 +1533,11 @@ int main(int argc, char** argv) {
   TestGeometryAndConfig();
   TestVisionPack(root);
   TestReviewRegressionsH6M3();
+  TestSecurityPr9(root);
+  TestDraftWidth();
   TestVerifyDispatch();
+  TestKvRemap<uint16_t>();
+  TestKvRemap<float>();
   TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);

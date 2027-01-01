@@ -30,18 +30,22 @@ using BatchSpecDecoder = BatchSpecDecoderT<Engine>;
 inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& checkpoint, const std::string& dir, int gib,
                                                         int prefill_rows, bool vision, int write_gib_per_day, int max_temp_c,
                                                         int mtp_rows, int write_delay_ms = 0, bool ladder = false,
-                                                        const std::string& lora_sha256 = {}) {
+                                                        const std::string& lora_sha256 = {},
+                                                        bool peft_trunk_lora = false) {
   // The state epoch (state_epoch.h): stamped into the binary by the build. An unstamped binary uses its own sha256.
-  const std::string binary = crucible::FileSha256("/proc/self/exe");
-  if (binary.empty()) throw std::runtime_error("state disk: cannot read the engine binary");
   bool stamped = false;
-  const std::string epoch = crucible::StateEpoch(binary, &stamped);
+  const std::string epoch = crucible::StateEpochOrHash(crucible::StateEpochSlotDigits(), [] {
+    std::string binary = crucible::FileSha256("/proc/self/exe");
+    if (binary.empty()) throw std::runtime_error("state disk: cannot read the engine binary");
+    return binary;
+  }, &stamped);
   auto settings = crucible::BatchStateDiskSettings(checkpoint, prefill_rows, vision, mtp_rows,
                                                    crucible::SwitchEnvironment(),
                                                    crucible::QsaKvLayoutFromEnv());
   // The same-second proof's states have their own folder; the default identity does not change.
   if (write_delay_ms) settings.push_back("write_delay_ms=" + std::to_string(write_delay_ms));
-  if (!lora_sha256.empty()) settings.push_back("lm_head_lora=" + lora_sha256);
+  if (const std::string lora_tag = crucible::LoraStateDiskSetting(lora_sha256, peft_trunk_lora); !lora_tag.empty())
+    settings.push_back(lora_tag);
   const auto identity = crucible::StateDiskIdentityFor(epoch, crucible::CheckpointSha256(checkpoint), settings);
   std::fprintf(stderr, "state_disk epoch source=%s epoch=%s\n", stamped ? "stamped" : "binary", epoch.substr(0, 16).c_str());
   crucible::StateDiskOptions options;
@@ -87,10 +91,10 @@ class BatchedServeLoop {
     if (!settings.draft_blocks.empty())
       draft_blocks=crucible::ReadServeDraftBlocks(settings.draft_blocks,crucible::kVocab/128);
     // Validate and load --lora on host before allocating GPU model weights so bad adapters fail immediately.
-    std::optional<crucible::LmHeadLoraHost> lora_host;
+    std::optional<crucible::PeftLoraHost> lora_host;
     if (!settings.lora.empty()) {
       try {
-        lora_host = crucible::LoadLmHeadLora(settings.lora, kHidden, kVocab);
+        lora_host = crucible::LoadPeftLora(settings.lora);
       } catch (const std::exception& error) {
         std::fprintf(stderr, "serve error: --lora: %s\n", error.what());
         return 2;
@@ -122,12 +126,16 @@ class BatchedServeLoop {
   int Context() const { return context_; }
 
   ~BatchedServeLoop() {
-    // The order of the old function's locals at its return: the hooks of the session point into spec_ and cache_.
+    // Destroy members in strict reverse dependency order: commands_ refers to session_, session_ holds hooks
+    // into paged_pd_, cache_, and spec_, paged_pd_/cache_ hold MTP pointers to spec_, all refer to engine_,
+    // and engine_ holds a pointer to scores_.
     commands_.reset();
-    spec_.reset();
-    cache_.reset();
     session_.reset();
+    paged_pd_.reset();
+    cache_.reset();
+    spec_.reset();
     engine_.reset();
+    scores_.reset();
   }
   BatchedServeLoop(const BatchedServeLoop&) = delete;
   BatchedServeLoop& operator=(const BatchedServeLoop&) = delete;
@@ -145,7 +153,7 @@ class BatchedServeLoop {
 
   // The engine, the session and its hooks, then the ready event. Returns the exit status of a start failure, or 0.
   int Setup(const std::string& checkpoint, const crucible::BatchedServeSettings& settings,
-            const std::vector<int>& draft_blocks, bool cli, const crucible::LmHeadLoraHost* lora_host) {
+            const std::vector<int>& draft_blocks, bool cli, const crucible::PeftLoraHost* lora_host) {
     // A vision tower of plain HF tensors cannot run: say so before the model loads, not after.
     if (settings.vision)
       if (const std::string fault = crucible::VisionTowerFault(checkpoint); !fault.empty()) {
@@ -186,7 +194,7 @@ class BatchedServeLoop {
     if (!ConfigurePassRows()) return 2;
     if (cache && settings.dflash.empty()) cache->SetMtp(spec_.get());
     if (paged_pd_ && settings.dflash.empty()) paged_pd_->SetMtp(spec_.get());
-    engine.WarmPlans(std::max(session.PassRows(), session.PackedCap(layout.streams)));
+    engine.WarmPlans(session.MaxPackedCap());
     HIP_OK(hipDeviceSynchronize());
     // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
     Engine::ReportMemory("serve");
@@ -206,7 +214,7 @@ class BatchedServeLoop {
   }
 
   void LoadEngine(const std::string& checkpoint, const crucible::BatchedServeSettings& settings, const Layout& layout,
-                  const crucible::LmHeadLoraHost* lora_host) {
+                  const crucible::PeftLoraHost* lora_host) {
 #ifdef QWEN4_MODEL_TARGET
     const char* setting = crucible::SwitchText("CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF");
     if (setting && *setting && layout.paged && settings.pd.role.empty() && !crucible::NumericsExact()) {
@@ -219,7 +227,7 @@ class BatchedServeLoop {
 #endif
     engine_ = std::make_unique<Engine>(checkpoint, layout.context, settings.prefill_rows, layout.mtp_rows,
                                        /*phase_routing=*/true, /*paged_kv=*/layout.paged, scores_.get());
-    if (lora_host) engine_->LoadLmHeadLora(*lora_host);
+    if (lora_host) engine_->LoadPeftLora(*lora_host);
     if (settings.vision) engine_->EnableVision(checkpoint);
     if (settings.dflash.empty()) return;
 #ifdef QWEN4_MODEL_TARGET
@@ -258,7 +266,10 @@ class BatchedServeLoop {
     const uint64_t page_bytes =
         crucible::QsaPagedPagePayloadBytes(kQsaTrunkLayers, engine.QsaKvLayout(), engine.QsaPoolBf16());
     const uint64_t seg_bytes = uint64_t(crucible::kQsaPagesPerSegment) * page_bytes;
-    const uint64_t host_avail = crucible::AvailableHostMemoryForStart().value_or(0);
+    // ConfigurePagedKvPool allocates the paged cut buffer after this measure, so it is not free for segments. The live
+    // checks of the pool measure again later and see it.
+    const uint64_t host_free = crucible::AvailableHostMemoryForStart().value_or(0), cut_bytes = engine.PagedCutBytes();
+    const uint64_t host_avail = host_free > cut_bytes ? host_free - cut_bytes : 0;
     const uint64_t pd_reserve_bytes =
         !settings.pd.role.empty()
             ? uint64_t(crucible::pd::Reserve::For(engine.ActiveSequence(), layout.cache_budget,
@@ -300,9 +311,9 @@ class BatchedServeLoop {
       if (!budget_warn.empty()) std::fprintf(stderr, "%s\n", budget_warn.c_str());
     }
     std::fprintf(stderr,
-                 "unified kv pool: arch=%s page_bytes=%llu seg_bytes=%llu min_seg=%u max_seg=%u slots=%d state_dir=%s\n",
+                 "unified kv pool: arch=%s page_bytes=%llu seg_bytes=%llu min_seg=%u max_seg=%u state_dir=%s\n",
                  kModelArch, static_cast<unsigned long long>(page_bytes), static_cast<unsigned long long>(seg_bytes),
-                 min_segments, max_segments, layout.streams, settings.state_dir.empty() ? "off" : "on");
+                 min_segments, max_segments, settings.state_dir.empty() ? "off" : "on");
     if (settings.pd.role.empty()) return;
     paged_pd_ = std::make_unique<PagedPdBridge>(engine, *engine.PagedKvController(), layout.cache_budget, settings.pd);
     session_->SetCacheHooks(paged_pd_->Hooks());
@@ -322,7 +333,7 @@ class BatchedServeLoop {
       disk = BatchStateDiskOptions(checkpoint, settings.state_dir, settings.state_disk_gib, engine_->PrefillRows(),
                                    settings.vision, settings.state_write_gib_per_day, settings.state_disk_max_temp_c,
                                    layout.mtp_rows, settings.state_write_delay_ms, settings.state_disk_ladder,
-                                   engine_->LmHeadLoraSha256());
+                                   engine_->PeftLoraSha256(), engine_->HasPeftTrunkLora());
     cache_ = std::make_unique<BatchPrefixCache>(*engine_, layout.cache_budget, settings.session_replay, layout.streams,
                                                 settings.slot_resume, checkpoints,
                                                 uint64_t(settings.host_reserve_mib) << 20, std::move(disk),
@@ -416,6 +427,12 @@ class BatchedServeLoop {
     }
     ready.constraint = crucible::BatchReadyConstraintField();
     ready.output_sampling = crucible::BatchReadyOutputSamplingField();
+    if (engine.HasPeftLora()) {
+      ready.lora_sha256 = engine.PeftLoraSha256();
+      ready.lora_rank = engine.PeftLoraRank();
+      ready.lora_registered_modules = engine.PeftLoraRegisteredModules();
+      ready.lora_active_modules = engine.PeftLoraActiveModules();
+    }
     ready.fit = layout.fit;
     return ready;
   }
@@ -423,10 +440,10 @@ class BatchedServeLoop {
   crucible::BatchServeOutput& out_;
   std::unique_ptr<crucible::DeepConfReadout> scores_;
   std::unique_ptr<Engine> engine_;
-  std::unique_ptr<crucible::BatchSession<Engine>> session_;
+  std::unique_ptr<BatchSpecDecoder> spec_;
   std::unique_ptr<BatchPrefixCache> cache_;
   std::unique_ptr<PagedPdBridge> paged_pd_;
-  std::unique_ptr<BatchSpecDecoder> spec_;
+  std::unique_ptr<crucible::BatchSession<Engine>> session_;
   std::unique_ptr<crucible::BatchCommandLoop<Engine>> commands_;
   int context_ = 0;
   size_t line_limit_ = 0;

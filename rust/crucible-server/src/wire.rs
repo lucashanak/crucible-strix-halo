@@ -126,6 +126,8 @@ pub struct OutView {
     pub call_sites: Vec<usize>,
     /// For thoughts after prose, the byte lengths of content and reasoning that preceded each thought.
     pub reasoning_sites: Vec<(usize, usize)>,
+    /// The thoughts of a whole reply as a stream sends them. Chat can strip whitespace at their ends.
+    pub reasoning: Option<String>,
     /// Whether max_tokens actually ended generation (None lets unit tests infer from finish_reason).
     pub max_tokens_truncated: Option<bool>,
     /// True when constrained streamed tool calls fell back after at least one call delta went out.
@@ -176,6 +178,10 @@ pub trait Adapter: Send + Sync {
     /// The strict default of a tool with none (responses_api.strict_default); false when the API has none.
     fn strict_default(&self, _body: &mut Value, _structured: bool, _call_form: Option<&str>) -> Result<bool, ApiError> {
         Ok(false)
+    }
+    /// The most stop sequences that the API takes.
+    fn max_stop_sequences(&self) -> usize {
+        crate::stop::MAX_SEQUENCES
     }
     /// The adapter's prompt rule (responses_api.prompt_request).
     fn prompt_request(

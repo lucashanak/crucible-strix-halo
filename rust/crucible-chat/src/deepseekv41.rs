@@ -15,16 +15,17 @@
 //!   streamed by the `dsml` submodule, which also backs `Flavor::DeepseekV41` in `crate::tools`.
 pub mod dsml;
 
+use crate::exact_cache::ExactCache;
 use crate::pyjson;
-use crate::tokenizer::{find_tokenizer_json, HfPair};
+use crate::tokenizer::{encode_control_segments, find_tokenizer_json, HfPair};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use indexmap::IndexMap;
 use regex::Regex;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tokenizers::normalizers::replace::ReplacePattern;
 use tokenizers::normalizers::{Lowercase, NormalizerWrapper, Replace, Sequence, Strip, StripAccents, NFD, NFKC};
 use tokenizers::{NormalizedString, Normalizer, Tokenizer};
@@ -182,9 +183,9 @@ pub struct Segment {
 
 /// Rendering options for DeepSeek-V4.1 prompt encoding.
 #[derive(Clone, Debug)]
-pub struct PromptOptions {
+pub struct PromptOptions<'a> {
     /// OpenAI `tools` list (already filtered by `tool_choice`). Empty offers no tools.
-    pub tools: Vec<Value>,
+    pub tools: Cow<'a, [Value]>,
     /// Thinking mode on (`<think>`) or off (`</think>`).
     pub thinking: bool,
     /// Numeric reasoning effort budget `1..=100` (default `75`).
@@ -211,10 +212,10 @@ pub struct PromptOptions {
     pub omit_empty_reasoning: bool,
 }
 
-impl Default for PromptOptions {
+impl Default for PromptOptions<'_> {
     fn default() -> Self {
         PromptOptions {
-            tools: Vec::new(),
+            tools: Cow::Borrowed(&[]),
             thinking: true,
             budget: DEFAULT_BUDGET,
             drop_thinking: true,
@@ -228,7 +229,7 @@ impl Default for PromptOptions {
     }
 }
 
-impl PromptOptions {
+impl PromptOptions<'_> {
     /// Apply a named or numeric reasoning effort string to `thinking` and `budget`.
     pub fn with_effort(mut self, effort: &str) -> Result<Self> {
         match parse_effort_str(effort)? {
@@ -464,14 +465,14 @@ fn call_id(call: &Value) -> &str {
     ""
 }
 
-fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec<NormalizedMsg>> {
+fn normalize_messages<M: Borrow<Value>>(messages: &[M], options: &PromptOptions) -> Result<Vec<NormalizedMsg>> {
     if messages.is_empty() {
         return Err(Error::Value("messages must be a non-empty list".into()));
     }
     let mut list = Vec::with_capacity(messages.len());
     let img = options.image_placeholder.as_deref();
     for (i, m) in messages.iter().enumerate() {
-        let Some(d) = m.as_dict() else {
+        let Some(d) = m.borrow().as_dict() else {
             return Err(Error::Value(format!("messages[{i}]: an object with a role")));
         };
         let Some(rv) = d.get("role") else {
@@ -653,15 +654,25 @@ fn push_content(segs: &mut Vec<Segment>, content: &Content, escape_images: bool)
     push_dt(segs, &content.text[at..], escape_images);
 }
 
+/// The JSON line of each tool function. Agent clients send the same tools with every turn.
+fn tool_lines(tools: &[Value], escape_images: bool) -> Result<Arc<String>> {
+    static LINES: ExactCache<String> = ExactCache::new();
+    LINES.get_or_compute(if escape_images { "escape" } else { "" }, &[tools], String::len, || {
+        let mut lines = String::new();
+        for (i, tool) in tools.iter().enumerate() {
+            if i > 0 {
+                lines.push('\n');
+            }
+            let line = pyjson::dumps(&tool_function(tool)?);
+            lines.push_str(&if escape_images { escape_image(&line) } else { Cow::Borrowed(line.as_str()) });
+        }
+        Ok(lines)
+    })
+}
+
 fn render_tools(segs: &mut Vec<Segment>, tools: &[Value], escape_images: bool) -> Result<()> {
     push_sp(segs, TOOLS_HEAD);
-    for (i, t) in tools.iter().enumerate() {
-        if i > 0 {
-            push_sp(segs, "\n");
-        }
-        let f = tool_function(t)?;
-        push_dt(segs, &pyjson::dumps(&f), escape_images);
-    }
+    push_segment(segs, &tool_lines(tools, escape_images)?, false);
     push_sp(segs, TOOLS_TAIL);
     Ok(())
 }
@@ -722,7 +733,7 @@ fn render_calls(segs: &mut Vec<Segment>, calls: &[Value], escape_images: bool) -
 }
 
 /// Encode OpenAI-shaped messages into DeepSeek-V4.1 protocol/data segments.
-pub fn encode_segments(messages: &[Value], options: &PromptOptions) -> Result<Vec<Segment>> {
+pub fn encode_segments<M: Borrow<Value>>(messages: &[M], options: &PromptOptions) -> Result<Vec<Segment>> {
     if !(1..=100).contains(&options.budget) {
         return Err(Error::Value(
             "reasoning_effort must be 1-100 or off / none / minimal / low / medium / high / xhigh / max".into(),
@@ -847,6 +858,9 @@ impl DeepseekV41Tokenizer {
         let mut added: Vec<(u32, String)> =
             pair.full.get_added_tokens_decoder().into_iter().map(|(id, t)| (id, t.content)).collect();
         added.sort();
+        if added.iter().any(|(_, content)| content.is_empty()) {
+            return Err(Error::Tokenizer("The DeepSeek-V4.1 checkpoint tokenizer contains an empty added token.".into()));
+        }
         let mut control_ids: IndexMap<String, u32> = added.into_iter().map(|(id, content)| (content, id)).collect();
         for token in REQUIRED_CONTROL_TOKENS {
             if !control_ids.contains_key(token) {
@@ -865,7 +879,7 @@ impl DeepseekV41Tokenizer {
             }
         }
         let mut names: Vec<&String> = control_ids.keys().collect();
-        names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+        names.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
         let control_re = if names.is_empty() {
             None
         } else {
@@ -878,7 +892,8 @@ impl DeepseekV41Tokenizer {
 
     /// Load from a `tokenizer.json` file path.
     pub fn from_hf(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        let text = crate::fs_bounded::read_regular_utf8_bounded(path, crate::fs_bounded::MAX_TOKENIZER_JSON_BYTES)
+            .map_err(|e| Error::io(path, e))?;
         Self::from_json_with_path(&text, Some(path.to_path_buf()))
     }
 
@@ -904,34 +919,19 @@ impl DeepseekV41Tokenizer {
     /// Tokenize a single segment. When `allow_special` is false, tokenizes strictly via `pair.plain`
     /// so literal control-token spellings inside untrusted text never produce control token IDs.
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>> {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(re) = self.control_re.as_ref().filter(|_| allow_special) else {
-            return HfPair::encode(&self.pair.plain, text);
-        };
-        let mut ids = Vec::new();
-        let mut pos = 0;
-        for m in re.find_iter(text) {
-            if m.start() > pos {
-                ids.extend(HfPair::encode(&self.pair.plain, &text[pos..m.start()])?);
-            }
-            ids.push(self.control_ids[m.as_str()]);
-            pos = m.end();
-        }
-        if pos < text.len() {
-            ids.extend(HfPair::encode(&self.pair.plain, &text[pos..])?);
-        }
-        Ok(ids)
+        self.tokenize_segments(&[(text, allow_special)]).map(|ids| ids.into_iter().flatten().collect())
+    }
+
+    /// tokenize_segment for each (text, allow_special), with one batch for the plain text of all segments.
+    pub fn tokenize_segments(&self, segments: &[(&str, bool)]) -> Result<Vec<Vec<u32>>> {
+        let controls = self.control_re.as_ref().map(|re| (re, &self.control_ids));
+        encode_control_segments(&self.pair.plain, controls, segments)
     }
 
     /// Tokenize a sequence of rendered protocol/data segments.
     pub fn encode_segments(&self, segments: &[Segment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        for seg in segments {
-            ids.extend(self.tokenize_segment(&seg.text, seg.allow_special)?);
-        }
-        Ok(ids)
+        let segments: Vec<(&str, bool)> = segments.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        Ok(self.tokenize_segments(&segments)?.concat())
     }
 
     /// Render and tokenize a chat conversation with safe control-token boundaries.
@@ -1033,7 +1033,7 @@ pub fn marker_ids(checkpoint: &Path) -> [i64; 3] {
     let Some(path) = find_tokenizer_json(checkpoint) else {
         return [-1, -1, -1];
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = crate::fs_bounded::read_regular_utf8_bounded(&path, crate::fs_bounded::MAX_TOKENIZER_JSON_BYTES) else {
         return [-1, -1, -1];
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1067,4 +1067,60 @@ pub fn marker_ids(checkpoint: &Path) -> [i64; 3] {
         }
     }
     [think_end, dsml, -1]
+}
+
+/// Read the `<｜deepseek_image｜>` token ID directly from a checkpoint's `tokenizer.json` via a bounded
+/// regular-file read without initializing the full BPE tokenizer.
+pub fn image_token_id_from_checkpoint(checkpoint: &Path) -> Option<u32> {
+    let path = find_tokenizer_json(checkpoint)?;
+    let text = crate::fs_bounded::read_regular_utf8_bounded(&path, crate::fs_bounded::MAX_TOKENIZER_JSON_BYTES).ok()?;
+    let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let mut from_added: Option<u32> = None;
+    if let Some(added) = doc.get("added_tokens").and_then(|v| v.as_array()) {
+        for entry in added {
+            if entry.get("content").and_then(|v| v.as_str()) == Some(IMAGE) {
+                if let Some(id) = entry.get("id").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()) {
+                    // Match DeepseekV41Tokenizer's sorted (id, content) map insertion where higher ID wins on ties.
+                    from_added = Some(from_added.map_or(id, |prev| prev.max(id)));
+                }
+            }
+        }
+    }
+    if from_added.is_some() {
+        return from_added;
+    }
+    doc.get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(|v| v.as_object())
+        .and_then(|vocab| vocab.get(IMAGE))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_tool_lines_equal_the_line_of_each_tool() {
+        let tools = pyjson::loads(
+            r#"[{"type":"function","function":{"name":"a","description":"see <｜deepseek_image｜>","parameters":{"z":1,"b":1.0}}},
+                {"name":"b","namespace":{"name":"n","description":"é"}}, {"function":{"name":"b","parameters":{"b":1.0,"z":1}}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_list().unwrap();
+        for tools in [tools, &tools[..1], &tools[1..]] {
+            for escape_images in [true, false, true, false, true, false] {
+                let line = |tool| {
+                    let line = pyjson::dumps(&tool_function(tool).unwrap());
+                    if escape_images { escape_image(&line).into_owned() } else { line }
+                };
+                let expected: Vec<String> = tools.iter().map(line).collect();
+                assert_eq!(*tool_lines(tools, escape_images).unwrap(), expected.join("\n"));
+            }
+        }
+        for _ in 0..3 {
+            assert!(tool_lines(&[tools[0].clone(), Value::Null], true).is_err());
+        }
+    }
 }

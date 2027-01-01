@@ -40,19 +40,21 @@ __device__ __forceinline__ GemmH16 Fragment(const _Float16* row, int lo, int hi)
 }
 
 template <bool Value, class Kv>
-__device__ __forceinline__ void LoadTile(Tiles& t, const Kv* base, int stride, int start, int count, int cap) {
+__device__ __forceinline__ void LoadTile(Tiles& t, MuseKvView<Kv> cache, int head, int stride,
+                                         int start, int count, int cap) {
   const int lane = threadIdx.x & 31;
 #pragma unroll 2
   for (int i = threadIdx.x >> 5; i < kKeys; i += kGroupHeads) {
     Half4 h = {};
     if (i < count) {
       const int pos = cap ? (start + i) % cap : start + i;
-      const float4 x = LoadKv4(base + size_t(pos) * stride + lane * 4);
+      const auto row = cache.At(pos, stride);
+      const float4 x = LoadKv4((Value ? row.v : row.k) + head + lane * 4);
       h = {(_Float16)x.x, (_Float16)x.y, (_Float16)x.z, (_Float16)x.w};
     }
     if constexpr (Value) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) t.v[lane * 4 + j][i] = h[j];
+      for (int j = 0; j < 4; ++j) t.v[MuseVtRow(lane * 4 + j)][i] = h[j];
     } else {
       *reinterpret_cast<Half4*>(&t.k[i][Swizzle(i, lane * 4)]) = h;
     }
@@ -100,8 +102,10 @@ __device__ __forceinline__ void Softmax(Tiles& t, int wave, int tile, int live, 
       s[i] = r < live && visible ? scores[i][z] : -INFINITY;
     }
     float peak = fmaxf(s[0], s[1]);
-#pragma unroll
-    for (int delta = 8; delta; delta >>= 1) peak = fmaxf(peak, __shfl_xor(peak, delta));
+    peak = fmaxf(peak, LaneXor<8>(peak));
+    peak = fmaxf(peak, LaneXor<4>(peak));
+    peak = fmaxf(peak, LaneXor<2>(peak));
+    peak = fmaxf(peak, LaneXor<1>(peak));
     peak = fmaxf(maxima[z], peak);
     const float alpha = sums[z] > 0.0f && peak > -INFINITY ? expf(maxima[z] - peak) : 0.0f;
     float psum[2];
@@ -109,10 +113,12 @@ __device__ __forceinline__ void Softmax(Tiles& t, int wave, int tile, int live, 
     for (int i = 0; i < 2; ++i) {
       const float p = peak > -INFINITY ? expf(s[i] - peak) : 0.0f;
       t.prob[wave][r][i * 16 + col] = (_Float16)p;
-      // WaveSum pairs lanes in ascending XOR order. Add key 16 last.
+      // MuseWaveSum pairs lanes in ascending XOR order. Add key 16 last.
       psum[i] = p;
-#pragma unroll
-      for (int delta = 1; delta < 16; delta <<= 1) psum[i] += __shfl_xor(psum[i], delta);
+      psum[i] += LaneXor<1>(psum[i]);
+      psum[i] += LaneXor<2>(psum[i]);
+      psum[i] += LaneXor<4>(psum[i]);
+      psum[i] += LaneXor<8>(psum[i]);
     }
     maxima[z] = peak;
     sums[z] = sums[z] * alpha + (psum[0] + psum[1]);
@@ -126,7 +132,7 @@ __device__ __forceinline__ void Softmax(Tiles& t, int wave, int tile, int live, 
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnSpecSlotsGqa4Kernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    SlotKvPtrs8<Kv> kv_ks, SlotKvPtrs8<Kv> kv_vs, SlotKvPtrs8<Kv> stage_ks, SlotKvPtrs8<Kv> stage_vs,
+    SlotKvViews8<Kv> caches, SlotKvViews8<Kv> stages,
     SlotMeta8 meta, int rows_per_slot, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, bool is_full, bool bf16_act, float* __restrict__ out,
     const dflash::TreePaths* __restrict__ trees, const SlotMeta8* __restrict__ meta_dev) {
@@ -171,14 +177,13 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsGqa4Kernel(
     const int count = tail ? rows_per_slot : pos - pk;
     const int start = tail ? (is_full ? pos : 0) : pk;
     const int ring = is_full || tail ? 0 : cap;
-    const Kv* k = tail && !is_full ? stage_ks.ptr[slot] : kv_ks.ptr[slot];
-    const Kv* v = tail && !is_full ? stage_vs.ptr[slot] : kv_vs.ptr[slot];
-    LoadTile<false>(t, k + kv, stride, start, count, ring);
+    const auto cache = tail && !is_full ? stages.slot[slot] : caches.slot[slot];
+    LoadTile<false>(t, cache, kv, stride, start, count, ring);
     __syncthreads();
     GemmF8 scores[2];
     Scores(t, wave, col, scores);
     __syncthreads();  // All waves must finish K before the same space holds V.
-    LoadTile<true>(t, v + kv, stride, start, count, ring);
+    LoadTile<true>(t, cache, kv, stride, start, count, ring);
     Softmax(t, wave, tile, live, pk, pos, is_full ? 0 : sliding_window, tail, scores, maxima, sums, acc);
     __syncthreads();
 #pragma unroll
@@ -186,7 +191,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsGqa4Kernel(
       const auto a = Fragment(t.prob[wave][col], j, j + 8);
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
-        const auto b = Fragment(t.v[16 * u + col], j, j + 8);
+        const auto b = Fragment(t.v[MuseVtRow(16 * u + col)], j, j + 8);
         acc[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[u]);
       }
     }

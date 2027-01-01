@@ -2,14 +2,20 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <span>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <string>
 #include <string_view>
@@ -62,18 +68,53 @@ inline std::vector<int> ServeDraftBlocks(const std::string& text, int limit) {
 // The full selection (1940 blocks) is about 10 KB; a larger file is no head file.
 inline constexpr std::size_t kDraftBlocksFileMax = 64 * 1024;
 
+enum class BoundedReadStatus { Ok, OpenOrReadError, NotRegular, TooLarge };
+
+// Non-blocking bounded reader for small host config/vocab files. Rejects FIFOs, directories, and oversized files.
+inline BoundedReadStatus ReadRegularFileBounded(const std::string& path, size_t max_bytes, bool follow_symlinks,
+                                                std::string& out) {
+  out.clear();
+  const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (follow_symlinks ? 0 : O_NOFOLLOW);
+  const int fd = ::open(path.c_str(), flags);
+  if (fd < 0) {
+    return (errno == ELOOP || errno == ENXIO) ? BoundedReadStatus::NotRegular : BoundedReadStatus::OpenOrReadError;
+  }
+  struct FdGuard {
+    int fd;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+  } guard{fd};
+  struct stat st{};
+  if (::fstat(fd, &st) != 0) return BoundedReadStatus::OpenOrReadError;
+  if (!S_ISREG(st.st_mode)) return BoundedReadStatus::NotRegular;
+  if (st.st_size < 0) return BoundedReadStatus::OpenOrReadError;
+  if (static_cast<uint64_t>(st.st_size) > max_bytes) return BoundedReadStatus::TooLarge;
+  out.reserve(static_cast<size_t>(st.st_size));
+  std::array<char, 65536> buf{};
+  for (;;) {
+    const size_t want = std::min(buf.size(), (max_bytes + 1) - out.size());
+    const ssize_t n = ::read(fd, buf.data(), want);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      out.clear();
+      return BoundedReadStatus::OpenOrReadError;
+    }
+    if (n == 0) break;
+    out.append(buf.data(), static_cast<size_t>(n));
+    if (out.size() > max_bytes) {
+      out.clear();
+      return BoundedReadStatus::TooLarge;
+    }
+  }
+  return BoundedReadStatus::Ok;
+}
+
 // serve --draft-blocks FILE: read and check the head file before the model loads.
 inline std::vector<int> ReadServeDraftBlocks(const std::string& path, int limit) {
-  std::error_code error;
-  const auto status = std::filesystem::status(path, error);
-  if (error || !std::filesystem::exists(status)) throw std::runtime_error("draft-blocks file could not be read");
-  if (!std::filesystem::is_regular_file(status)) throw std::runtime_error("draft-blocks file must be a regular file");
-  std::ifstream file(path, std::ios::binary);
-  std::string text(kDraftBlocksFileMax + 1, '\0');
-  if (!file || (!file.read(text.data(), text.size()) && !file.eof()))
-    throw std::runtime_error("draft-blocks file could not be read");
-  text.resize(file.gcount());
-  if (text.size() > kDraftBlocksFileMax) throw std::invalid_argument("draft-blocks file is larger than 64 KiB");
+  std::string text;
+  const BoundedReadStatus status = ReadRegularFileBounded(path, kDraftBlocksFileMax, /*follow_symlinks=*/false, text);
+  if (status == BoundedReadStatus::NotRegular) throw std::runtime_error("draft-blocks file must be a regular file");
+  if (status == BoundedReadStatus::TooLarge) throw std::invalid_argument("draft-blocks file is larger than 64 KiB");
+  if (status != BoundedReadStatus::Ok) throw std::runtime_error("draft-blocks file could not be read");
   return ServeDraftBlocks(text, limit);
 }
 
@@ -297,16 +338,12 @@ inline LookupTokenClasses LoadLookupTokenClasses(const std::string& checkpoint_d
   namespace fs = std::filesystem;
   constexpr size_t kMaxTokJsonBytes = 64ull << 20;
   for (const char* rel : {"vocab.json", "tokenizer.json", "tokenizer-compat/tokenizer.json"}) {
-    std::error_code ec;
     const fs::path p = fs::path(checkpoint_dir) / rel;
-    const auto st = fs::status(p, ec);
-    if (ec || !fs::is_regular_file(st)) continue;
-    const auto sz = fs::file_size(p, ec);
-    if (ec || sz == 0 || sz > kMaxTokJsonBytes) continue;
-    std::ifstream in(p, std::ios::binary);
-    if (!in) continue;
-    std::string text(size_t(sz), '\0');
-    if (!in.read(text.data(), std::streamsize(sz))) continue;
+    std::string text;
+    if (ReadRegularFileBounded(p.string(), kMaxTokJsonBytes, /*follow_symlinks=*/true, text) != BoundedReadStatus::Ok ||
+        text.empty()) {
+      continue;
+    }
     auto parsed = BuildLookupTokenClassesFromVocabJson(text, vocab_size);
     if (!parsed.Empty()) return parsed;
   }
@@ -358,9 +395,24 @@ class LookupIndex {
     BuildPromptLines(prompt);
   }
 
+  // The batch decoder already owns an immutable prompt for MTP warm-up.
+  void AppendSharedPrompt(const std::shared_ptr<const std::vector<int>>& prompt, const LookupTokenClasses* classes) {
+    if (!prompt) return;
+    Append(*prompt);
+    prompt_end_ = total_len_;
+    classes_ = classes;
+    BuildPromptLines(*prompt, prompt);
+  }
+
   void Append(std::span<const int> tokens) {
     if (tokens.empty()) return;
     EnsureAllocated();
+    // Truncation never brings expired positions back. Keep absolute offsets for splice and rollback.
+    if (tokens.size() > window_) {
+      total_len_ += tokens.size() - window_;
+      window_start_ = total_len_;
+      tokens = tokens.last(window_);
+    }
     for (const int token : tokens) {
       const size_t end = total_len_;
       const size_t slot = end & mask_;
@@ -522,19 +574,27 @@ class LookupIndex {
     }
   }
 
+  // Copy the live suffix into caller storage. A prompt length in `from` excludes prompt tokens.
+  std::span<const int> Tail(std::span<int> out, size_t from = 0) const {
+    if (from >= total_len_) return {};
+    const size_t count = std::min({out.size(), LiveSize(), total_len_ - from});
+    for (size_t i = 0; i < count; ++i) out[i] = ring_[(total_len_ - count + i) & mask_];
+    return out.first(count);
+  }
   bool Empty() const { return LiveSize() == 0; }
   // Caller must ensure !Empty() (LiveSize() > 0).
   int Back() const { return ring_[(total_len_ - 1) & mask_]; }
   size_t Size() const { return total_len_; }
   size_t LiveSize() const { return total_len_ - window_start_; }
   size_t WindowCapacity() const { return window_; }
+  int MinMatch() const { return min_; }
   int StackedMin() const { return stacked_min_; }
   size_t MemoryBytes() const {
     return ring_.capacity() * sizeof(int) + prev_.capacity() * sizeof(int64_t) +
            tag_.capacity() * sizeof(uint32_t) + bidx_.capacity() * sizeof(uint16_t) +
            buckets_.capacity() * sizeof(int64_t) + prev4_.capacity() * sizeof(int64_t) +
            tag4_.capacity() * sizeof(uint32_t) + bidx4_.capacity() * sizeof(uint16_t) +
-           buckets4_.capacity() * sizeof(int64_t) + prompt_tokens_.capacity() * sizeof(int) +
+           buckets4_.capacity() * sizeof(int64_t) + (prompt_tokens_ ? prompt_tokens_->capacity() * sizeof(int) : 0) +
            prompt_lines_.capacity() * sizeof(PromptLine) + line_end_prev_.capacity() * sizeof(int32_t) +
            line_end_buckets_.capacity() * sizeof(int32_t) + line_end_tag_.capacity() * sizeof(uint32_t);
   }
@@ -566,26 +626,25 @@ class LookupIndex {
   }
 
   void ClearPromptLines() {
-    prompt_tokens_.clear();
+    prompt_tokens_.reset();
     prompt_lines_.clear();
     line_end_prev_.clear();
     line_end_tag_.clear();
     line_end_buckets_.clear();
   }
 
-  void BuildPromptLines(std::span<const int> prompt) {
+  void BuildPromptLines(std::span<const int> prompt, std::shared_ptr<const std::vector<int>> owner = {}) {
     ClearPromptLines();
     if (!classes_ || classes_->Empty() || prompt.size() < size_t(kSpliceMinRun) * 2) return;
-    const size_t offset = prompt.size() > kMaxPromptSpliceTokens ? (prompt.size() - kMaxPromptSpliceTokens) : 0;
-    prompt_tokens_.assign(prompt.begin() + ptrdiff_t(offset), prompt.end());
-    const size_t n = prompt_tokens_.size();
+    prompt = prompt.last(std::min(prompt.size(), kMaxPromptSpliceTokens));
+    const size_t n = prompt.size();
     size_t line_start = 0;
     auto push_line = [&](size_t start, size_t end) {
-      while (end > start && classes_->IsBlank(prompt_tokens_[end - 1])) --end;
+      while (end > start && classes_->IsBlank(prompt[end - 1])) --end;
       if (end > start) prompt_lines_.push_back({uint32_t(start), uint32_t(end - start)});
     };
     for (size_t i = 0; i < n; ++i) {
-      const int tok = prompt_tokens_[i];
+      const int tok = prompt[i];
       if (!classes_->IsLineBreak(tok)) continue;
       if (classes_->IsBlank(tok)) {
         push_line(line_start, i);
@@ -599,13 +658,14 @@ class LookupIndex {
       ClearPromptLines();
       return;
     }
+    prompt_tokens_ = owner ? std::move(owner) : std::make_shared<const std::vector<int>>(prompt.begin(), prompt.end());
     line_end_buckets_.assign(kPromptLineBuckets, -1);
     line_end_prev_.assign(prompt_lines_.size(), -1);
     line_end_tag_.assign(prompt_lines_.size(), 0u);
     for (size_t j = 0; j + 1 < prompt_lines_.size(); ++j) {
       const PromptLine& ln = prompt_lines_[j];
       if (ln.len < uint32_t(kSpliceMinRun)) continue;
-      const uint64_t h = HashSlice(prompt_tokens_.data() + ln.start + ln.len - kSpliceMinRun, kSpliceMinRun);
+      const uint64_t h = HashSlice(prompt.data() + ln.start + ln.len - kSpliceMinRun, kSpliceMinRun);
       const size_t b = size_t(h) & (kPromptLineBuckets - 1);
       line_end_prev_[j] = line_end_buckets_[b];
       line_end_tag_[j] = uint32_t(h >> 32);
@@ -634,8 +694,9 @@ class LookupIndex {
   // ending prompt line j and prompt line j + 1 shares the same non-blank prefix, propose the copied window
   // with entry j + 1 spliced in place of entry j. Returns empty if no splice applies.
   std::vector<int> TrySplice(Match match, int depth, int first) const {
-    if (match.end < 0 || depth <= 0 || !classes_ || prompt_lines_.size() < 2) return {};
+    if (match.end < 0 || depth <= 0 || !classes_ || !prompt_tokens_ || prompt_lines_.size() < 2) return {};
     if (prompt_end_ == 0 || size_t(match.end) < prompt_end_) return {};
+    const auto prompt = std::span<const int>(*prompt_tokens_).last(std::min(prompt_tokens_->size(), kMaxPromptSpliceTokens));
     const size_t end_pos = size_t(match.end);
     const size_t avail_fwd = total_len_ - end_pos;
     if (avail_fwd < 2) return {};
@@ -658,7 +719,7 @@ class LookupIndex {
       for (int32_t j = line_end_buckets_[b]; j >= 0 && probes-- > 0; j = line_end_prev_[size_t(j)]) {
         if (line_end_tag_[size_t(j)] != want_tag) continue;
         const PromptLine& ln = prompt_lines_[size_t(j)];
-        const int* p_cur = prompt_tokens_.data() + ln.start;
+        const int* p_cur = prompt.data() + ln.start;
         bool tail_ok = true;
         for (int k = 0; k < kSpliceMinRun; ++k) {
           if (p_cur[ln.len - size_t(kSpliceMinRun) + size_t(k)] != ctx[re - size_t(kSpliceMinRun) + size_t(k)]) {
@@ -676,7 +737,7 @@ class LookupIndex {
 
         const size_t prefix_len = size_t(ln.len) - matched;
         const PromptLine& nxt = prompt_lines_[size_t(j) + 1];
-        const int* p_nxt = prompt_tokens_.data() + nxt.start;
+        const int* p_nxt = prompt.data() + nxt.start;
         if (nxt.len <= prefix_len) continue;
 
         bool prefix_eq = true;
@@ -800,7 +861,7 @@ class LookupIndex {
   std::vector<int64_t> prev4_, buckets4_;
   std::vector<uint32_t> tag4_;
   std::vector<uint16_t> bidx4_;
-  std::vector<int> prompt_tokens_;
+  std::shared_ptr<const std::vector<int>> prompt_tokens_;
   std::vector<PromptLine> prompt_lines_;
   std::vector<int32_t> line_end_prev_, line_end_buckets_;
   std::vector<uint32_t> line_end_tag_;

@@ -5,8 +5,9 @@
 #include <map>
 #include <vector>
 
+#include "../gfx1151/hip_checks.h"
 #include "../model/flashnext/model.h"
-#include "../model/flashnext/multimodal.h"
+#include "../model/flashnext/vision_slices.h"
 #include "../exl3/plans.h"
 #include "retained_prefix.h"
 #include "spec_span.h"
@@ -52,7 +53,7 @@ struct SequenceState {
   // The images whose embeddings this request needs, in prompt order (image_spans[i] belongs to vision_images[i]).
   // An image's embeddings exist from its first encoder slice until the prompt cursor passes its end, so a batch
   // slot holds only the images that overlap one prompt chunk (train13-audit L1).
-  struct BoundImage { ImageInput image; uint16_t* embeds = nullptr; };
+  struct BoundImage { BoundVisionImage image; uint16_t* embeds = nullptr; };
   std::vector<BoundImage> vision_images;
   size_t vision_next = 0;     // the first image whose encoder pass is not complete
   int vision_slice = 0;       // the next slice of vision_images[vision_next]
@@ -179,8 +180,7 @@ struct SequenceState {
     const auto bytes = QsaCacheBytes(mtp_capacity, compact_state, qsa_pool_bf16, qsa_kv_layout);
     CacheBufferTransaction pending(bytes, [](size_t count) -> void* {
       void* pointer = nullptr;
-      const hipError_t error = hipMalloc(&pointer, count);
-      if (error != hipSuccess) throw std::runtime_error(std::string("MTP cache allocation failed: ") + hipGetErrorString(error));
+      CheckHipDevice(hipMalloc(&pointer, count), "MTP cache allocation failed", "hipMalloc");
       return pointer;
     }, [](void* pointer) { HIP_OK_CLEANUP(hipFree(pointer)); });  // runs in ~CacheBufferTransaction
     const auto& pointers = pending.Pointers();
@@ -190,7 +190,7 @@ struct SequenceState {
 #else
       const hipError_t error = hipMemset(pointers[i], 0, bytes[i]);
 #endif
-      if (error != hipSuccess) throw std::runtime_error(std::string("MTP cache initialization failed: ") + hipGetErrorString(error));
+      CheckHipDevice(error, "MTP cache initialization failed", "hipMemset");
     }
     qc.emplace(kLayers, QsaCache{static_cast<__half*>(pointers[0]), static_cast<__half*>(pointers[1]),
                                static_cast<float*>(pointers[2]), static_cast<QsaPoolElem*>(pointers[3]),

@@ -4,50 +4,13 @@
 #include "nemochonk_backend.h"
 #include "../layers/numerics.h"
 #include "../model/nemochonk/forward.h"
+#include "../model/nemochonk/flash_forward.h"
+#ifdef __HIPCC__
+#include "../model/nemochonk/flash_gpu.h"
+#endif
 
 #ifdef __HIPCC__
 namespace crucible::nemochonk {
-void PlanUmaSession(const ffi::SessionConfig& cfg, int cap, uint64_t need, int reserve_mib, NemoPagedOptions& paged_opts) {
-  size_t available=0, total=0;
-  HIP_OK(hipMemGetInfo(&available,&total));
-  const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);
-  if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib))
-    throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
-  if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0) {
-    const uint64_t min_pages = KvPagePool::PagesForTokens(size_t(cap));
-    const uint32_t min_ctx_segs = std::clamp<uint32_t>(
-        uint32_t((min_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment),
-        1u, kKvMaxSegments);
-    const uint64_t reserve_bytes = uint64_t(std::max(0, reserve_mib)) << 20;
-    const uint64_t cache_bytes = uint64_t(std::max(0, cfg.cache_mib)) << 20;
-    const uint64_t fixed_extra = need + cache_bytes + reserve_bytes;
-    const uint64_t uma_avail = std::min<uint64_t>(host_avail, available);
-    const uint64_t kv_avail = uma_avail > fixed_extra ? (uma_avail - fixed_extra) : 0;
-    const uint64_t raw_pages = kv_avail / kNemoPageBudgetBytes;
-    const uint64_t max_uma_pages = raw_pages > uint64_t(cfg.slots) ? (raw_pages - uint64_t(cfg.slots)) : 0;
-    const uint64_t max_uma_segs = max_uma_pages / kKvDefaultPagesPerSegment;
-    if (max_uma_pages < min_pages || max_uma_segs < uint64_t(min_ctx_segs)) {
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
-    }
-    // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
-    // An explicit floor can exceed the non-fit target, but never the UMA limit.
-    // M2: Always round up target_pages to full segments and guarantee max_segs >= min_ctx_segs.
-    const uint64_t target_pages = cfg.fit
-        ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
-        : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
-                                                min_pages + cache_bytes / kNemoPagePayloadBytes),
-                             max_uma_pages);
-    const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
-    const uint32_t max_segs = std::clamp<uint32_t>(
-        std::min<uint32_t>(std::max(target_segs, cfg.kv_min_segments),
-                           uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
-        min_ctx_segs, kKvMaxSegments);
-    paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
-    paged_opts.kv_max_segments = max_segs;
-    paged_opts.kv_min_segments = std::min(cfg.kv_min_segments ? cfg.kv_min_segments : 1u, max_segs);
-  }
-}
-
 namespace {
 constexpr uint64_t kMib = 1ull << 20;
 constexpr uint64_t kSegmentBytes = uint64_t(kKvDefaultPagesPerSegment) * kNemoPagePayloadBytes;
@@ -77,8 +40,9 @@ uint64_t Sum(const std::vector<split::Need>& needs, bool card) {
 }
 }  // namespace
 
-NemoSplit::NemoSplit(const ffi::LoadConfig& cfg) : runtime(split::Runtime::Open()) {
+NemoSplit::NemoSplit(const ffi::LoadConfig& cfg, bool flash) : runtime(split::Runtime::Open()) {
   if (!runtime) return;
+  if (flash) throw ffi::Failure(CRUCIBLE_E_CONFIG, "NemoChonk Flash does not support the two-device split (CRUCIBLE_SPLIT)");
   std::string refused;
   const auto refuse = [&](bool bad, const char* what) {
     if (bad) refused += (refused.empty() ? "" : "; ") + std::string(what);
@@ -170,6 +134,19 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
     throw Failure(CRUCIBLE_E_CONFIG, e.what());
   }
   try {
+    // Nano ships its own consolidated index. An unrelated config.json must
+    // not redirect a Nano checkpoint to the Flash loader.
+    if (std::filesystem::is_regular_file(cfg.checkpoint+"/model.safetensors.index.json") &&
+        !std::filesystem::is_regular_file(cfg.checkpoint+"/consolidated.safetensors.index.json")) {
+#ifdef __HIPCC__
+      using Flash = nemochonk::flash::Decoder<nemochonk::flash::Gpu,nemochonk::flash::GpuExecution>;
+#else
+      using Flash = nemochonk::flash::Decoder<nemochonk::flash::Host>;
+#endif
+      return std::make_unique<nemochonk::NemoEngine<Flash,true>>(cfg);
+    }
+    if (!cfg.mtp_file.empty() || !cfg.vision_tower.empty())
+      throw Failure(CRUCIBLE_E_CONFIG,"--mtp and --vision-tower require NemoChonk Flash");
     return std::make_unique<nemochonk::NemoEngine<nemochonk::Network>>(cfg);
   } catch (const nemochonk::NemoCapacityError& e) {
     throw Failure(CRUCIBLE_E_REFUSED,e.what());

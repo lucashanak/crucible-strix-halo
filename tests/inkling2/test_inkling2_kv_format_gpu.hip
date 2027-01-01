@@ -139,6 +139,44 @@ static void TestWriter() {
   std::printf("PASS: writer rows match (%zu values, %zu NaN, %zu infinities in NaN heads)\n", f.size(), nans, infinities);
 }
 
+static void TestJoinedClip() {
+  constexpr int d = 2304, hd = 128, nq = 3, dr = 16, window = 1024;
+  std::mt19937 rng(418);
+  DeviceArena arena(8 << 20);
+  auto random = [&](int n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = float(int(rng() % 4096) - 2048) / 2031;
+    return arena.UploadVector(v);
+  };
+  for (const int n : {1, 8}) {
+    auto *k = random(n * hd), *v = random(n * hd), *w = random(hd), *xin = random(n * d);
+    auto *rel = random(n * nq * dr), *qs = random(nq * hd), *rs = random(nq * dr);
+    auto *proj = random(dr * window), *sw = random(nq * d), *q0 = random(n * nq * hd);
+    auto run = [&](bool joined) {
+      auto* q = arena.UploadVector(Read(q0, n * nq * hd));
+      auto *ko = random(n * hd), *vo = random(n * hd), *sinks = random(n * nq);
+      auto* bias = arena.UploadVector(std::vector<float>(n * nq * window, -1.0f));
+      if (joined) {
+        const QueryClip clip{q, rel, xin, qs, rs, proj, sw, nq, dr, window, 1.f, 128.f, 0.1f, bias, sinks, nullptr};
+        InklingKvConvClipKernel<float><<<dim3(1 + nq, n), 256>>>(k, v, nullptr, nullptr, w, nullptr, w, nullptr,
+            nullptr, nullptr, ko, vo, n, 0, nullptr, 1, hd, d, 1, n, false, true, 1.f, 1e-6f, true,
+            nullptr, nullptr, hd, SerialRows{}, KvPages{}, clip);
+      } else {
+        InklingKvConvClipKernel<float><<<dim3(1, n), 256>>>(k, v, nullptr, nullptr, w, nullptr, w, nullptr,
+            nullptr, nullptr, ko, vo, n, 0, nullptr, 1, hd, d, 1, n, false, true, 1.f, 1e-6f, true);
+        InklingQRelClipKernel<<<dim3(nq, n), 256>>>(q, rel, xin, qs, rs, proj, sw, n, 0, nullptr,
+            nq, hd, dr, window, d, false, 1.f, 1.f, 128.f, 0.1f, true, bias, sinks);
+      }
+      HIP_OK(hipGetLastError());
+      return std::vector{Read(ko, n * hd), Read(vo, n * hd), Read(q, n * nq * hd),
+                         Read(bias, n * nq * window), Read(sinks, n * nq)};
+    };
+    const auto a = run(false), b = run(true);
+    for (size_t i = 0; i < a.size(); ++i)
+      Require(std::memcmp(a[i].data(), b[i].data(), a[i].size() * sizeof(float)) == 0, "joined clip differs");
+  }
+}
+
 static void TestReaders() {
   constexpr int hd = 128, heads = 3, dr = 16, window = 1024, keys = 4608, rows = 40;
   constexpr int q_dim = heads * hd;
@@ -501,9 +539,30 @@ static void TestPaddedChunk() {
   std::printf("PASS: padded sliding chunk matches (%zu values, pitch 1088 and 1152)\n", f.size());
 }
 
+// The transpose writes one half per lane at a fixed key. Eight adjacent
+// vectors must reach eight different bank groups, without aliasing rows.
+static void TestPackedValueBanks() {
+  bool seen[kFlashHd]{};
+  for (int element = 0; element < 8; ++element) {
+    for (int base = 0; base < kFlashHd; base += 64) {
+      unsigned banks = 0;
+      for (int lane = 0; lane < 8; ++lane) {
+        const int row = PackedValueRow(base + 8 * lane + element);
+        Require(row >= 0 && row < kFlashHd && !seen[row], "invalid packed value permutation");
+        seen[row] = true;
+        const int bank = (row * (kFlashBn + 8) / 2) % 32;
+        Require(!(banks & (1u << bank)), "packed value bank conflict");
+        banks |= 1u << bank;
+      }
+    }
+  }
+}
+
 int main() try {
+  TestPackedValueBanks();
   TestElements();
   TestWriter();
+  TestJoinedClip();
   TestPaddedChunk();
   TestReaders();
   std::puts("ALL INKLING2 KV FORMAT TESTS PASSED");

@@ -2,12 +2,16 @@
 //! conversation becomes an ordered list of segments; a data segment is client text (plain BPE), a control segment
 //! holds the protocol's control tokens. Inputs are [Value]s as json.loads made them, so every type rule of the
 //! Python original (what is skipped, what is an error) holds here too.
+use crate::exact_cache::ExactCache;
 use crate::pyjson;
 use crate::pystr;
+use crate::segment_text::SegmentText;
 use crate::tokenizer::SegmentTokenizer;
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
+use std::borrow::{Borrow, Cow};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 pub const IM_START: &str = "<|im_start|>";
 pub const IM_END: &str = "<|im_end|>";
@@ -21,7 +25,7 @@ pub const SUPPORTED_REASONING_EFFORTS: [&str; 4] = ["xhigh", "high", "low", "off
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
-    pub text: String,
+    pub text: SegmentText,
     pub allow_special: bool,
     pub trainable: bool,
     pub tag: String,
@@ -55,6 +59,154 @@ fn value_err<T>(what: impl Into<String>) -> Result<T> {
     Err(Error::Value(what.into()))
 }
 
+/// Error returned by [py_repr_with_limit] and [py_str_with_limit] when output exceeds size or nesting bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyReprLimitError {
+    OutputTooLarge,
+    TooDeep,
+}
+
+impl PyReprLimitError {
+    pub const fn is_output_too_large(self) -> bool {
+        matches!(self, Self::OutputTooLarge)
+    }
+
+    pub const fn is_too_deep(self) -> bool {
+        matches!(self, Self::TooDeep)
+    }
+}
+
+impl std::fmt::Display for PyReprLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutputTooLarge => f.write_str("repr output exceeds byte limit"),
+            Self::TooDeep => f.write_str("repr value exceeds maximum nesting depth"),
+        }
+    }
+}
+
+impl std::error::Error for PyReprLimitError {}
+
+struct BoundedReprWriter {
+    out: String,
+    max_bytes: usize,
+}
+
+impl BoundedReprWriter {
+    fn check_grow(&self, add: usize) -> std::result::Result<(), PyReprLimitError> {
+        match self.out.len().checked_add(add) {
+            Some(total) if total <= self.max_bytes => Ok(()),
+            _ => Err(PyReprLimitError::OutputTooLarge),
+        }
+    }
+
+    fn push_str(&mut self, s: &str) -> std::result::Result<(), PyReprLimitError> {
+        self.check_grow(s.len())?;
+        self.out.push_str(s);
+        Ok(())
+    }
+
+    fn push_char(&mut self, c: char) -> std::result::Result<(), PyReprLimitError> {
+        self.check_grow(c.len_utf8())?;
+        self.out.push(c);
+        Ok(())
+    }
+
+    fn write_py_string(&mut self, s: &str) -> std::result::Result<(), PyReprLimitError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+        self.push_char(quote)?;
+        for c in s.chars() {
+            match c {
+                '\\' => self.push_str("\\\\")?,
+                '\n' => self.push_str("\\n")?,
+                '\r' => self.push_str("\\r")?,
+                '\t' => self.push_str("\\t")?,
+                c if c == quote => {
+                    self.check_grow(2)?;
+                    self.out.push('\\');
+                    self.out.push(c);
+                }
+                c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                    let b = c as u32 as u8;
+                    self.check_grow(4)?;
+                    self.out.push_str("\\x");
+                    self.out.push(HEX[(b >> 4) as usize] as char);
+                    self.out.push(HEX[(b & 0x0f) as usize] as char);
+                }
+                c => self.push_char(c)?,
+            }
+        }
+        self.push_char(quote)
+    }
+
+    fn write_value(&mut self, v: &Value, depth: usize, max_depth: usize) -> std::result::Result<(), PyReprLimitError> {
+        if depth > max_depth {
+            return Err(PyReprLimitError::TooDeep);
+        }
+        match v {
+            Value::Null => self.push_str("None"),
+            Value::Bool(true) => self.push_str("True"),
+            Value::Bool(false) => self.push_str("False"),
+            Value::Int(i) => self.push_str(&i.to_string()),
+            Value::Big(s) => self.push_str(s),
+            Value::Float(f) => self.push_str(&pyjson::float_repr(*f)),
+            Value::Str(s) => self.write_py_string(s),
+            Value::List(items) => {
+                self.push_char('[')?;
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        self.push_str(", ")?;
+                    }
+                    self.write_value(item, depth + 1, max_depth)?;
+                }
+                self.push_char(']')
+            }
+            Value::Dict(d) => {
+                self.push_char('{')?;
+                for (idx, (k, item)) in d.iter().enumerate() {
+                    if idx > 0 {
+                        self.push_str(", ")?;
+                    }
+                    self.write_py_string(k)?;
+                    self.push_str(": ")?;
+                    self.write_value(item, depth + 1, max_depth)?;
+                }
+                self.push_char('}')
+            }
+        }
+    }
+}
+
+/// Streaming single-buffer Python repr bounded by `max_bytes` (checked before every push) and `max_depth`.
+pub fn py_repr_with_limit(
+    v: &Value,
+    max_bytes: usize,
+    max_depth: usize,
+) -> std::result::Result<String, PyReprLimitError> {
+    let mut writer = BoundedReprWriter { out: String::new(), max_bytes };
+    writer.write_value(v, 0, max_depth)?;
+    Ok(writer.out)
+}
+
+/// Streaming single-buffer Python str bounded by `max_bytes` and `max_depth`.
+pub fn py_str_with_limit(
+    v: &Value,
+    max_bytes: usize,
+    max_depth: usize,
+) -> std::result::Result<String, PyReprLimitError> {
+    match v {
+        Value::Str(s) => {
+            if s.len() > max_bytes {
+                Err(PyReprLimitError::OutputTooLarge)
+            } else {
+                Ok(s.clone())
+            }
+        }
+        _ => py_repr_with_limit(v, max_bytes, max_depth),
+    }
+}
+
 /// Python str(value): the text of a scalar; containers as repr (only compared with each other, see
 /// _tool_call_id_index).
 pub fn py_str(v: &Value) -> String {
@@ -66,45 +218,7 @@ pub fn py_str(v: &Value) -> String {
 
 /// Python repr of a JSON-like value (str repr: single quotes unless the text holds one and no double quote).
 pub fn py_repr(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Int(i) => i.to_string(),
-        Value::Big(s) => s.clone(),
-        Value::Float(f) => pyjson::float_repr(*f),
-        Value::Str(s) => {
-            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-            let mut out = String::new();
-            out.push(quote);
-            for c in s.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c == quote => {
-                        out.push('\\');
-                        out.push(c);
-                    }
-                    c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
-                        let _ = write!(out, "\\x{:02x}", c as u32);
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push(quote);
-            out
-        }
-        Value::List(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
-        Value::Dict(d) => format!(
-            "{{{}}}",
-            d.iter()
-                .map(|(k, v)| format!("{}: {}", py_repr(&Value::Str(k.clone())), py_repr(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
+    py_repr_with_limit(v, usize::MAX, usize::MAX).expect("unbounded py_repr cannot hit limit")
 }
 
 /// template_effort: Crucible's thinking switch and the client's effort word to Qwen4's word.
@@ -120,45 +234,52 @@ pub fn template_effort(thinking: &Value, word: &Value, level: &Value) -> &'stati
     }
 }
 
-/// prepare_chat_inputs: tool_choice's prompt instruction, and the tools that the prompt advertises.
-pub fn prepare_chat_inputs(messages: &[Value], tools: &Value, tool_choice: &Value) -> Result<(Vec<Value>, Value)> {
-    let mut prepared = messages.to_vec();
+/// The prompt instruction of tool_choice, in the first system message. wrap makes a list item of a new message; the
+/// other messages stay as they are.
+pub fn with_tool_choice_instruction<M: Borrow<Value>>(
+    mut messages: Vec<M>,
+    tool_choice: &Value,
+    wrap: impl Fn(Value) -> M,
+) -> Result<Vec<M>> {
     let instruction = if tool_choice.as_str() == Some("required") {
-        Some("Call one of the available tools. Do not give a text-only answer.".to_string())
+        "Call one of the available tools. Do not give a text-only answer.".to_string()
     } else if let Some(choice) = tool_choice.as_dict() {
         let Some(function) = choice.get("function") else { return type_err("KeyError: 'function'") };
         let Some(function) = function.as_dict() else { return type_err("tool_choice function is not a dict") };
         let Some(name) = function.get("name") else { return type_err("KeyError: 'name'") };
         let Some(name) = name.as_str() else { return type_err("can only concatenate str (not a name)") };
-        Some(format!("Call the function {name}. Do not call another function."))
+        format!("Call the function {name}. Do not call another function.")
     } else {
-        None
+        return Ok(messages);
     };
-    if let Some(instruction) = instruction {
-        let first_is_system = match prepared.first() {
-            None => false,
-            Some(Value::Dict(m)) => match m.get("role") {
-                Some(role) => role.as_str() == Some("system"),
-                None => return type_err("KeyError: 'role'"),
-            },
-            Some(_) => return type_err("messages[0] is not a dict"),
+    let system = match messages.first().map(Borrow::borrow) {
+        None => None,
+        Some(Value::Dict(m)) => match m.get("role") {
+            Some(role) => (role.as_str() == Some("system")).then_some(m),
+            None => return type_err("KeyError: 'role'"),
+        },
+        Some(_) => return type_err("messages[0] is not a dict"),
+    };
+    if let Some(first) = system {
+        let Some(content) = first.get("content") else { return type_err("KeyError: 'content'") };
+        let Some(content) = content.as_str() else {
+            return type_err("can only concatenate str (not the content) to str");
         };
-        if first_is_system {
-            let Value::Dict(first) = &prepared[0] else { unreachable!("checked above") };
-            let Some(content) = first.get("content") else { return type_err("KeyError: 'content'") };
-            let Some(content) = content.as_str() else {
-                return type_err("can only concatenate str (not the content) to str");
-            };
-            let mut merged = first.clone();
-            merged.insert("content".into(), Value::Str(format!("{content}\n\n{instruction}")));
-            prepared[0] = Value::Dict(merged);
-        } else {
-            let mut system = Dict::new();
-            system.insert("role".into(), Value::str("system"));
-            system.insert("content".into(), Value::Str(instruction));
-            prepared.insert(0, Value::Dict(system));
-        }
+        let mut merged = first.clone();
+        merged.insert("content".into(), Value::Str(format!("{content}\n\n{instruction}")));
+        messages[0] = wrap(Value::Dict(merged));
+    } else {
+        let mut system = Dict::new();
+        system.insert("role".into(), Value::str("system"));
+        system.insert("content".into(), Value::Str(instruction));
+        messages.insert(0, wrap(Value::Dict(system)));
     }
+    Ok(messages)
+}
+
+/// prepare_chat_inputs: tool_choice's prompt instruction, and the tools that the prompt advertises.
+pub fn prepare_chat_inputs(messages: &[Value], tools: &Value, tool_choice: &Value) -> Result<(Vec<Value>, Value)> {
+    let prepared = with_tool_choice_instruction(messages.to_vec(), tool_choice, |message| message)?;
     let available = if tool_choice.as_str() == Some("none") { Value::List(Vec::new()) } else { tools.clone() };
     Ok((prepared, available))
 }
@@ -220,7 +341,11 @@ impl Qwen4ChatEncoder {
     }
 
     /// normalize_messages: roles, the reasoning alias, preserve_thinking and the tool result order.
-    pub fn normalize_messages(&self, messages: &[Value], preserve_thinking: &Value) -> Result<Vec<Dict>> {
+    fn normalize_messages<'a, M: Borrow<Value>>(
+        &self,
+        messages: &'a [M],
+        preserve_thinking: &Value,
+    ) -> Result<Vec<Cow<'a, Dict>>> {
         let preserve = match preserve_thinking {
             Value::Null => true,
             Value::Bool(b) => *b,
@@ -233,10 +358,10 @@ impl Qwen4ChatEncoder {
         };
         let mut msgs = Vec::with_capacity(messages.len());
         for m in messages {
-            let Some(m) = m.as_dict() else { return type_err("a message is not a dict ('get')") };
-            let mut m = m.clone();
+            let Some(m) = m.borrow().as_dict() else { return type_err("a message is not a dict ('get')") };
+            let mut m = Cow::Borrowed(m);
             if m.get("role").and_then(Value::as_str) == Some("developer") {
-                m.insert("role".into(), Value::str("system"));
+                m.to_mut().insert("role".into(), Value::str("system"));
             }
             let role = m.get("role").and_then(Value::as_str);
             if !role.is_some_and(|r| SUPPORTED_ROLES.contains(&r)) {
@@ -245,7 +370,8 @@ impl Qwen4ChatEncoder {
                     py_repr(m.get("role").unwrap_or(&Value::Null))
                 ));
             }
-            if !m.contains_key("reasoning_content") {
+            if !m.contains_key("reasoning_content") && m.contains_key("reasoning") {
+                let m = m.to_mut();
                 if let Some(reasoning) = m.shift_remove("reasoning") {
                     m.insert("reasoning_content".into(), reasoning);
                 }
@@ -257,7 +383,7 @@ impl Qwen4ChatEncoder {
             if let Some(last_user) = last_user {
                 for m in msgs.iter_mut().take(last_user) {
                     if m.get("role").and_then(Value::as_str) == Some("assistant") {
-                        m.insert("reasoning_content".into(), Value::List(Vec::new()));
+                        m.to_mut().insert("reasoning_content".into(), Value::List(Vec::new()));
                     }
                 }
             }
@@ -270,20 +396,39 @@ impl Qwen4ChatEncoder {
 
     /// encode: the ordered segments of a conversation.
     pub fn encode(&self, messages: &[Value], tools: &Value, options: &EncodeOptions) -> Result<Vec<Segment>> {
+        self.encode_with(messages, || tool_list(tools), options)
+    }
+
+    /// encode for a list of tools and messages that can be borrowed.
+    pub fn encode_messages<M: Borrow<Value>>(
+        &self,
+        messages: &[M],
+        tools: &[Value],
+        options: &EncodeOptions,
+    ) -> Result<Vec<Segment>> {
+        self.encode_with(messages, || Ok(tools), options)
+    }
+
+    fn encode_with<'a, M: Borrow<Value>>(
+        &self,
+        messages: &[M],
+        tools: impl FnOnce() -> Result<&'a [Value]>,
+        options: &EncodeOptions,
+    ) -> Result<Vec<Segment>> {
         let effort = Self::normalize_thinking_controls(&options.enable_thinking, &options.reasoning_effort)?;
         let mut msgs = self.normalize_messages(messages, &options.preserve_thinking)?;
         let mut segs = Vec::new();
-        let tools_norm = normalize_tools(tools)?;
+        let tool_lines = tool_lines(tools()?)?;
         let mut system = Dict::new();
         system.insert("role".into(), Value::str("system"));
         system.insert("content".into(), Value::Str(format!("Reasoning effort is set to {effort}.")));
-        msgs.insert(0, system);
+        msgs.insert(0, Cow::Owned(system));
         // The effort line is always the first system message, so the tools block always goes into it.
-        let tools_target = if tools_norm.is_empty() { None } else { Some(0) };
+        let tools_target = if tool_lines.is_empty() { None } else { Some(0) };
         for (i, m) in msgs.iter().enumerate() {
             match m.get("role").and_then(Value::as_str) {
                 Some("system") => {
-                    let tools = if tools_target == Some(i) { Some(tools_norm.as_slice()) } else { None };
+                    let tools = if tools_target == Some(i) { Some(tool_lines.as_slice()) } else { None };
                     self.render_system(&mut segs, m, tools)?;
                 }
                 Some("user") => render_turn(&mut segs, m, "user", &format!("{IM_END}\n"))?,
@@ -293,20 +438,27 @@ impl Qwen4ChatEncoder {
             }
         }
         if options.add_generation_prompt {
-            sp(&mut segs, &format!("{IM_START}assistant\n"), "gen", false);
-            sp(&mut segs, THINK_OPEN, "gen", false);
-            if effort == "off" {
-                sp(&mut segs, THINK_CLOSE, "gen", false);
-            }
+            segs.extend(Self::generation_segments(effort));
         }
         Ok(segs)
+    }
+
+    /// The segments that add_generation_prompt appends to a conversation. effort: a word of template_effort.
+    pub fn generation_segments(effort: &str) -> Vec<Segment> {
+        let mut segs = Vec::new();
+        sp(&mut segs, &format!("{IM_START}assistant\n"), "gen", false);
+        sp(&mut segs, THINK_OPEN, "gen", false);
+        if effort == "off" {
+            sp(&mut segs, THINK_CLOSE, "gen", false);
+        }
+        segs
     }
 
     pub fn render_string(&self, messages: &[Value], tools: &Value, options: &EncodeOptions) -> Result<String> {
         Ok(self.encode(messages, tools, options)?.iter().map(|s| s.text.as_str()).collect())
     }
 
-    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[Value]>) -> Result<()> {
+    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[Arc<str>]>) -> Result<()> {
         sp(segs, &format!("{IM_START}system\n"), "sys/role", false);
         let mut content = Vec::new();
         render_content(&mut content, m.get("content"), "sys/content", false)?;
@@ -333,7 +485,7 @@ impl Qwen4ChatEncoder {
             if seg.allow_special {
                 break;
             }
-            seg.text = pystr::lstrip(&seg.text).to_string();
+            seg.text = pystr::lstrip(&seg.text).into();
             if !seg.text.is_empty() {
                 break;
             }
@@ -345,7 +497,7 @@ impl Qwen4ChatEncoder {
             if seg.allow_special {
                 break;
             }
-            seg.text = pystr::rstrip(&seg.text).to_string();
+            seg.text = pystr::rstrip(&seg.text).into();
             if !seg.text.is_empty() {
                 break;
             }
@@ -389,12 +541,12 @@ impl Qwen4ChatEncoder {
         body.push_str("</function>\n");
         Ok(vec![
             Segment {
-                text: format!("{TOOL_CALL_OPEN}\n"),
+                text: format!("{TOOL_CALL_OPEN}\n").into(),
                 allow_special: true,
                 trainable: true,
                 tag: "tc/open".into(),
             },
-            Segment { text: body, allow_special: false, trainable: true, tag: "tc/body".into() },
+            Segment { text: body.into(), allow_special: false, trainable: true, tag: "tc/body".into() },
             Segment { text: TOOL_CALL_CLOSE.into(), allow_special: true, trainable: true, tag: "tc/close".into() },
         ])
     }
@@ -444,11 +596,8 @@ impl Qwen4ChatEncoder {
     }
 
     pub fn to_tokens(&self, tok: &SegmentTokenizer, segments: &[Segment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        for s in segments {
-            ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
-        }
-        Ok(ids)
+        let segments: Vec<(&str, bool)> = segments.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        Ok(tok.tokenize_segments(&segments)?.concat())
     }
 
     pub fn to_tokens_and_labels(&self, tok: &SegmentTokenizer, segments: &[Segment]) -> Result<(Vec<u32>, Vec<i64>)> {
@@ -473,9 +622,10 @@ fn sp(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
     }
 }
 
-fn dt(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
+fn dt(segs: &mut Vec<Segment>, text: impl Into<SegmentText>, tag: &str, trainable: bool) {
+    let text = text.into();
     if !text.is_empty() {
-        segs.push(Segment { text: text.into(), allow_special: false, trainable, tag: tag.into() });
+        segs.push(Segment { text, allow_special: false, trainable, tag: tag.into() });
     }
 }
 
@@ -500,20 +650,20 @@ fn render_content(segs: &mut Vec<Segment>, content: Option<&Value>, tag: &str, t
     match content {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Str(s)) => {
-            dt(segs, s, tag, trainable);
+            dt(segs, s.as_str(), tag, trainable);
             Ok(())
         }
         Some(Value::List(parts)) => {
             for part in parts {
                 if let Value::Str(s) = part {
-                    dt(segs, s, tag, trainable);
+                    dt(segs, s.as_str(), tag, trainable);
                     continue;
                 }
                 let Some(part) = part.as_dict() else { return type_err("a content part has no attribute 'get'") };
                 match part.get("type").and_then(Value::as_str) {
                     Some("text") => match part.get("text") {
                         None => {}
-                        Some(Value::Str(s)) => dt(segs, s, tag, trainable),
+                        Some(Value::Str(s)) => dt(segs, s.as_str(), tag, trainable),
                         Some(v) if !v.truthy() => {}
                         Some(_) => return type_err("a text part's text is not a str"),
                     },
@@ -537,7 +687,7 @@ fn render_content(segs: &mut Vec<Segment>, content: Option<&Value>, tag: &str, t
             Ok(())
         }
         Some(other) => {
-            dt(segs, &as_text(other), tag, trainable);
+            dt(segs, as_text(other), tag, trainable);
             Ok(())
         }
     }
@@ -573,33 +723,52 @@ fn reasoning_to_text(reasoning: Option<&Value>) -> Result<String> {
 }
 
 /// _normalize_tools.
-fn normalize_tools(tools: &Value) -> Result<Vec<Value>> {
+fn tool_list(tools: &Value) -> Result<&[Value]> {
     if !tools.truthy() {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
-    let Value::List(items) = tools else {
-        return match tools {
-            Value::Dict(_) | Value::Str(_) => value_err("unsupported tool spec"),
-            _ => type_err("tools is not iterable"),
-        };
-    };
-    let mut out = Vec::new();
-    for t in items {
+    match tools {
+        Value::List(items) => Ok(items),
+        Value::Dict(_) | Value::Str(_) => value_err("unsupported tool spec"),
+        _ => type_err("tools is not iterable"),
+    }
+}
+
+fn normalize_tools(tools: &[Value]) -> Result<Vec<Cow<'_, Value>>> {
+    let mut out = Vec::with_capacity(tools.len());
+    for t in tools {
         let Some(d) = t.as_dict() else { return value_err(format!("unsupported tool spec: {}", py_repr(t))) };
         if d.get("type").and_then(Value::as_str) == Some("function") && d.contains_key("function") {
-            out.push(t.clone());
+            out.push(Cow::Borrowed(t));
         } else {
             let function = d.get("function").cloned().unwrap_or_else(|| t.clone());
             let mut wrapped = Dict::new();
             wrapped.insert("type".into(), Value::str("function"));
             wrapped.insert("function".into(), function);
-            out.push(Value::Dict(wrapped));
+            out.push(Cow::Owned(Value::Dict(wrapped)));
         }
     }
     Ok(out)
 }
 
-fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Value]) {
+/// The memory of the lines: for each one the pointer, and the strong and weak counts that are next to its text.
+fn tool_lines_bytes(lines: &[Arc<str>]) -> usize {
+    const LINE_BYTES: usize = size_of::<Arc<str>>() + 2 * size_of::<usize>();
+    lines.iter().map(|line| LINE_BYTES + line.len()).sum()
+}
+
+/// The JSON line of each normalized tool. Agent clients send the same tools with every turn.
+fn tool_lines(tools: &[Value]) -> Result<Arc<Vec<Arc<str>>>> {
+    static LINES: ExactCache<Vec<Arc<str>>> = ExactCache::new();
+    if tools.is_empty() {
+        return Ok(Arc::default());
+    }
+    LINES.get_or_compute("", &[tools], |lines| tool_lines_bytes(lines), || {
+        Ok(normalize_tools(tools)?.iter().map(|tool| pyjson::dumps(tool).into()).collect())
+    })
+}
+
+fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Arc<str>]) {
     sp(
         segs,
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
@@ -607,8 +776,8 @@ fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Value]) {
         "tools/prose",
         false,
     );
-    for t in tools {
-        dt(segs, &pyjson::dumps(t), "tools/schema", false);
+    for tool in tools {
+        dt(segs, Arc::clone(tool), "tools/schema", false);
         sp(segs, "\n", "tools/sep", false);
     }
     sp(segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", "tools/prose2", false);
@@ -644,49 +813,159 @@ fn tool_call_id_index(tool_calls: Option<&Value>) -> indexmap::IndexMap<String, 
 
 /// _reorder_tool_results: a run of tool messages goes in the order of the calls they answer, when every message
 /// of the run names a call of the assistant message before it.
-fn reorder_tool_results(messages: Vec<Dict>) -> Vec<Dict> {
-    let role = |m: &Dict| m.get("role").and_then(Value::as_str).map(str::to_string);
-    let mut out = Vec::with_capacity(messages.len());
+fn reorder_tool_results(messages: Vec<Cow<'_, Dict>>) -> Vec<Cow<'_, Dict>> {
+    fn role(m: &Dict) -> Option<&str> {
+        m.get("role").and_then(Value::as_str)
+    }
+    let mut order = Vec::with_capacity(messages.len());
     let mut id_index = indexmap::IndexMap::new();
     let mut i = 0;
     let n = messages.len();
     while i < n {
         let m = &messages[i];
-        match role(m).as_deref() {
+        match role(m) {
             Some("assistant") => {
                 id_index = tool_call_id_index(m.get("tool_calls"));
-                out.push(m.clone());
+                order.push(i);
                 i += 1;
                 continue;
             }
             Some("tool") => {}
             _ => {
-                out.push(m.clone());
+                order.push(i);
                 i += 1;
                 continue;
             }
         }
-        let mut run: Vec<(Option<usize>, usize, Dict)> = Vec::new();
+        let mut run: Vec<(Option<usize>, usize)> = Vec::new();
         let mut unresolved = false;
-        let mut off = 0;
-        while i < n && role(&messages[i]).as_deref() == Some("tool") {
+        while i < n && role(&messages[i]) == Some("tool") {
             let tm = &messages[i];
             let cid = tm.get("tool_call_id").or_else(|| tm.get("id")).filter(|v| !v.is_null());
             let matched = cid.and_then(|c| id_index.get(&py_str(c)));
             match matched {
                 None => {
                     unresolved = true;
-                    run.push((None, off, tm.clone()));
+                    run.push((None, i));
                 }
-                Some((pos, _)) => run.push((Some(*pos), off, tm.clone())),
+                Some((pos, _)) => run.push((Some(*pos), i)),
             }
-            off += 1;
             i += 1;
         }
         if !unresolved {
-            run.sort_by_key(|(pos, off, _)| (*pos, *off));
+            run.sort_unstable();
         }
-        out.extend(run.into_iter().map(|(_, _, m)| m));
+        order.extend(run.into_iter().map(|(_, at)| at));
     }
-    out
+    let mut messages: Vec<Option<Cow<'_, Dict>>> = messages.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|at| messages[at].take()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn kept_tool_lines_equal_the_dump_of_each_normalized_tool() {
+        let tools = pyjson::loads(
+            r#"[{"type":"function","function":{"name":"a","parameters":{"z":1,"b":1.0}}}, {"name":"é \"b\""},
+                {"type":"function","function":{"name":"a","parameters":{"b":1.0,"z":1}}}, {"function":{"name":"c"}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_list().unwrap();
+        for tools in [tools, &tools[..2], &tools[2..], &[]] {
+            let expected: Vec<Arc<str>> = normalize_tools(tools).unwrap().iter().map(|t| pyjson::dumps(t).into()).collect();
+            for _ in 0..3 {
+                assert_eq!(*tool_lines(tools).unwrap(), expected);
+            }
+        }
+        for _ in 0..3 {
+            assert!(tool_lines(&[tools[0].clone(), Value::Null]).is_err());
+        }
+    }
+
+    /// The cache limits hold for the memory that a line takes: its pointer, and the two counts and the text that it owns.
+    #[test]
+    fn the_bytes_of_kept_tool_lines_include_their_reference_counts() {
+        let counts = std::alloc::Layout::new::<[usize; 2]>();
+        for texts in [&[][..], &[""], &["12345678"], &["é", "a longer line of a tool"]] {
+            let lines: Vec<Arc<str>> = texts.iter().map(|&text| text.into()).collect();
+            let heap = |line: &Arc<str>| counts.extend(std::alloc::Layout::for_value(&**line)).unwrap().0.size();
+            let expected: usize = lines.iter().map(|line| size_of_val(line) + heap(line)).sum();
+            assert_eq!(tool_lines_bytes(&lines), expected);
+        }
+    }
+
+    /// _reorder_tool_results of server/qwen4_format.py on copies of the messages.
+    fn reorder_copies(messages: &[Dict]) -> Vec<Dict> {
+        let role = |m: &Dict| m.get("role").and_then(Value::as_str).map(str::to_string);
+        let mut out = Vec::new();
+        let mut id_index = indexmap::IndexMap::new();
+        let mut i = 0;
+        while i < messages.len() {
+            if role(&messages[i]).as_deref() != Some("tool") {
+                if role(&messages[i]).as_deref() == Some("assistant") {
+                    id_index = tool_call_id_index(messages[i].get("tool_calls"));
+                }
+                out.push(messages[i].clone());
+                i += 1;
+                continue;
+            }
+            let mut run = Vec::new();
+            while i < messages.len() && role(&messages[i]).as_deref() == Some("tool") {
+                let id = messages[i].get("tool_call_id").or_else(|| messages[i].get("id")).filter(|v| !v.is_null());
+                let at = id.and_then(|id| id_index.get(&py_str(id))).map(|(at, _)| *at);
+                run.push((at, messages[i].clone()));
+                i += 1;
+            }
+            if run.iter().all(|(at, _)| at.is_some()) {
+                run.sort_by_key(|(at, _)| *at);
+            }
+            out.extend(run.into_iter().map(|(_, m)| m));
+        }
+        out
+    }
+
+    fn message() -> impl Strategy<Value = Value> {
+        let roles = prop::sample::select(&["system", "developer", "user", "assistant", "tool", "tool", "tool"][..]);
+        let ids = || prop::collection::vec(prop::sample::select(&["a", "b", "c", "d"][..]), 0..5);
+        let reasoning = prop::sample::select(&["reasoning", "reasoning_content", "none"][..]);
+        (roles, ids(), ids(), reasoning, "[a-c]{0,3}").prop_map(|(role, calls, id, reasoning, content)| {
+            let mut m = Dict::new();
+            m.insert("role".into(), Value::str(role));
+            m.insert("content".into(), Value::Str(content));
+            if role == "assistant" {
+                let call = |id: &&str| {
+                    let text = format!(r#"{{"id": "{id}", "function": {{"name": "f", "arguments": {{"x": 1}}}}}}"#);
+                    pyjson::loads(&text).unwrap()
+                };
+                m.insert("tool_calls".into(), Value::List(calls.iter().map(call).collect()));
+                m.insert(reasoning.into(), Value::str("thought"));
+            }
+            if let (true, Some(id)) = (role == "tool", id.first()) {
+                m.insert("tool_call_id".into(), Value::str(*id));
+            }
+            Value::Dict(m)
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn borrowed_messages_reorder_and_render_as_copies_do(messages in prop::collection::vec(message(), 0..14)) {
+            let dicts: Vec<Dict> = messages.iter().map(|m| m.as_dict().unwrap().clone()).collect();
+            let reordered = reorder_tool_results(dicts.iter().map(Cow::Borrowed).collect());
+            prop_assert_eq!(format!("{reordered:?}"), format!("{:?}", reorder_copies(&dicts)));
+
+            let encoder = Qwen4ChatEncoder::default();
+            let tools = pyjson::loads(r#"[{"type": "function", "function": {"name": "f"}}, {"name": "g"}]"#).unwrap();
+            for preserve in [Value::Null, Value::Bool(false)] {
+                let options = EncodeOptions { preserve_thinking: preserve, ..EncodeOptions::default() };
+                let owned = encoder.encode(&messages, &tools, &options);
+                let borrowed: Vec<Cow<'_, Value>> = messages.iter().map(Cow::Borrowed).collect();
+                let borrowed = encoder.encode_messages(&borrowed, tools.as_list().unwrap(), &options);
+                prop_assert_eq!(format!("{owned:?}"), format!("{borrowed:?}"));
+            }
+        }
+    }
 }

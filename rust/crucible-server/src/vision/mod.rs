@@ -4,10 +4,12 @@
 //! the port of Pillow in pil/, so the RGB bytes (and their digest, the key of the engine's conversation cache) are
 //! the bytes that the Python server sends.
 
+mod b64;
 mod muse;
 pub mod pil;
 pub mod pixel_files;
 
+pub use b64::b64decode;
 pub use muse::{MAX_PROMPT_PATCHES as MUSE_MAX_PROMPT_PATCHES, MUSE_GLIMMER_VISION};
 
 use crate::error::ApiError;
@@ -42,10 +44,49 @@ pub const MUSE_GLIMMER_TOWER_MISSING: &str = "Muse-Glimmer-1.5 image input requi
 pub const MIN_PIXELS: i64 = 256 * 256;
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
+/// Explicit vision layout for placeholder expansion, span extraction, and image resizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionLayout {
+    /// Bracketed `<|vision_start|><|image_pad|><|vision_end|>` with `smart_resize` (Qwen4 / Flash-Next / Hy4).
+    Qwen,
+    /// Bracketed `<|begin_of_image|>...<|end_of_image|>` with `glm_resize` (GLM-5.3-Flash).
+    Glm5Next,
+    /// Single-delimiter `<｜deepseek_image｜>` with aligner downsampling (DeepSeek-V4.1).
+    DeepseekV41,
+    /// Tekken v15 `[IMG]` -> `([IMG]*w + [IMG_BREAK]/[IMG_END])` with `nemochonk_resize` (NemoChonk).
+    NemoChonk,
+    /// Bare `<|patch|>` wrapped in `<|start|>`/`<|end|>` with `muse::canvas` (Muse-Glimmer).
+    MuseGlimmer,
+}
+
+impl VisionLayout {
+    const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Qwen => "qwen_grid",
+            Self::Glm5Next => "glm_canvas",
+            Self::DeepseekV41 => "deepseek_aligner",
+            Self::NemoChonk => "pixtral_rows",
+            Self::MuseGlimmer => "muse_patches",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Result<Self, String> {
+        match raw {
+            "qwen_grid" => Ok(Self::Qwen),
+            "glm_canvas" => Ok(Self::Glm5Next),
+            "deepseek_aligner" => Ok(Self::DeepseekV41),
+            "pixtral_rows" => Ok(Self::NemoChonk),
+            "muse_patches" => Ok(Self::MuseGlimmer),
+            _ => Err(format!("vision: unknown family layout {raw:?}")),
+        }
+    }
+}
+
 /// The image placeholder of a model family. row_end: each merged row has one more pad.
 /// downsample_ratio > 0 selects the DeepSeek-V4.1 patch + aligner grid formula (`ceil((h/u)/r) * (ceil((w/u)/r) + 1) + 2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisionFamily {
+    pub layout: VisionLayout,
     pub start: i64,
     pub pad: i64,
     pub end: i64,
@@ -59,11 +100,13 @@ pub struct VisionFamily {
 
 impl VisionFamily {
     pub(crate) fn bare_placeholder(self) -> bool {
-        self.pad == MUSE_GLIMMER_VISION.pad || (self.start == self.pad && self.end == self.pad)
+        matches!(self.layout, VisionLayout::MuseGlimmer | VisionLayout::DeepseekV41 | VisionLayout::NemoChonk)
+            || (self.start == self.pad && self.end == self.pad)
     }
 }
 
 pub const QWEN_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::Qwen,
     start: VISION_START,
     pad: IMAGE_PAD,
     end: VISION_END,
@@ -76,6 +119,7 @@ pub const QWEN_VISION: VisionFamily = VisionFamily {
 };
 /// Hy4-flash: patch 16, merge 2, 512 x 512 to 2048 x 2048 pixels, one more pad per merged row.
 pub const HY4_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::Qwen,
     start: 120118,
     pad: 120120,
     end: 120119,
@@ -89,6 +133,7 @@ pub const HY4_VISION: VisionFamily = VisionFamily {
 /// GLM-5.3-Flash (`glm5_next_vision`): patch 14, merge 2, 448 x 448 native grid, `<|begin_of_image|>` (154830),
 /// image pad (154854), `<|end_of_image|>` (154831).
 pub const GLM5NEXT_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::Glm5Next,
     start: crucible_chat::glm5next::IMAGE_START_TOKEN_ID as i64,
     pad: crucible_chat::glm5next::IMAGE_TOKEN_ID as i64,
     end: crucible_chat::glm5next::IMAGE_END_TOKEN_ID as i64,
@@ -101,6 +146,7 @@ pub const GLM5NEXT_VISION: VisionFamily = VisionFamily {
 };
 /// DeepSeek-V4.1-Flash (`deepseek_v41_vision`): patch 14, 3x3 aligner downsample, `<｜deepseek_image｜>` (129264).
 pub const DEEPSEEKV41_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::DeepseekV41,
     start: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
     pad: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
     end: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
@@ -111,8 +157,9 @@ pub const DEEPSEEKV41_VISION: VisionFamily = VisionFamily {
     downsample_ratio: DEEPSEEKV41_DOWNSAMPLE,
     per_image_max_tokens: DEEPSEEKV41_MAX_IMAGE_TOKENS,
 };
-/// NemoChonk Nano (Mistral 5 Nano Pixtral): patch 14, merge 2, max 1540x1540, `[IMG]` (10) / `[IMG_BREAK]` (12) / `[IMG_END]` (13).
+/// NemoChonk Nano and Flash (Pixtral): patch 14, merge 2, max 1540x1540, `[IMG]` (10) / `[IMG_BREAK]` (12) / `[IMG_END]` (13).
 pub const NEMOCHONK_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::NemoChonk,
     start: crucible_chat::nemochonk::IMAGE as i64,
     pad: crucible_chat::nemochonk::IMAGE as i64,
     end: crucible_chat::nemochonk::IMAGE as i64,
@@ -123,6 +170,8 @@ pub const NEMOCHONK_VISION: VisionFamily = VisionFamily {
     downsample_ratio: 0,
     per_image_max_tokens: 0,
 };
+pub const NEMOCHONK_FLASH_TOWER_MISSING: &str =
+    "this NemoChonk Flash checkpoint has no vision-tower.safetensors (give the file with --vision-tower)";
 pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
 pub const MAX_ASPECT: i64 = 200;
 /// Decoding cost is bounded before the resize, as Halogen does.
@@ -131,6 +180,14 @@ pub const DECODE_FACTOR: i64 = 4;
 pub const MAX_IMAGES: i64 = 256;
 pub const MAX_IMAGE_BYTES: i64 = 16 << 20;
 pub const MAX_IMAGE_TOKENS: i64 = 262144;
+/// Cumulative uncompressed RGB byte cap across all images in one request (256 MiB).
+pub const MAX_REQUEST_RGB_BYTES: i64 = 256 << 20;
+/// Up to 16 MiB of PNG metadata. NemoChonk also charges one byte per eight source pixels
+/// because resizing narrow strips produces few output tokens.
+pub const MAX_REQUEST_PNG_TEXT_BYTES: usize = 16 << 20;
+const SOURCE_PIXELS_PER_BYTE: usize = 8;
+const MAX_DECODE_BYTES: u64 = 512 << 20;
+static DECODE_MEMORY: crate::service::ByteBudget = crate::service::ByteBudget::new(MAX_DECODE_BYTES, "image decode");
 pub const VISION_BODY_MIB: i64 = 256;
 pub const VISION_BODY_MIB_MAX: i64 = 1024;
 pub const TOWER_MISSING: &str = concat!(
@@ -141,18 +198,22 @@ pub const TOWER_MISSING: &str = concat!(
 );
 pub const DECODE_ERROR: &str = "The image could not be decoded.";
 
-fn read_json(path: &Path) -> Option<Value> {
-    let text = std::fs::read(path).ok()?;
-    let text = String::from_utf8(text).ok()?;
-    crucible_chat::pyjson::loads(&text).ok()
+const VISION_INDEX_JSON_LIMITS: crucible_chat::pyjson::LoadLimits =
+    crucible_chat::pyjson::LoadLimits::bounded(1_500_000, 192 << 20);
+
+fn read_json_with_limits(path: &Path, limits: crucible_chat::pyjson::LoadLimits) -> Option<Value> {
+    let text =
+        crucible_chat::fs_bounded::read_regular_utf8_bounded(path, crate::cli::mtp_fetch::MAX_INDEX_BYTES).ok()?;
+    crucible_chat::pyjson::loads_with_limits(&text, crucible_chat::pyjson::LoadOptions::default(), limits).ok()
 }
 
 /// hy4_format.is_hy4: the config (config.json, or config.k8.json of a K4-MC pack) names model_type hy_v4_flash.
 pub fn is_hy4(folder: &Path) -> bool {
-    let k4mc = read_json(&folder.join("crucible_pack.json"))
+    let k4mc = read_json_with_limits(&folder.join("crucible_pack.json"), crucible_chat::fs_bounded::CONFIG_JSON_LIMITS)
         .is_some_and(|pack| pack.get("format").and_then(Value::as_str) == Some("hy4-exl3-mc"));
     let config = folder.join(if k4mc { "config.k8.json" } else { "config.json" });
-    read_json(&config).is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("hy_v4_flash"))
+    read_json_with_limits(&config, crucible_chat::fs_bounded::CONFIG_JSON_LIMITS)
+        .is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("hy_v4_flash"))
 }
 
 /// tower_fault: TOWER_MISSING when --vision cannot run on this folder, else None. Reads the index only.
@@ -172,8 +233,8 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
             _ => Some(DEEPSEEKV41_TOWER_MISSING),
         };
     }
-    if crate::cli::nemochonk::is_nano(checkpoint) {
-        return None;
+    if crucible_chat::nemochonk::is_nemochonk(checkpoint) {
+        return crate::cli::formats::tower_fault(checkpoint);
     }
     if crate::cli::formats::is_glm5next(checkpoint) {
         return match crate::cli::formats::glm5next_config(checkpoint) {
@@ -184,7 +245,7 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if checkpoint.join("vision_k6.safetensors").exists() {
         return None;
     }
-    let index = read_json(&checkpoint.join("model.safetensors.index.json"))?;
+    let index = read_json_with_limits(&checkpoint.join("model.safetensors.index.json"), VISION_INDEX_JSON_LIMITS)?;
     let names = index.get("weight_map")?.as_dict()?;
     if names.contains_key("model.visual.blocks.0.attn.qkv.weight")
         && !names.contains_key("model.visual.blocks.0.attn.q_proj.trellis")
@@ -216,6 +277,12 @@ fn image_tokens(height: i64, width: i64, unit: i64, row_end: bool, downsample_ra
         return nh * (nw + 1) + 2;
     }
     (height / unit) * (width / unit + i64::from(row_end))
+}
+
+fn max_rgb_bytes_per_token(family: VisionFamily) -> i128 {
+    // Each output token covers at most one (unit * downsample_ratio)^2 pixel cell of 3-channel RGB.
+    let cell = i128::from(family.unit.max(0)).saturating_mul(i128::from(family.downsample_ratio.max(1)));
+    cell.saturating_mul(cell).saturating_mul(3)
 }
 
 impl VisionImage {
@@ -300,6 +367,7 @@ impl VisionSettings {
         if let Some(family) = d.get("family") {
             let f = family.as_dict().ok_or("vision: family must be a dict")?;
             let known_family = [
+                "layout",
                 "start",
                 "pad",
                 "end",
@@ -313,6 +381,11 @@ impl VisionSettings {
             if let Some(key) = f.keys().find(|k| !known_family.contains(&k.as_str())) {
                 return Err(format!("vision: unknown family field {key}"));
             }
+            let explicit_layout = match f.get("layout") {
+                None => None,
+                Some(Value::Str(s)) => Some(VisionLayout::from_wire(s)?),
+                Some(_) => return Err("vision: family.layout must be a string".into()),
+            };
             let pad = int(f, "pad", IMAGE_PAD)?;
             let explicit_ds = match f.get("downsample_ratio") {
                 None => None,
@@ -321,16 +394,17 @@ impl VisionSettings {
             if explicit_ds.is_some_and(|ds| ds < 0) {
                 return Err("vision: family downsample_ratio and per_image_max_tokens must be nonnegative".into());
             }
-            let base = if explicit_ds.is_some_and(|ds| ds > 0) || pad == DEEPSEEKV41_VISION.pad {
-                DEEPSEEKV41_VISION
-            } else if pad == NEMOCHONK_VISION.pad {
-                NEMOCHONK_VISION
-            } else if pad == MUSE_GLIMMER_VISION.pad {
-                MUSE_GLIMMER_VISION
-            } else if pad == GLM5NEXT_VISION.pad {
-                GLM5NEXT_VISION
-            } else {
-                QWEN_VISION
+            let base = match explicit_layout {
+                Some(VisionLayout::Qwen) => QWEN_VISION,
+                Some(VisionLayout::Glm5Next) => GLM5NEXT_VISION,
+                Some(VisionLayout::DeepseekV41) => DEEPSEEKV41_VISION,
+                Some(VisionLayout::NemoChonk) => NEMOCHONK_VISION,
+                Some(VisionLayout::MuseGlimmer) => MUSE_GLIMMER_VISION,
+                None if explicit_ds.is_some_and(|ds| ds > 0) || pad == DEEPSEEKV41_VISION.pad => DEEPSEEKV41_VISION,
+                None if pad == NEMOCHONK_VISION.pad => NEMOCHONK_VISION,
+                None if pad == MUSE_GLIMMER_VISION.pad => MUSE_GLIMMER_VISION,
+                None if pad == GLM5NEXT_VISION.pad => GLM5NEXT_VISION,
+                None => QWEN_VISION,
             };
             let downsample_ratio = explicit_ds.unwrap_or(base.downsample_ratio);
             let per_image_max_tokens = int(f, "per_image_max_tokens", base.per_image_max_tokens)?;
@@ -339,13 +413,19 @@ impl VisionSettings {
                 return Err("vision: family downsample_ratio and per_image_max_tokens must be nonnegative".into());
             }
             if downsample_ratio == 0 {
+                if base.layout == VisionLayout::DeepseekV41 {
+                    return Err("vision: deepseekv41 layout requires positive downsample_ratio".into());
+                }
                 if unit != base.unit {
                     return Err("vision: family.unit does not match the image token".into());
                 }
+            } else if base.layout != VisionLayout::DeepseekV41 {
+                return Err("vision: only deepseekv41 layout supports positive downsample_ratio".into());
             } else if unit <= 0 || per_image_max_tokens < 4 {
                 return Err("vision: deepseekv41 family requires positive unit and per_image_max_tokens >= 4".into());
             }
             settings.family = VisionFamily {
+                layout: base.layout,
                 start: int(f, "start", base.start)?,
                 pad,
                 end: int(f, "end", base.end)?,
@@ -365,7 +445,7 @@ impl VisionSettings {
     }
 
     fn bounded(mut self) -> Self {
-        if self.family.pad == MUSE_GLIMMER_VISION.pad {
+        if self.family.layout == VisionLayout::MuseGlimmer {
             self.max_images = self.max_images.min(MAX_IMAGES);
             self.max_image_tokens = self.max_image_tokens.min(MUSE_MAX_PROMPT_PATCHES);
             self.max_pixels = self.max_pixels.min(MUSE_GLIMMER_VISION.max_pixels);
@@ -377,11 +457,11 @@ impl VisionSettings {
     pub fn to_value(&self) -> Value {
         let f = &self.family;
         let mut family = Dict::new();
+        family.insert("layout".into(), Value::str(f.layout.as_wire()));
         family.insert("start".into(), Value::Int(f.start));
         family.insert("pad".into(), Value::Int(f.pad));
         family.insert("end".into(), Value::Int(f.end));
-        // The deserializer defaults to the DeepSeek grid for its pad or a positive ratio.
-        let deepseek = f.pad == DEEPSEEKV41_VISION.pad || f.downsample_ratio > 0;
+        let deepseek = f.layout == VisionLayout::DeepseekV41 || f.downsample_ratio > 0;
         if f.unit != UNIT || deepseek {
             family.insert("unit".into(), Value::Int(f.unit));
         }
@@ -459,6 +539,13 @@ struct ResizedCanvas {
     pad_color: [u8; 3],
     offset_x: usize,
     offset_y: usize,
+}
+
+impl ResizedCanvas {
+    /// The resized image fills the canvas.
+    fn full((height, width): (i64, i64)) -> Self {
+        Self { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
+    }
 }
 
 /// Mistral mistral-common ImageEncoder._image_to_num_tokens: scale longest side to <= 1540,
@@ -656,68 +743,18 @@ pub fn image_digest(height: i64, width: i64, rgb: &[u8]) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// base64.b64decode(payload, validate=False) of CPython 3.14 (binascii.a2b_base64, not strict): characters outside
-/// the alphabet are skipped, "=" counts only after two data characters of a quad, and a quad left open is an error
-/// unless a complete pad sequence closed it. Data after a pad sequence goes on in the same quad.
-pub fn b64decode(payload: &str) -> Option<Vec<u8>> {
-    if !payload.is_ascii() {
-        return None;
-    }
-    let value = |c: u8| -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(payload.len() / 4 * 3 + 3);
-    let (mut quad_pos, mut leftchar, mut pads, mut padded) = (0u8, 0u8, 0u32, false);
-    for c in payload.bytes() {
-        if c == b'=' {
-            if quad_pos >= 2 {
-                pads += 1;
-                if u32::from(quad_pos) + pads >= 4 {
-                    padded = true;
-                }
-            }
-            continue;
-        }
-        let Some(v) = value(c) else { continue };
-        pads = 0;
-        padded = false;
-        match quad_pos {
-            0 => {
-                quad_pos = 1;
-                leftchar = v;
-            }
-            1 => {
-                quad_pos = 2;
-                out.push((leftchar << 2) | (v >> 4));
-                leftchar = v & 0x0f;
-            }
-            2 => {
-                quad_pos = 3;
-                out.push((leftchar << 4) | (v >> 2));
-                leftchar = v & 0x03;
-            }
-            _ => {
-                quad_pos = 0;
-                out.push((leftchar << 6) | v);
-                leftchar = 0;
-            }
-        }
-    }
-    if quad_pos != 0 && !padded {
-        return None;
-    }
-    Some(out)
-}
-
 /// decode_url: a data: URL or bare base64 -> VisionImage. The server never fetches remote URLs.
 pub fn decode_url(url: &str, settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    let mut png_text_budget = MAX_REQUEST_PNG_TEXT_BYTES;
+    decode_url_with_png_budget(url, settings, used_tokens, &mut png_text_budget)
+}
+
+pub fn decode_url_with_png_budget(
+    url: &str,
+    settings: &VisionSettings,
+    used_tokens: i64,
+    png_text_budget: &mut usize,
+) -> Result<VisionImage, ApiError> {
     if url.is_empty() {
         return Err(error("image_url.url must be a nonempty string."));
     }
@@ -744,7 +781,7 @@ pub fn decode_url(url: &str, settings: &VisionSettings, used_tokens: i64) -> Res
     if raw.is_empty() {
         return Err(error("The image data is empty."));
     }
-    decode_bytes(&raw, settings, used_tokens)
+    decode_bytes_with_png_budget(&raw, settings, used_tokens, png_text_budget)
 }
 
 /// flatten_rgb: RGB of a loaded image. Transparent pixels go onto opaque white; images without transparency take
@@ -755,13 +792,41 @@ pub fn flatten_rgb(loaded: &pil::Loaded) -> pil::Res<pil::Im> {
     if !matches!(loaded.mode, Mode::Rgba | Mode::LA) && !keyed {
         return pil::convert::convert(&loaded.im, Mode::Rgb);
     }
-    let rgba = pil::convert::to_rgba(&loaded.im, loaded.mode, loaded.transparency.as_ref())?;
-    let white = pil::convert::composite_on_white(&rgba)?;
-    pil::convert::convert(&white, Mode::Rgb)
+    let converted;
+    let rgba = if loaded.im.mode == Mode::Rgba {
+        &loaded.im
+    } else {
+        converted = pil::convert::to_rgba(&loaded.im, loaded.mode, loaded.transparency.as_ref())?;
+        &converted
+    };
+    // Both core modes use four bytes per pixel. Compositing already set every alpha byte to 255.
+    let mut white = pil::convert::composite_on_white(rgba)?;
+    white.mode = Mode::Rgb;
+    Ok(white)
 }
 
 /// decode_bytes: the decode, the size and token checks, flatten_rgb, the resize and the digest.
 pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    let mut png_text_budget = MAX_REQUEST_PNG_TEXT_BYTES;
+    decode_bytes_with_png_budget(raw, settings, used_tokens, &mut png_text_budget)
+}
+
+pub fn decode_bytes_with_png_budget(
+    raw: &[u8],
+    settings: &VisionSettings,
+    used_tokens: i64,
+    png_text_budget: &mut usize,
+) -> Result<VisionImage, ApiError> {
+    decode_with_budget(raw, settings, used_tokens, png_text_budget, &DECODE_MEMORY)
+}
+
+fn decode_with_budget(
+    raw: &[u8],
+    settings: &VisionSettings,
+    used_tokens: i64,
+    png_text_budget: &mut usize,
+    memory: &crate::service::ByteBudget,
+) -> Result<VisionImage, ApiError> {
     let settings = settings.bounded();
     let limit = settings.max_pixels.max(0).saturating_mul(DECODE_FACTOR);
     let too_large = || error(format!("The image is too large. The limit before resizing is {limit} pixels."));
@@ -769,9 +834,9 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         pil::PilError::Bomb => too_large(),
         pil::PilError::Fail(_) => error(DECODE_ERROR),
     };
-    let opened = pil::open(raw, limit.max(0) as u64).map_err(failed)?;
+    let opened = pil::open_with_text_budget(raw, limit.max(0) as u64, png_text_budget).map_err(failed)?;
     let family = settings.family;
-    let muse = family.pad == MUSE_GLIMMER_VISION.pad;
+    let muse = family.layout == VisionLayout::MuseGlimmer;
     let orientation = if muse { opened.orientation(raw) } else { Default::default() };
     let (width, height) = orientation.size(opened.width, opened.height);
     let (width0, height0) = (width as i64, height as i64);
@@ -781,8 +846,8 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
     if muse && opened.is_animated(raw) {
         return Err(error("Muse-Glimmer accepts still images only."));
     }
-    let ResizedCanvas { height, width, content_h, content_w, pad_color, offset_x, offset_y } =
-        if family.downsample_ratio > 0 {
+    let ResizedCanvas { height, width, content_h, content_w, pad_color, offset_x, offset_y } = match family.layout {
+        VisionLayout::DeepseekV41 if family.downsample_ratio > 0 => {
             let per_image_cap = if family.per_image_max_tokens > 0 {
                 family.per_image_max_tokens
             } else {
@@ -797,50 +862,63 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
                 family.downsample_ratio,
                 per_image_cap,
             )?
-        } else if muse || family.pad == NEMOCHONK_VISION.pad {
-            let resize = if muse { muse::resize } else { nemochonk_resize };
-            let (height, width) = resize(height0, width0, settings.max_pixels)?;
-            ResizedCanvas { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
-        } else if family.unit == GLM_UNIT {
-            glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
-        } else {
-            let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
-            ResizedCanvas { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
-        };
-    let tokens = used_tokens + image_tokens(height, width, family.unit, family.row_end, family.downsample_ratio);
+        }
+        VisionLayout::MuseGlimmer => muse::canvas(height0, width0, settings.max_pixels)?,
+        VisionLayout::NemoChonk => ResizedCanvas::full(nemochonk_resize(height0, width0, settings.max_pixels)?),
+        VisionLayout::Glm5Next => glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?,
+        VisionLayout::Qwen | VisionLayout::DeepseekV41 => {
+            ResizedCanvas::full(smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?)
+        }
+    };
+    let tokens =
+        used_tokens.saturating_add(image_tokens(height, width, family.unit, family.row_end, family.downsample_ratio));
     if tokens > settings.max_image_tokens {
         return Err(error(format!(
             "The images of this request need at least {tokens} tokens, which exceeds the context window of {} tokens. Send fewer or smaller images.",
             settings.max_image_tokens
         )));
     }
-    let loaded = opened.load().map_err(failed)?;
+    let used_rgb_bytes = i128::from(used_tokens.max(0)).saturating_mul(max_rgb_bytes_per_token(family));
+    let image_rgb_bytes = i128::from(height).saturating_mul(i128::from(width)).saturating_mul(3);
+    if used_rgb_bytes.saturating_add(image_rgb_bytes) > i128::from(MAX_REQUEST_RGB_BYTES) {
+        return Err(error(format!(
+            "The images of this request exceed the decoded RGB memory limit of {} MiB. Send fewer or smaller images.",
+            MAX_REQUEST_RGB_BYTES >> 20
+        )));
+    }
+    let pixels = (width0 * height0) as usize;
+    if family.layout == VisionLayout::NemoChonk {
+        let charge = pixels.div_ceil(SOURCE_PIXELS_PER_BYTE);
+        *png_text_budget = png_text_budget.checked_sub(charge).ok_or_else(|| {
+            error("The images exceed the limit for source pixels and PNG metadata. Send fewer or smaller images.")
+        })?;
+    }
+    // Allow three four-byte source buffers, the horizontal pass, the canvas, and two packed RGB copies.
+    // The intermediate width and height can come from different grids.
+    let scratch = 12 * pixels as i128
+        + 4 * i128::from(content_w) * i128::from(height0)
+        + 10 * i128::from(width) * i128::from(height);
+    if scratch > i128::from(MAX_DECODE_BYTES) {
+        return Err(too_large());
+    }
+    let _permit = memory.reserve(scratch as u64)?;
+    let loaded = opened.load_with_text_budget(png_text_budget).map_err(failed)?;
     let mut image = if muse {
         pil::convert::convert(&loaded.im, pil::Mode::Rgb).and_then(|image| orientation.apply(image))
     } else {
         flatten_rgb(&loaded)
     }
     .map_err(failed)?;
+    drop(loaded);
     if (content_w, content_h) != (width0, height0) {
         let resize = if muse { pil::resample::resize_lanczos } else { pil::resample::resize_bicubic };
         image = resize(&image, content_w as usize, content_h as usize).map_err(failed)?;
     }
     if (content_h, content_w) != (height, width) {
-        let mut canvas = pil::Im::new(pil::Mode::Rgb, width as usize, height as usize).map_err(failed)?;
-        if pad_color != [0, 0, 0] {
-            let fill = [pad_color[0], pad_color[1], pad_color[2], 255];
-            for px in canvas.data.as_chunks_mut::<4>().0.iter_mut() {
-                *px = fill;
-            }
-        }
-        let x_off = offset_x * pil::Mode::Rgb.pixelsize();
-        let copy_len = image.linesize();
-        for y in 0..image.ysize {
-            canvas.row_mut(offset_y + y)[x_off..x_off + copy_len].copy_from_slice(image.row(y));
-        }
-        image = canvas;
+        let [r, g, b] = pad_color;
+        image = image.pad(width as usize, height as usize, (offset_x, offset_y), [r, g, b, 255]).map_err(failed)?;
     }
-    let rgb = pil::convert::rgb_bytes(&image);
+    let rgb = pil::convert::rgb_bytes(&image).map_err(failed)?;
     if rgb.len() as i64 != height * width * 3 {
         return Err(error("The decoded image is not 3-channel RGB."));
     }
@@ -893,7 +971,7 @@ pub fn expand_pads_tokens(
     if tokens.is_empty() {
         return Ok((ids.to_vec(), vec![]));
     }
-    let muse = family.pad == MUSE_GLIMMER_VISION.pad;
+    let muse = family.layout == VisionLayout::MuseGlimmer;
     if muse {
         muse::check_counts(tokens)?;
     }
@@ -937,7 +1015,7 @@ pub fn expand_pads(
     images: &[VisionImage],
     family: &VisionFamily,
 ) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
-    if family.pad == NEMOCHONK_VISION.pad {
+    if family.layout == VisionLayout::NemoChonk {
         return expand_nemochonk_pads(ids, images);
     }
     let tokens: Vec<i64> = images.iter().map(VisionImage::tokens).collect();
@@ -999,3 +1077,61 @@ pub fn engine_images(images: &[VisionImage], offsets: &[i64], paths: &[String]) 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod vtf09_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn vtf09_vision_read_json_rejects_fifo_and_oversized_config() {
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-vision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. FIFO at config.json must not block is_hy4 / read_json.
+        let fifo = dir.join("config.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(is_hy4(&dir_clone));
+        });
+        let got = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("vision::read_json blocked on FIFO");
+            }
+        };
+        assert!(!got);
+        fs::remove_file(&fifo).unwrap();
+
+        // 2. 9 MiB valid JSON config.json succeeds (<= 64 MiB cap); > MAX_INDEX_BYTES is rejected.
+        let prefix = br#"{"model_type":"hy_v4_flash"}"#;
+        let mut nine = Vec::with_capacity(9 << 20);
+        nine.extend_from_slice(prefix);
+        nine.resize(9 << 20, b' ');
+        fs::write(&fifo, &nine).unwrap();
+        assert!(is_hy4(&dir), "9 MiB config.json (<= 64 MiB) must be parsed");
+
+        let mut big_f = fs::File::create(&fifo).unwrap();
+        std::io::Write::write_all(&mut big_f, prefix).unwrap();
+        big_f.set_len(crate::cli::mtp_fetch::MAX_INDEX_BYTES + 1).unwrap();
+        drop(big_f);
+        assert!(!is_hy4(&dir), "oversized config.json (> MAX_INDEX_BYTES) must not be parsed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

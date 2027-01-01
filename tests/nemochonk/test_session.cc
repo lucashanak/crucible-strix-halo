@@ -1767,7 +1767,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   assert(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
   session.AdvanceTimeForTest(std::chrono::seconds(3600));
   session.TickMaintenance();
-  assert(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  assert(pool.AllocatedSegments() == (seconds == 0.0 ? 3u : 2u));  // A usable cold page of the tail moves.
   assert(pool.Stats().cold_evictions == 0);
   if (cache) {
     prefix.ids.push_back(42);
@@ -1780,11 +1780,10 @@ static void CheckIdleContraction(double seconds, bool cache) {
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 2);
   assert(pool.Counts().active_unique_pages == 1);
-  assert(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  assert(pool.Stats().cold_evictions == 0);  // Each page has room in the other segments.
   const auto json = session.KvPoolStatusJson();
   assert(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
-  assert(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
-        std::string::npos);
+  assert(json.find(R"("pressure_shrink_evicted_pages":0)") != std::string::npos);
   session.Close(4);
   pool.CheckInvariants();
 }
@@ -1805,7 +1804,7 @@ static void CheckColdMaxIdle(double limit) {
   pin.max_tokens = 2;
   pin.default_stop = false;
   OpenRequest prefix = pin;
-  prefix.ids.assign(128, 22);
+  prefix.ids.assign(192, 22);
   session.Open(1, pin);
   session.Open(2, prefix);
   session.PrefillBatch({2});
@@ -1813,25 +1812,25 @@ static void CheckColdMaxIdle(double limit) {
   session.Close(1);
   const auto& pool = *session.PagePool();
   assert(pool.AllocatedSegments() == 3);
-  assert(pool.Counts().cold_cached_pages == 2u);
-  assert(pool.SegmentSnapshots().back().pages_cold == 1u);
+  assert(pool.Counts().cold_cached_pages == 3u);
+  assert(pool.SegmentSnapshots().back().pages_cold == 2u);
   session.TickMaintenance();
   session.AdvanceTimeForTest(std::chrono::seconds(590));
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
   // A hit restarts the age.
   prefix.ids.push_back(42);
-  assert(session.Open(3, prefix).front().cached_tokens == 128);
+  assert(session.Open(3, prefix).front().cached_tokens == 192);
   session.Close(3);
   session.AdvanceTimeForTest(std::chrono::seconds(2));
   session.TickMaintenance();
   session.AdvanceTimeForTest(std::chrono::seconds(590));
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
-  session.AdvanceTimeForTest(std::chrono::seconds(20));
+  session.AdvanceTimeForTest(std::chrono::seconds(46));
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
-  assert(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  assert(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 3u : 0u));
   assert(pool.Stats().pressure_shrink_evicted_pages == 0);
   pool.CheckInvariants();
 }
@@ -2274,6 +2273,8 @@ void CheckOffGridCheckpointsSupersededAndPruned() {
     for (int turn = 0; turn < 3; ++turn) {
       const auto gen = RunTurn(shared_session, uint64_t(200 + turn), s);
       assert(shared_session.OffGridCheckpointCountForTest() == 3);
+      for (const auto& c : shared_session.CheckpointsForTest().OffGrid())
+        assert((c.record.shared_use != 0) == (c.TokenCount() == 70));
       s.ids.insert(s.ids.end(), gen.begin(), gen.end());
       for (int i = 0; i < 13; ++i) s.ids.push_back(7000 + 31 * turn + i);
     }
@@ -2365,12 +2366,40 @@ void CheckBranchCheckpointsSurviveSupersede() {
     second.ids.insert(second.ids.end(), gen.begin(), gen.end());
     for (int i = 0; i < 13; ++i) second.ids.push_back(6000 + i);
     second.shared_prefix_tokens = 70;
-    RunTurn(session, 11, second);
+    int second_cached = 0;
+    RunTurn(session, 11, second, &second_cached);
+    assert(second_cached > second.shared_prefix_tokens);
+    const auto& tails = session.CheckpointsForTest().OffGrid();
+    assert(std::ranges::any_of(tails, [](const auto& c) { return c.TokenCount() == 70 && c.record.shared_use; }));
     OpenRequest other = first;
     for (int i = 0; i < 20; ++i) other.ids.push_back(9200 + i);
     int other_cached = 0;
     RunTurn(session, 12, other, &other_cached);
     assert(other_cached == 70);
+  }
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, true, 256, true, 2, {}, opts);
+    OpenRequest r;
+    r.ids.assign(128, 55);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    r.shared_prefix_tokens = 64;
+    RunTurn(session, 20, r);
+    const auto start = [&] {
+      const auto& entries = session.CheckpointsForTest().Grid();
+      for (const auto& [id, entry] : entries) {
+        const auto meta = session.PagePool()->GetNodeGdpCheckpoint(entry.node);
+        if (meta && meta->checkpoint_id == id && meta->token_pos == 64) return entry.record.shared_use;
+      }
+      return uint64_t(0);
+    };
+    const auto first_hint = start();
+    assert(first_hint);
+    r.ids.push_back(56);
+    const auto opened = session.Open(21, r);
+    assert(opened.front().cached_tokens == 128 && start() > first_hint);
+    session.Close(21);
   }
   std::puts("NemoChonk branch checkpoints survive supersede passed");
 }
@@ -3788,7 +3817,7 @@ static void CheckRoutedReplyPause(int close_after, PausedPeer peer = PausedPeer:
 
 // Two requests share a prompt and their first token, but one read a routed reply and the other read it again on the
 // native route. Each resume must follow its own history, also when the other request was cancelled.
-static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
+static void CheckPausesWithEqualTokens(bool cancel_first, bool swap, bool rotate = false) {
   ProvenanceModel model;
   model.text_by_position = true;
   NemoPagedOptions opts;
@@ -3798,8 +3827,11 @@ static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
   prompt.max_tokens = 100;
   int cached = -1;
   AppendTurn(prompt, ProvenTurn(session, model, prompt, &cached), 20, 1000);
+  std::array<uint64_t, 2> generations{};
   auto admit = [&](uint64_t id, const OpenRequest& r) {
-    model.CheckOpened(r, session.Open(id, r).front().cached_tokens);
+    const auto opened = session.Open(id, r).front();
+    if (id == 20 || id == 21) generations[id - 20] = opened.slot_generation;
+    model.CheckOpened(r, opened.cached_tokens);
     Events out;
     while ((out = session.PrefillBatch({id})).empty()) {}
     return std::pair{out[0].token, int(model.banks[model.selected].state)};
@@ -3815,13 +3847,27 @@ static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
     const auto [token, state] = admit(20 + i, r[i]);
     r[i].ids.push_back(token);
     r[i].phases.think_moe_start = int(prompt.ids.size());
+    r[i].penalty_prompt = int(prompt.ids.size());
     r[i].max_tokens = 2;
     states[i] = state;
   }
   assert(states[0] != states[1] && r[0].ids == r[1].ids);
-  for (int paused = 0; paused < 2;)
-    for (const auto& e : session.Step({10}))
-      if (e.kind == kEventPaused) r[e.request_id - 20].pause_id = e.slot_generation, ++paused;
+  if (rotate) {
+    for (int i = 0; i < 2; ++i) {
+      session.Close(20 + i);
+      r[i].pause_id = generations[i];
+    }
+    // More than 32 parked replies can have exactly the same token IDs. They still
+    // need the route of their own generation when the scheduler returns to them.
+    for (uint64_t peer = 100; peer < 132; ++peer) {
+      admit(peer, prompt);
+      session.Close(peer);
+    }
+  } else {
+    for (int paused = 0; paused < 2;)
+      for (const auto& e : session.Step({10}))
+        if (e.kind == kEventPaused) r[e.request_id - 20].pause_id = e.slot_generation, ++paused;
+  }
   session.Close(10);
   for (int i : swap ? std::array{1, 0} : std::array{0, 1}) {
     if (cancel_first && i == int(swap)) continue;
@@ -4022,7 +4068,9 @@ static void CheckRandomRoutedReplies(uint32_t seed, bool spill, int events) {
       }
     };
     for (auto& c : chats) reset(c);
-    for (int event = 0; event < events; ++event) {
+    // The speed of the disk decides which pages are free, and so how often a chat pauses. A run with few pauses goes on.
+    constexpr int kMinPauses = 6;
+    for (int event = 0; event < events || (pauses < kMinPauses && event < 20 * events); ++event) {
       const size_t index = rng() % chats.size();
       auto& c = chats[index];
       const uint64_t id = index + 1;
@@ -4106,7 +4154,10 @@ static void CheckRoutedReplies() {
   for (int close_after : {7, 500})
     for (auto peer : {PausedPeer::None, PausedPeer::Evict, PausedPeer::NativePrompt})
       CheckRoutedReplyPause(close_after, peer);
-  for (bool cancel : {false, true}) for (bool swap : {false, true}) CheckPausesWithEqualTokens(cancel, swap);
+  for (bool cancel : {false, true}) for (bool swap : {false, true}) {
+    CheckPausesWithEqualTokens(cancel, swap);
+    CheckPausesWithEqualTokens(cancel, swap, true);
+  }
   for (bool generated : {false, true})
     for (int close_token : {kThinkEnd, kToolCalls}) CheckRestartFindsReply(generated, close_token);
   for (int cache_mib : {128, 256}) CheckLosingStateStaysOnDisk(cache_mib);
@@ -5234,6 +5285,14 @@ static void CheckFork() {
 }
 
 int main(int argc,char** argv) {
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, false, 0, false, 4);
+    assert(session.PagePool()->TotalPages() == crucible::kKvDefaultPagesPerSegment);
+    HotPathPagedMock wide;
+    NemoSession large(wide, 131072, false, 0, false, 4);
+    assert(large.PagePool()->TotalPages() == 131072 / crucible::kKvPageTokens);
+  }
   if (argc==2 && std::string_view(argv[1])=="--lookup-stats") {
     CheckLookupDispatch();
     return 0;

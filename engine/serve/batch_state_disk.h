@@ -8,7 +8,6 @@
 #include "../runtime/rope_policy.h"
 #include <cerrno>
 #include <cstdio>
-#include <fstream>
 #include <string_view>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -26,6 +25,10 @@ inline std::vector<std::string> BatchStateDiskSettings(const std::string& checkp
   settings.push_back("kv_code=" + StateKvCode(kv_layout));  // the KV storage code and layout of the K and V rows
   settings.push_back("mtp_rows=" + std::to_string(mtp_rows));
   return settings;
+}
+inline std::string LoraStateDiskSetting(std::string_view lora_sha256, bool peft_trunk_lora) {
+  if (lora_sha256.empty()) return {};
+  return std::string(peft_trunk_lora ? "peft_lora=" : "lm_head_lora=") + std::string(lora_sha256);
 }
 // What a request can restore, as BatchPrefixCache::Lookup decides for the host cache.
 struct DiskQuery {
@@ -117,6 +120,17 @@ inline ReadRoomStep ReadRoom(uint64_t staged, uint64_t available, uint64_t reser
   return pending && staged + bytes <= StageRoom(staged, available + pending, reserve, unallocated) ? ReadRoomStep::Wait
                                                                                                   : ReadRoomStep::Refuse;
 }
+// Host memory available for cache saves after subtracting disk reads that Stage admitted
+// but the reader thread has not yet allocated (StateDisk::UnallocatedReadBytes).
+inline uint64_t SaveHostAvailable(uint64_t available, uint64_t unallocated) {
+  return available > unallocated ? available - unallocated : 0;
+}
+// Host memory available for MakeRoom during Stage: effective headroom after subtracting
+// unallocated disk reads, plus bytes queued for the disk writer (with saturating addition).
+inline uint64_t StageMakeRoomAvailable(uint64_t available, uint64_t queued, uint64_t unallocated) {
+  const uint64_t effective = available > unallocated ? available - unallocated : 0;
+  return effective > UINT64_MAX - queued ? UINT64_MAX : effective + queued;
+}
 
 // An earlier change: the long turns that wait for a slot (each one's stage commands name its place in the server's FIFO)
 // and the host resume points that a read took from them ("read ahead"). A read for a turn may take the live resume
@@ -127,73 +141,71 @@ class BatchReadQueue {
   // A waiting turn stages at least every 20 s (server STAGE_REFRESH_SECONDS); a turn not seen for this long has left.
   static constexpr double kWaitSeconds = 25;  // review MEDIUM-3: a place older than one refresh and 5 s is old
   static constexpr size_t kMaxTaken = 64;  // taken points whose turn never came (a session that ended) leave first
-  void Saw(std::span<const int> key, size_t position, double now) {
+  void Saw(std::span<const int> key, const StateTenant& tenant, size_t position, double now) {
     std::erase_if(waiting_, [&](const Queued& w) { return now - w.seen > kWaitSeconds; });
     for (auto& w : waiting_)
-      if (std::ranges::equal(w.key, key)) {
+      if (w.tenant == tenant && std::ranges::equal(w.key, key)) {
         w.position = position, w.seen = now;
         return;
       }
-    waiting_.push_back({std::vector<int>(key.begin(), key.end()), position, now});
+    waiting_.push_back({std::vector<int>(key.begin(), key.end()), tenant, position, now});
   }
-  // The turn of `key` opened: it waits no more.
-  void Opened(std::span<const int> key) {
-    std::erase_if(waiting_, [&](const Queued& w) { return std::ranges::equal(w.key, key); });
+  // The turn of `(key, tenant)` opened: it waits no more.
+  void Opened(std::span<const int> key, const StateTenant& tenant) {
+    std::erase_if(waiting_, [&](const Queued& w) { return w.tenant == tenant && std::ranges::equal(w.key, key); });
   }
-  // May a read for `reader` (at `position`) take the host point `point`? Only the point of a turn that waits behind
-  // the reader, and never a prefix of the reader's own prompt (its own state, or a prefix that it shares).
+  // May a read for `(reader, reader_tenant)` (at `position`) take the host point `(point, point_tenant)`?
+  // Only the point of a turn that waits behind the reader, and never a prefix of the reader's own tenant prompt.
   // Only the next turn (`position` 0) takes a point: a place above 0 can be older than the other turns' places.
-  bool Behind(std::span<const int> point, std::span<const int> reader, size_t position, double now) const {
-    if (position != 0 || Prefix(point, reader)) return false;
+  bool Behind(std::span<const int> point, const StateTenant& point_tenant, std::span<const int> reader,
+              const StateTenant& reader_tenant, size_t position, double now) const {
+    if (position != 0 || (point_tenant == reader_tenant && Prefix(point, reader))) return false;
     return std::any_of(waiting_.begin(), waiting_.end(), [&](const Queued& w) {
-      return w.position > position && now - w.seen <= kWaitSeconds && !std::ranges::equal(w.key, reader) &&
+      return w.position > position && now - w.seen <= kWaitSeconds &&
+             !(w.tenant == reader_tenant && std::ranges::equal(w.key, reader)) && w.tenant == point_tenant &&
              Prefix(point, w.key);
     });
   }
-  // Start plan B3 (L4): may the read of the next turn (`position` 0) take the host point `point` of a session that is
-  // not in a slot? Yes, unless it is a prefix of the reader's own prompt: the point goes to the disk (the spill hook) or
-  // is there already, and its own turn reads it back. A point whose spill the disk refuses stays (MakeRoom "spill").
-  // The rule of Behind (only a session that waits behind the reader) refused the reads of 6 sessions on 4 slots
-  // (a load test: 31 `reason=protected` stage lines, then cold prefills of 124K tokens).
-  bool MayTake(std::span<const int> point, std::span<const int> reader, size_t position) const {
-    return position == 0 && !Prefix(point, reader);
+  // Start plan B3 (L4): may the read of the next turn (`position` 0) take the host point `(point, point_tenant)`
+  // of a session that is not in a slot? Yes, unless it is a prefix of the reader's own prompt of the same tenant.
+  bool MayTake(std::span<const int> point, const StateTenant& point_tenant, std::span<const int> reader,
+               const StateTenant& reader_tenant, size_t position) const {
+    return position == 0 && !(point_tenant == reader_tenant && Prefix(point, reader));
   }
-  // b3-fix (soak spb3d-n6b, Nov 10: 5 lost turns): MayTake for a point that may be in a slot (`in_slot`: a prefix of a
-  // state that a slot holds or runs, the restore source of a running turn or a point below an idle tail). The slot
-  // holds the newer state, so the host point is only a fallback, and it may leave for the read too: MakeRoom's `taken`
-  // keeps it unless the disk holds it or the spill queued it, so it leaves through the disk only. A point below the
-  // disk's `min_tokens` can never reach the disk, so it stays. The B3 rule kept every in-slot point: two restore
-  // sources (about 8.1 GB of the 8.33 GB entry budget) refused 6 reads as `protected`.
-  bool MayTakeFor(std::span<const int> point, std::span<const int> reader, size_t position, bool in_slot,
-                  size_t min_tokens) const {
-    return MayTake(point, reader, position) && (!in_slot || point.size() >= min_tokens);
+  // b3-fix: MayTake for a point that may be in a slot (`in_slot`). A point below the disk's `min_tokens` stays.
+  bool MayTakeFor(std::span<const int> point, const StateTenant& point_tenant, std::span<const int> reader,
+                  const StateTenant& reader_tenant, size_t position, bool in_slot, size_t min_tokens) const {
+    return MayTake(point, point_tenant, reader, reader_tenant, position) && (!in_slot || point.size() >= min_tokens);
   }
-  // A read took `point`: its tag (1, 2, ...).
-  uint64_t Took(std::span<const int> point) {
+  // A read took `(point, tenant)`: its tag (1, 2, ...).
+  uint64_t Took(std::span<const int> point, const StateTenant& tenant) {
     if (taken_.size() >= kMaxTaken) taken_.erase(taken_.begin());
-    taken_.push_back({std::vector<int>(point.begin(), point.end()), ++tags_});
+    taken_.push_back({std::vector<int>(point.begin(), point.end()), tenant, ++tags_});
     return tags_;
   }
-  // A disk restore of `key`: the tag of the taken point with this key (0: none); it leaves.
-  // A longer state of the same session (the key extends the point) also counts (review MEDIUM-5 c).
-  uint64_t Restored(std::span<const int> key) { return Leave([&](const Taken& t) { return Prefix(t.key, key); }); }
-  // An open of `prompt` with no disk restore of its taken point: the tag and length of a taken point that the prompt
-  // repeats (0: none); it leaves.
-  std::pair<uint64_t, size_t> Missed(std::span<const int> prompt) {
+  // A disk restore of `(key, tenant)`: the tag of the taken point with this key and tenant (0: none); it leaves.
+  uint64_t Restored(std::span<const int> key, const StateTenant& tenant) {
+    return Leave([&](const Taken& t) { return t.tenant == tenant && Prefix(t.key, key); });
+  }
+  // An open of `(prompt, tenant)` with no disk restore of its taken point: the tag and length of a taken point
+  // of the same tenant that the prompt repeats (0: none); it leaves.
+  std::pair<uint64_t, size_t> Missed(std::span<const int> prompt, const StateTenant& tenant) {
     size_t tokens = 0;
-    const uint64_t tag = Leave([&](const Taken& t) { return Prefix(t.key, prompt) && (tokens = t.key.size(), true); });
+    const uint64_t tag = Leave(
+        [&](const Taken& t) { return t.tenant == tenant && Prefix(t.key, prompt) && (tokens = t.key.size(), true); });
     return {tag, tokens};
   }
-  // The tag of a taken point that `prompt` repeats (0: none). It stays.
-  uint64_t TagOf(std::span<const int> prompt) const {
-    const auto found = std::find_if(taken_.begin(), taken_.end(), [&](const Taken& t) { return Prefix(t.key, prompt); });
+  // The tag of a taken point of `tenant` that `prompt` repeats (0: none). It stays.
+  uint64_t TagOf(std::span<const int> prompt, const StateTenant& tenant) const {
+    const auto found = std::find_if(taken_.begin(), taken_.end(),
+                                    [&](const Taken& t) { return t.tenant == tenant && Prefix(t.key, prompt); });
     return found == taken_.end() ? 0 : found->tag;
   }
   size_t Waiting() const { return waiting_.size(); }
 
  private:
-  struct Queued { std::vector<int> key; size_t position; double seen; };
-  struct Taken { std::vector<int> key; uint64_t tag; };
+  struct Queued { std::vector<int> key; StateTenant tenant; size_t position; double seen; };
+  struct Taken { std::vector<int> key; StateTenant tenant; uint64_t tag; };
   static bool Prefix(std::span<const int> prefix, std::span<const int> key) {
     return prefix.size() <= key.size() && std::equal(prefix.begin(), prefix.end(), key.begin());
   }
@@ -226,8 +238,8 @@ class BatchDiskTier {
   StateDisk<Snapshot>& Disk() { return disk_; }
 
   // A host eviction (BatchConversationCache::SetSpill). Only queues: the writer thread does the disk work. `room`: the
-  // host memory that the queued state may hold, less the reads that Stage reserved and the reader has not
-  // allocated yet. Returns whether the writer holds the entry.
+  // effective host memory above the reserve that the queued state may hold (callers subtract UnallocatedReadBytes once
+  // at admission via SaveHostAvailable / StageMakeRoomAvailable). Returns whether the writer holds the entry.
   // `read` (fix 2, item 9): a victim of a read's eviction (BatchConversationCache::MakeRoom). Its bytes are in host
   // memory already and the read waits until the writer frees them (ReadRoom), so the queue limit does not refuse it
   // ("busy" lost the read-ahead point of x6h request 19). LastSpill: the reason of the last refusal ("" when queued).
@@ -238,8 +250,6 @@ class BatchDiskTier {
       last_spill_ = "rope";
       return false;
     }
-    const uint64_t reading = disk_.UnallocatedReadBytes();
-    room = room == UINT64_MAX ? room : room > reading ? room - reading : 0;
     last_spill_ = disk_.Spill(key, policy, compact_, entry->retention == CacheRetention::Shared, entry->guarded, entry,
                               *entry->snapshot, false, room, !read);
     return last_spill_.empty();
@@ -363,19 +373,14 @@ class BatchDiskTier {
     // The file, its rename and the folder fsync go through the fd of the checked folder, never by path again: a folder
     // that takes the path after the check gets nothing.
     const int dir = opened.fd.Get();
-    const std::string temporary = std::string(kLedgerFile) + ".tmp";
+    RemoveStagedLedgers(dir);
     // The bytes reach the disk before the rename, and the rename before the return, so a power loss keeps the old list
-    // or the new one, never a short one. No link is followed at the temporary name.
-    const int fd = ::openat(dir, temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    bool written = fd >= 0;
-    for (size_t at = 0; written && at < bytes.size();) {
-      const ssize_t n = ::write(fd, bytes.data() + at, bytes.size() - at);
-      if (n < 0 && errno == EINTR) continue;
-      written = n > 0;
-      if (written) at += size_t(n);
-    }
-    written = written && ::fsync(fd) == 0;
-    if (fd >= 0 && ::close(fd) != 0) written = false;
+    // or the new one, never a short one.
+    std::string temporary;
+    StateFd file = StageLedger(dir, temporary);
+    const int fd = file.Get();
+    bool written = fd >= 0 && StateWriteAll(fd, bytes.data(), bytes.size(), 0) == 0 && ::fsync(fd) == 0;
+    if (fd >= 0 && ::close(file.Release()) != 0) written = false;
     if (!written) {
       // A full disk: the old list stays, and no partial file stays beside it.
       if (fd >= 0) ::unlinkat(dir, temporary.c_str(), 0);
@@ -400,28 +405,37 @@ class BatchDiskTier {
         std::fprintf(stderr, "state_disk ledger_load result=refused reason=folder error=%s\n", side.message.c_str());
       return 0;
     }
-    std::error_code error;
-    std::filesystem::path from = ledger_ / directory_ / kLedgerFile;
-    bool switched = false;
-    if (!std::filesystem::is_regular_file(from, error)) {
-      from.clear();
-      std::filesystem::file_time_type newest{};
-      for (const auto& item : std::filesystem::directory_iterator(ledger_, error)) {
-        const auto file = item.path() / kLedgerFile;
-        if (item.path().filename() == directory_ || !std::filesystem::is_regular_file(file, error)) continue;
-        const auto time = std::filesystem::last_write_time(file, error);
-        if (!error && (from.empty() || time > newest)) from = file, newest = time;
+    // Every open goes below the fd of the checked folder, and each list must be a regular file of this user.
+    StateFd file = OpenLedger(side.fd.Get(), directory_);
+    const bool switched = !file.Valid();
+    if (switched) {
+      std::vector<std::string> folders;
+      if (const int error = StateFolderNames(side.fd.Get(), folders))
+        std::fprintf(stderr, "state_disk ledger_load walk_error errno=%d\n", error);
+      std::pair<time_t, long> newest{};
+      struct stat info{};
+      for (const auto& folder : folders) {
+        StateFd other = folder == directory_ ? StateFd() : OpenLedger(side.fd.Get(), folder);
+        if (!other.Valid() || ::fstat(other.Get(), &info) != 0) continue;
+        const std::pair<time_t, long> time{info.st_mtim.tv_sec, info.st_mtim.tv_nsec};
+        if (!file.Valid() || time > newest) file = std::move(other), newest = time;
       }
-      switched = !from.empty();
     }
-    if (from.empty()) return 0;
-    std::ifstream in(from, std::ios::binary);
-    std::vector<uint8_t> bytes;
-    char chunk[65536];
-    while (in && bytes.size() <= kLedgerFileLimit) {
-      in.read(chunk, sizeof chunk);
-      bytes.insert(bytes.end(), chunk, chunk + in.gcount());
+    if (!file.Valid()) return 0;
+    // At most one byte more than the limit, which says that the list is too long.
+    std::vector<uint8_t> bytes(kLedgerFileLimit + 1);
+    size_t size = 0;
+    while (size < bytes.size()) {
+      const ssize_t n = ::read(file.Get(), bytes.data() + size, bytes.size() - size);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) {  // the part up to the error is not the list
+        std::fprintf(stderr, "state_disk ledger_load result=refused reason=read errno=%d\n", errno);
+        return 0;
+      }
+      if (n == 0) break;
+      size += size_t(n);
     }
+    bytes.resize(size);
     const size_t read = bytes.size() <= kLedgerFileLimit ? cache.LoadLedgerBytes(bytes, switched) : 0;
     std::fprintf(stderr, "state_disk ledger_load records=%zu switched=%d bytes=%zu\n", read, int(switched), bytes.size());
     return read;
@@ -534,6 +548,36 @@ class BatchDiskTier {
  private:
   static constexpr const char* kLedgerFile = "lost.ledger";
   static constexpr size_t kLedgerFileLimit = size_t(2) << 20;
+  static constexpr std::string_view kStagedLedger = "lost.ledger.tmp";  // the start of each temporary name
+  // The lost list in `folder` of the side folder `side`. Invalid for a link at either name, and for a pipe or another
+  // user's file: the open never waits for a writer.
+  static StateFd OpenLedger(int side, const std::string& folder) {
+    const StateFd at = OpenOwnedFolderAt(side, folder);
+    return at.Valid() ? StateOpenAt(at.Get(), kLedgerFile, O_RDONLY) : StateFd();
+  }
+  // A new file for the next lost list, at a name that nothing has: a link or a pipe there is never opened.
+  static StateFd StageLedger(int dir, std::string& name) {
+    constexpr int kTries = 100;
+    const std::string start = std::string(kStagedLedger) + "." + std::to_string(::getpid()) + ".";
+    StateFd file;
+    for (int serial = 0; serial < kTries; ++serial) {
+      name = start + std::to_string(serial);
+      file = StateOpenAt(dir, name, O_WRONLY | O_CREAT | O_EXCL);
+      if (file.Valid() || errno != EEXIST) break;
+    }
+    return file;
+  }
+  // The temporary files that a stopped engine left. Only the engine of this identity folder calls this (Enabled: it has
+  // the hold on the folder).
+  static void RemoveStagedLedgers(int dir) {
+    std::vector<std::string> names;
+    if (StateFolderNames(dir, names)) return;  // they stay for the next stop
+    struct stat info{};
+    for (const auto& name : names)
+      if (name.starts_with(kStagedLedger) && ::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISREG(info.st_mode) && info.st_uid == ::geteuid())
+        ::unlinkat(dir, name.c_str(), 0);
+  }
   static std::filesystem::path LedgerFolder(const std::filesystem::path& root) {
     std::error_code error;
     auto path = std::filesystem::weakly_canonical(root, error);

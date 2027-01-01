@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 pub const FULL_DIGEST_ENV: &str = "CRUCIBLE_IDENTITY_FULL_DIGEST";
 
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
 const NON_SAFETENSORS_PREFIX_BYTES: u64 = 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 4;
@@ -254,7 +254,7 @@ pub fn fallback_response_dict(service: &Service) -> Dict {
     build_response_dict(service, engine_load, Value::Dict(Dict::new()), Value::Null)
 }
 
-fn build_response_dict(service: &Service, load_seconds: Option<f64>, runtime_flags: Value, weights: Value) -> Dict {
+fn build_response_dict(service: &Service, load_seconds: Option<f64>, mut runtime_flags: Value, weights: Value) -> Dict {
     let mut model = dict! {
         "id" => service.opt.model.as_str(),
         "name" => if service.opt.model_name.is_empty() { Value::Null } else { Value::str(&service.opt.model_name) },
@@ -266,13 +266,30 @@ fn build_response_dict(service: &Service, load_seconds: Option<f64>, runtime_fla
         model.insert("layers".into(), Value::Int(ei.layers));
         model.insert("hidden".into(), Value::Int(ei.hidden));
         model.insert("context".into(), Value::Int(ei.context));
-        model.insert("streams".into(), Value::Int(ei.streams));
+        if ei.kv_pool_op {
+            // A saved launch plan can include an internal step width. It is not a session limit.
+            if let Value::Dict(flags) = &mut runtime_flags {
+                for flag in ["streams", "short_streams", "short_ctx", "slot_resume", "slot_checkpoints"] {
+                    flags.shift_remove(flag);
+                }
+            }
+        } else {
+            model.insert("streams".into(), Value::Int(ei.streams));
+        }
         model.insert("prefill_rows".into(), ei.prefill_rows.map(Value::Int).unwrap_or(Value::Null));
         model.insert("engine_id".into(), ei.engine_id.map(Value::Str).unwrap_or(Value::Null));
+        // Match batch-v1 ready while retaining the original field for existing clients.
+        model.insert("kv_pool".into(), Value::Bool(ei.kv_pool_op));
         model.insert("kv_pool_op".into(), Value::Bool(ei.kv_pool_op));
         model.insert("append_op".into(), Value::Bool(ei.append_op));
         model.insert("constraint_ready".into(), Value::Bool(ei.constraint_ready));
         model.insert("state_disk".into(), Value::Bool(ei.state_disk));
+        if let Some(lora) = ei.lora {
+            model.insert("lora_sha256".into(), Value::Str(hex_lower(&lora.sha256)));
+            model.insert("lora_rank".into(), Value::Int(lora.rank));
+            model.insert("lora_registered_modules".into(), Value::Int(lora.registered_modules));
+            model.insert("lora_active_modules".into(), Value::Int(lora.active_modules));
+        }
         if let Some(s) = ei.load_seconds {
             model.insert("engine_load_seconds".into(), Value::Float(round_ms(s)));
         }
@@ -322,7 +339,7 @@ pub fn default_cache_path() -> Option<PathBuf> {
 /// Tier 1 synchronous manifest digest of a checkpoint directory or single shard file.
 ///
 /// Follows symlinks via `File::open` and hashes only canonical relative names (never absolute paths or symlink
-/// targets). Reads metadata JSON (`<= 64 MiB`), safetensors 8-byte LE header length and JSON header (`<= 64 MiB`),
+/// targets). Reads metadata JSON (`<= 64 MiB`), safetensors 8-byte LE header length and JSON header (`<= 100 MiB`),
 /// and at most the first `1 MiB` of non-safetensors shards — zero safetensors weight payload bytes are read.
 pub fn compute_manifest_digest(checkpoint: &Path) -> Result<WeightsDigest, String> {
     let meta = fs::metadata(checkpoint).map_err(|e| format!("checkpoint stat failed: {e}"))?;
@@ -1089,5 +1106,33 @@ mod tests {
         assert!(state.worker.lock().unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safetensors_header_cap_accepts_65mib_and_rejects_over_100mib() {
+        let ok_dir = temp_dir("hdr-65mib");
+        let ok_len: u64 = 65 * 1024 * 1024;
+        let ok_path = ok_dir.join("model.safetensors");
+        let mut f = File::create(&ok_path).unwrap();
+        f.write_all(&ok_len.to_le_bytes()).unwrap();
+        f.set_len(8 + ok_len).unwrap();
+        drop(f);
+        let (got_len, hdr, _) = read_safetensors_header(&ok_path).expect("65 MiB safetensors header must succeed");
+        assert_eq!(got_len, ok_len);
+        assert_eq!(hdr.len() as u64, ok_len);
+        let manifest = compute_manifest_digest(&ok_dir).expect("manifest digest must accept 65 MiB header");
+        assert_eq!(manifest.shard_count, 1);
+        let _ = fs::remove_dir_all(&ok_dir);
+
+        let over_dir = temp_dir("hdr-over-100mib");
+        let over_len: u64 = (100 * 1024 * 1024) + 1;
+        let over_path = over_dir.join("model.safetensors");
+        let mut f2 = File::create(&over_path).unwrap();
+        f2.write_all(&over_len.to_le_bytes()).unwrap();
+        f2.set_len(8 + over_len).unwrap();
+        drop(f2);
+        assert!(read_safetensors_header(&over_path).is_err(), "> 100 MiB header must fail closed");
+        assert!(compute_manifest_digest(&over_dir).is_err(), "> 100 MiB header must fail manifest digest");
+        let _ = fs::remove_dir_all(&over_dir);
     }
 }

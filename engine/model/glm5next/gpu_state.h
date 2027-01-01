@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace crucible::glm5next {
@@ -259,7 +260,7 @@ struct Glm5NextUnifiedKvSlab {
     }
     if (hipMemset(ptr, 0, segment_alloc_bytes) != hipSuccess) {
       (void)hipGetLastError();
-      (void)hipFree(ptr);
+      HIP_OK_CLEANUP(hipFree(ptr));
       return false;
     }
     const SegmentOffsets o = ComputeSegmentOffsets(pages_per_segment);
@@ -267,7 +268,7 @@ struct Glm5NextUnifiedKvSlab {
     if (hipMemcpy(dev_tables, &host_tables, sizeof(Glm5NextKvSegTables), hipMemcpyHostToDevice) != hipSuccess) {
       (void)hipGetLastError();
       BindSlotPointers(seg_id, nullptr, o);
-      (void)hipFree(ptr);
+      HIP_OK_CLEANUP(hipFree(ptr));
       return false;
     }
     segment_bases[static_cast<size_t>(seg_id)] = ptr;
@@ -277,14 +278,14 @@ struct Glm5NextUnifiedKvSlab {
   // Synchronizes all device work before clearing segment slot pointers and calling hipFree.
   void FreeSegment(int seg_id) {
     if (seg_id < 0 || seg_id >= max_segments) return;
-    uint8_t* ptr = segment_bases[static_cast<size_t>(seg_id)];
-    if (!ptr) return;
+    if (!segment_bases[static_cast<size_t>(seg_id)]) return;
     HIP_OK(hipDeviceSynchronize());
     const SegmentOffsets o = ComputeSegmentOffsets(pages_per_segment);
     BindSlotPointers(seg_id, nullptr, o);
     HIP_OK(hipMemcpy(dev_tables, &host_tables, sizeof(Glm5NextKvSegTables), hipMemcpyHostToDevice));
-    HIP_OK(hipFree(ptr));
-    segment_bases[static_cast<size_t>(seg_id)] = nullptr;
+    if (uint8_t* ptr = std::exchange(segment_bases[static_cast<size_t>(seg_id)], nullptr)) {
+      HIP_OK_CLEANUP(hipFree(ptr));
+    }
   }
 
   uint16_t* HostResolveMlaKpoolBlockPtr(int mla_idx, int32_t gpu_pid, int blk_in_page) const noexcept {
@@ -314,24 +315,12 @@ struct Glm5NextUnifiedKvSlab {
   }
 
   void Release() noexcept {
-    for (uint8_t*& p : segment_bases) {
-      if (p) {
-        (void)hipFree(p);
-        p = nullptr;
-      }
+    for (uint8_t*& slot : segment_bases) {
+      if (uint8_t* p = std::exchange(slot, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     }
-    if (stage_page_dev) {
-      (void)hipFree(stage_page_dev);
-      stage_page_dev = nullptr;
-    }
-    if (overflow_base) {
-      (void)hipFree(overflow_base);
-      overflow_base = nullptr;
-    }
-    if (dev_tables) {
-      (void)hipFree(dev_tables);
-      dev_tables = nullptr;
-    }
+    if (uint8_t* p = std::exchange(stage_page_dev, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (uint8_t* p = std::exchange(overflow_base, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (Glm5NextKvSegTables* p = std::exchange(dev_tables, nullptr)) HIP_OK_CLEANUP(hipFree(p));
   }
 };
 
@@ -713,7 +702,7 @@ struct Glm5NextDeviceState {
 
   void Release() noexcept {
     if (base) {
-      (void)hipFree(base);
+      HIP_OK_CLEANUP(hipFree(base));
       base = nullptr;
     }
     total_bytes = 0;
@@ -739,7 +728,7 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     if (total_bytes > 0) HIP_OK(hipMalloc(&base, total_bytes));
   }
   ~Glm5NextKdaRollbackBuffer() {
-    if (base) (void)hipFree(base);
+    if (base) HIP_OK_CLEANUP(hipFree(base));
   }
   Glm5NextKdaRollbackBuffer(const Glm5NextKdaRollbackBuffer&) = delete;
   Glm5NextKdaRollbackBuffer& operator=(const Glm5NextKdaRollbackBuffer&) = delete;
@@ -1054,6 +1043,26 @@ struct Glm5NextDeviceWorkspace {
   static constexpr int kMaxDecodeGraphs = 16;
   DecodeGraphEntry decode_graphs[kMaxDecodeGraphs]{};
   int decode_graph_next = 0;
+
+  struct BatchedDecodeGraphKey {
+    int B = 0;
+    const void* dw_ptr = nullptr;
+    const void* abl_ptr = nullptr;
+    uint64_t state_uids[8]{};
+    uint16_t sparse_row_mask = 0;
+    uint16_t sampled_row_mask = 0;
+    uint32_t flags = 0;  // bit0=splitk, bit1=exact, bits[2..9]=warm, bits[10..14]=head_hint
+    Glm5NextMoeRoute route;
+    bool operator==(const BatchedDecodeGraphKey&) const = default;
+  };
+  struct BatchedDecodeGraphEntry {
+    BatchedDecodeGraphKey key{};
+    hipGraphExec_t exec = nullptr;
+  };
+  static constexpr int kMaxBatchedDecodeGraphs = 16;
+  BatchedDecodeGraphEntry batched_decode_graphs[kMaxBatchedDecodeGraphs]{};
+  int batched_decode_graph_next = 0;
+
   hipStream_t graph_stream = nullptr;
   crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait;
 
@@ -1065,11 +1074,32 @@ struct Glm5NextDeviceWorkspace {
   void ClearDecodeGraphs() noexcept {
     for (int i = 0; i < kMaxDecodeGraphs; ++i) {
       if (decode_graphs[i].exec) {
-        (void)hipGraphExecDestroy(decode_graphs[i].exec);
+        HIP_OK_CLEANUP(hipGraphExecDestroy(decode_graphs[i].exec));
         decode_graphs[i] = DecodeGraphEntry{};
       }
     }
     decode_graph_next = 0;
+    for (int i = 0; i < kMaxBatchedDecodeGraphs; ++i) {
+      if (batched_decode_graphs[i].exec) {
+        HIP_OK_CLEANUP(hipGraphExecDestroy(batched_decode_graphs[i].exec));
+        batched_decode_graphs[i] = BatchedDecodeGraphEntry{};
+      }
+    }
+    batched_decode_graph_next = 0;
+  }
+
+  hipGraphExec_t FindBatchedDecodeGraph(const BatchedDecodeGraphKey& key) const noexcept {
+    for (int i = 0; i < kMaxBatchedDecodeGraphs; ++i) {
+      if (batched_decode_graphs[i].exec && batched_decode_graphs[i].key == key) return batched_decode_graphs[i].exec;
+    }
+    return nullptr;
+  }
+
+  void StoreBatchedDecodeGraph(const BatchedDecodeGraphKey& key, hipGraphExec_t exec) noexcept {
+    const int idx = batched_decode_graph_next;
+    batched_decode_graph_next = (batched_decode_graph_next + 1) % kMaxBatchedDecodeGraphs;
+    if (batched_decode_graphs[idx].exec) HIP_OK_CLEANUP(hipGraphExecDestroy(batched_decode_graphs[idx].exec));
+    batched_decode_graphs[idx] = BatchedDecodeGraphEntry{key, exec};
   }
 
   hipGraphExec_t FindDecodeGraph(uint64_t uid, const void* dw_p, const void* snap_p, int T,
@@ -1088,7 +1118,7 @@ struct Glm5NextDeviceWorkspace {
                         hipGraphExec_t exec, const void* abl_p = nullptr) noexcept {
     const int idx = decode_graph_next;
     decode_graph_next = (decode_graph_next + 1) % kMaxDecodeGraphs;
-    if (decode_graphs[idx].exec) (void)hipGraphExecDestroy(decode_graphs[idx].exec);
+    if (decode_graphs[idx].exec) HIP_OK_CLEANUP(hipGraphExecDestroy(decode_graphs[idx].exec));
     decode_graphs[idx] = DecodeGraphEntry{uid, dw_p, snap_p, abl_p, T, last_row_only, exec, moe_route};
   }
 
@@ -1216,11 +1246,11 @@ struct Glm5NextDeviceWorkspace {
   void Release() noexcept {
     ClearDecodeGraphs();
     if (graph_stream) {
-      (void)hipStreamDestroy(graph_stream);
+      HIP_OK_CLEANUP(hipStreamDestroy(graph_stream));
       graph_stream = nullptr;
     }
     if (base) {
-      (void)hipFree(base);
+      HIP_OK_CLEANUP(hipFree(base));
       base = nullptr;
     }
     streams_f32_full = true;

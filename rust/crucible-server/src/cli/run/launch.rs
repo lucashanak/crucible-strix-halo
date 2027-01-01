@@ -5,7 +5,7 @@ use crate::cli::defaults::{Field, PyDefaults};
 use crate::cli::ip::Ip;
 use crate::cli::memory_fit;
 use crate::cli::sd_notify::{Notifier, Watchdog, WatchdogOptions};
-use crate::cli::startup::{Call, Class, Flow, Startup, A, R};
+use crate::cli::startup::{Call, Class, Flow, Raised, Startup, A, R};
 use crucible_chat::Value;
 use std::sync::Arc;
 
@@ -26,11 +26,12 @@ impl Plan {
             self.engine_options.iter().any(|arg| arg == flag || arg.starts_with(&prefix))
         };
         let env_bool = |name: &str| env(name).is_some_and(|v| v.trim() == "1");
+        let exact = env_bool("CRUCIBLE_EXACT");
         let env_present = |name: &str| env(name).is_some_and(|v| !v.trim().is_empty());
         let env_i64 = |name: &str| {
             env(name).and_then(|v| v.trim().parse::<i64>().ok()).map(Value::Int).unwrap_or(Value::Null)
         };
-        let kv_dtype = env("CRUCIBLE_KV_CACHE_DTYPE")
+        let kv_dtype = env("CRUCIBLE_QSA_KV_QUANT")
             .map(|v| v.trim().to_string())
             .filter(|v| {
                 !v.is_empty()
@@ -39,12 +40,9 @@ impl Plan {
             })
             .map(Value::Str)
             .unwrap_or(Value::Null);
-        Value::Dict(crate::dict! {
+        let mut flags = crate::dict! {
             "serial" => self.serial,
             "ctx" => self.ctx,
-            "streams" => self.streams,
-            "short_streams" => self.short_streams,
-            "short_ctx" => self.short_ctx,
             "conversation_cache_mib" => self.conversation_cache_mib,
             "session_replay" => self.session_replay != 0,
             "paged_kv_pool" => self.paged_kv_pool,
@@ -54,8 +52,6 @@ impl Plan {
             "packed_op" => self.packed_op.as_str(),
             "prefill_interleave" => self.prefill_interleave,
             "interleave_min_rows" => self.interleave_min_rows,
-            "slot_resume" => opt_i64(self.slot_resume),
-            "slot_checkpoints" => opt_i64(self.slot_checkpoints),
             "fit" => self.fit.as_str(),
             "default_thinking" => self.default_thinking,
             "thinking_answer_room" => opt_i64(self.room),
@@ -79,10 +75,12 @@ impl Plan {
             "vision_enabled" => vision_enabled,
             "capture_enabled" => capture_enabled,
             "api_key_required" => api_key_required,
+            "system_prompt_enabled" => self.system_prompt.is_some(),
             "dflash_enabled" => has_opt("--dflash"),
             "dflash_tree" => has_opt("--dflash-tree"),
+            "dflash_adaptive" => has_opt("--dflash-adaptive") && !exact,
             "lora_enabled" => has_opt("--lora"),
-            "crucible_exact" => env_bool("CRUCIBLE_EXACT"),
+            "crucible_exact" => exact,
             "crucible_moe_top_k" => env_i64("CRUCIBLE_MOE_TOP_K"),
             "crucible_moe_alpha_norm" => env_bool("CRUCIBLE_MOE_ALPHA_NORM"),
             "crucible_kv_cache_dtype" => kv_dtype,
@@ -90,7 +88,17 @@ impl Plan {
             "crucible_ablate_enabled" => env_present("CRUCIBLE_ABLATE"),
             "crucible_nemo_trunk_enabled" => env_present("CRUCIBLE_NEMO_TRUNK"),
             "crucible_pd_config_enabled" => env_present("CRUCIBLE_PD_CONFIG"),
-        })
+        };
+        if !self.paged_kv_pool {
+            flags.extend(crate::dict! {
+                "streams" => self.streams,
+                "short_streams" => self.short_streams,
+                "short_ctx" => self.short_ctx,
+                "slot_resume" => opt_i64(self.slot_resume),
+                "slot_checkpoints" => opt_i64(self.slot_checkpoints),
+            });
+        }
+        Value::Dict(flags)
     }
 }
 
@@ -213,11 +221,14 @@ fn log_startup_banner<S: Startup>(
     let fit = m.s.backend_fit(backend)?;
     if let Some(f) = &fit {
         let holders = m.s.memory_holders_now(backend)?;
-        let line = memory_fit::fit_line(f, holders.as_deref());
+        let line = memory_fit::fit_line_for(f, holders.as_deref(), p.paged_kv_pool);
         m.say(&line);
     }
     let (sessions, context) = m.s.session_facts(backend)?;
-    if let Some(line) = memory_fit::sessions_line(sessions, context, fit.as_ref()) {
+    if p.paged_kv_pool {
+        let limit = context.or_else(|| fit.as_ref().map(|f| f.context)).unwrap_or(p.ctx);
+        m.say(&format!("Shared KV pool. Maximum context: {} tokens per request.", memory_fit::commas(limit)));
+    } else if let Some(line) = memory_fit::sessions_line(sessions, context, fit.as_ref()) {
         m.say(&line);
     }
     // The switch changes prompt IDs, so the startup line records it with the address.
@@ -232,6 +243,9 @@ fn log_startup_banner<S: Startup>(
     }
     if p.lenient_fields {
         m.say("Lenient request fields: on (an allow-list of fields is ignored; see docs/OPENAI_CLIENTS.md).");
+    }
+    if p.system_prompt.is_some() {
+        m.say("System prompt file: on (prepended to the first system message of every chat request).");
     }
     if api_gate_present {
         m.say(&format!(
@@ -299,11 +313,21 @@ pub(super) fn serve<S: Startup>(
     held: &mut Held<S::Obj>,
 ) -> R<()> {
     let load_start = std::time::Instant::now();
+    if !p.systemd {
+        if let Some(banner) = crate::cli::banner::render_for_env(
+            m.s.stderr_is_tty(),
+            |k| m.s.env_os(k),
+            m.s.stderr_columns(),
+        ) {
+            m.s.write(crate::cli::startup::Stream::Stderr, &banner);
+        }
+    }
     let tokenizer = m.s.tokenizer(
         Call::new(vec![A::Path(p.checkpoint.clone())])
             .kw("content_special_tokens", A::str(&p.content_special_tokens))
             .kw("conversation_cache_mib", A::int(p.conversation_cache_mib))
-            .kw("paged_kv_pool", A::bool(p.paged_kv_pool)),
+            .kw("paged_kv_pool", A::bool(p.paged_kv_pool))
+            .kw("system_prompt", p.system_prompt.as_deref().map(A::str).unwrap_or_else(A::none)),
     )?;
     let backend = start_backend(m.s, p, held)?;
     if matches!(defaults.get("output_sampling_preset"), Field::Str(ref preset) if preset != "none")
@@ -330,7 +354,12 @@ pub(super) fn serve<S: Startup>(
     if p.systemd {
         notifier.send("READY=1\nSTATUS=ready");
     }
-    watchdog.start();
+    if let Err(err) = watchdog.start() {
+        if p.systemd {
+            notifier.send("STOPPING=1");
+        }
+        return Err(Raised::native("OSError", format!("cannot start watchdog thread: {err}")));
+    }
     m.s.serve_forever(&server)?;
     if watchdog.fatal_exit() {
         held.exit_code = EXIT_ENGINE_STOPPED;

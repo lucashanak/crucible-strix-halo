@@ -471,6 +471,87 @@ fn stream_parser_handles_token_id_eos_and_malformed_tool_json() {
 }
 
 #[test]
+fn stream_parser_with_ignore_eos_continues_past_eos_tokens_and_literal_markers() {
+    const EOS: Option<u32> = Some(EOS_TOKEN_ID);
+    for (id, end) in [(EOS, ""), (EOS, EOS_TOKEN), (None, EOS_TOKEN)] {
+        let mut normal = Inkling2StreamParser::new();
+        assert_eq!(normal.feed("<|message_model|><|content_text|>hi").content, "hi");
+        let _ = normal.feed_token(id, end);
+        assert!(normal.stopped(), "{id:?} {end:?}");
+        assert!(normal.feed(" dropped").content.is_empty(), "{id:?} {end:?}");
+    }
+
+    let lossy = format!("\u{FFFD}{EOS_TOKEN}");
+    let pieces = [
+        // An end token shows no text. The same text from another token is part of the output.
+        (EOS, ""),
+        (EOS, EOS_TOKEN),
+        (None, MESSAGE_MODEL),
+        (EOS, EOS_TOKEN),
+        (None, CONTENT_THINKING),
+        (None, "plan"),
+        (EOS, EOS_TOKEN),
+        (None, " more "),
+        (EOS, lossy.as_str()),
+        (None, EOS_TOKEN),
+        (None, END_MESSAGE),
+        (None, EOS_TOKEN),
+        (None, MESSAGE_MODEL),
+        (None, EOS_TOKEN),
+        (None, MESSAGE_MODEL),
+        (None, CONTENT_TEXT),
+        (None, "Hello"),
+        (EOS, ""),
+        (None, EOS_TOKEN),
+        (None, " world"),
+        (None, END_MESSAGE),
+        (None, MESSAGE_MODEL),
+        (None, CONTENT_INVOKE_TOOL_JSON),
+        (None, r#"{"name":"read","args":{"path":"a"#),
+        (EOS, EOS_TOKEN),
+        (EOS, ""),
+        (None, EOS_TOKEN),
+        (None, r#".txt"}}"#),
+        (None, END_MESSAGE),
+        (None, MESSAGE_MODEL),
+        (None, CONTENT_TEXT),
+        (None, "done"),
+    ];
+    for by_char in [false, true] {
+        let mut parser = Inkling2StreamParser::new().with_ignore_eos(true);
+        let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
+        let mut feed = |id: Option<u32>, text: &str| {
+            let delta = parser.feed_token(id, text);
+            reasoning.push_str(&delta.reasoning_content);
+            content.push_str(&delta.content);
+            calls.extend(delta.tool_calls);
+        };
+        for (id, text) in pieces {
+            if by_char && id.is_none() {
+                text.split_inclusive(|_: char| true).for_each(|c| feed(id, c));
+            } else {
+                feed(id, text);
+            }
+        }
+        assert!(!parser.stopped(), "by_char {by_char}");
+        let done = parser.finish("length");
+        assert_eq!(done.finish_reason, "length");
+        assert!(done.malformed.is_empty(), "{:?}", done.malformed);
+        assert_eq!(reasoning + &done.tail_reasoning_content, format!("plan more \u{FFFD}{EOS_TOKEN}"));
+        let expected = format!("{EOS_TOKEN}{MESSAGE_MODEL}{EOS_TOKEN}Hello{EOS_TOKEN} worlddone");
+        assert_eq!(content + &done.tail_content, expected, "by_char {by_char}");
+        assert_eq!((calls.len(), done.tool_calls.len()), (1, 1));
+        let arguments = done.tool_calls[0].get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str);
+        assert_eq!(arguments, Some(format!(r#"{{"path":"a{EOS_TOKEN}.txt"}}"#).as_str()));
+    }
+
+    // Marker text as the last text of a reply goes out at once: a token limit would drop a held partial tag.
+    let mut last = Inkling2StreamParser::new().with_ignore_eos(true);
+    assert_eq!(last.feed(&format!("{CONTENT_TEXT}hi{END_MESSAGE}{EOS_TOKEN}")).content, format!("hi{EOS_TOKEN}"));
+    assert_eq!(last.finish("length").content, format!("hi{EOS_TOKEN}"));
+}
+
+#[test]
 fn tool_choice_none_and_required_work_with_inkling2_template() {
     let t = inkling2_template();
     let tools = json_list(r#"[{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]"#);
@@ -685,7 +766,7 @@ fn length_discards_every_partial_header_between_inkling_calls() {
             parser.feed(&header[split..end]);
             let result = parser.finish("length");
             assert_eq!(result.content, "ok", "cut {end} split {split}");
-            assert!(result.tail_content.is_empty());
+            assert!(result.tail_content.is_empty(), "cut {end} split {split}");
             assert_eq!(result.finish_reason, "length");
             assert_eq!(parser.finish("stop").finish_reason, "length");
         }
@@ -790,7 +871,11 @@ fn normalize_ids(text: &str) -> String {
 }
 
 fn run_stream(pieces: &[String]) -> StreamRun {
-    let mut parser = Inkling2StreamParser::new();
+    run_stream_with(pieces, false)
+}
+
+fn run_stream_with(pieces: &[String], ignore_eos: bool) -> StreamRun {
+    let mut parser = Inkling2StreamParser::new().with_ignore_eos(ignore_eos);
     let mut streamed_reasoning = String::new();
     let mut streamed_content = String::new();
     let mut streamed_deltas: Vec<Value> = Vec::new();
@@ -880,10 +965,143 @@ proptest! {
     fn inkling2_stream_parser_is_chunk_split_invariant(
         text in stream_text(),
         cuts in prop::collection::vec(0.0f64..1.0, 0..16),
+        ignore_eos in any::<bool>(),
     ) {
         let pieces = split_chars(&text, &cuts);
-        let one = run_stream(std::slice::from_ref(&text));
-        let many = run_stream(&pieces);
-        prop_assert_eq!(one, many);
+        let one = run_stream_with(std::slice::from_ref(&text), ignore_eos);
+        let many = run_stream_with(&pieces, ignore_eos);
+        prop_assert_eq!(&one, &many);
+        if ignore_eos {
+            // The end marker is then text like any other unknown tag.
+            let plain = |text: &str| text.replace(EOS_TOKEN, "<|other|>");
+            let other = run_stream(&[plain(&text)]);
+            prop_assert!(!one.stopped);
+            prop_assert_eq!(plain(&one.final_reasoning), other.final_reasoning);
+            prop_assert_eq!(plain(&one.final_content), other.final_content);
+            prop_assert_eq!(plain(&one.final_tool_calls), other.final_tool_calls);
+            prop_assert_eq!(one.malformed.len(), other.malformed.len());
+            prop_assert_eq!(one.finish_reason, other.finish_reason);
+        }
     }
+}
+
+#[test]
+fn length_flushes_ordinary_prose_between_headers_and_holds_partial_tags() {
+    let prose = "ordinary prose after the model header";
+    let text = format!("{MESSAGE_MODEL}{prose}");
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    for split in bounds {
+        let mut parser = Inkling2StreamParser::new();
+        let first = parser.feed(&text[..split]);
+        let second = parser.feed(&text[split..]);
+        let mut streamed = String::new();
+        streamed.push_str(&first.content);
+        streamed.push_str(&second.content);
+        let done = parser.finish("length");
+        assert_eq!(done.content, prose, "split {split}");
+        assert_eq!(done.finish_reason, "length", "split {split}");
+        streamed.push_str(&done.tail_content);
+        assert_eq!(streamed, prose, "split {split}");
+    }
+    for tag in [
+        "<",
+        "<|",
+        "<|content_",
+        "<|content_invoke_tool_jso",
+        "<|content_thinking",
+        "<|content_tool_err",
+        "<|content_model_end_sam",
+        "<|end_mess",
+        "<|message_mod",
+    ] {
+        let text = format!("{MESSAGE_MODEL}plain words{tag}");
+        let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        for split in bounds {
+            let mut parser = Inkling2StreamParser::new();
+            let first = parser.feed(&text[..split]);
+            let second = parser.feed(&text[split..]);
+            let mut streamed = String::new();
+            streamed.push_str(&first.content);
+            streamed.push_str(&second.content);
+            let done = parser.finish("length");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(done.content, "plain words", "tag {tag} split {split}");
+            assert_eq!(streamed, "plain words", "tag {tag} split {split}");
+            assert!(!done.content.contains("<|"), "leaked a partial tag: {}", done.content);
+        }
+    }
+    for tag in ["<", "<|", "<|content_", "<|message_mod", "<|end_mess"] {
+        let mut parser = Inkling2StreamParser::new();
+        let _ = parser.feed(&format!("<|content_text|>ok<|end_message|>{tag}"));
+        let done = parser.finish("length");
+        assert_eq!(done.content, "ok", "tag {tag}");
+    }
+    let mut marker = Inkling2StreamParser::new();
+    let _ = marker.feed(MESSAGE_MODEL);
+    let done = marker.finish("length");
+    assert!(done.content.is_empty());
+    assert!(done.tail_content.is_empty());
+
+    let prose = "plain words é😀";
+    for suffix in ["", "<", "<|content_", "<|end_mess", "<|content_model_end_sam"] {
+        let text = format!("{MESSAGE_MODEL}{prose}{suffix}");
+        for width in [1usize, 2, 3, 5, 11] {
+            let mut parser = Inkling2StreamParser::new();
+            let chars: Vec<char> = text.chars().collect();
+            let mut streamed = String::new();
+            for chunk in chars.chunks(width) {
+                let piece: String = chunk.iter().collect();
+                streamed.push_str(&parser.feed(&piece).content);
+            }
+            let done = parser.finish("length");
+            assert_eq!(done.content, prose, "suffix {suffix:?} width {width}");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(streamed, prose, "suffix {suffix:?} width {width}");
+            let again = parser.finish("length");
+            assert_eq!(again.content, prose);
+            assert!(again.tail_content.is_empty());
+        }
+    }
+}
+
+#[test]
+fn message_model_ordinary_lt_prose_strips_marker_while_fake_header_keeps_parity() {
+    // Ordinary prose with `<` after `<|message_model|>` strips the marker across all chunk splits.
+    for (input, expected) in [
+        (format!("{CONTENT_TEXT}ok{END_MESSAGE}{MESSAGE_MODEL}x < y and z"), "okx < y and z"),
+        (format!("{CONTENT_TEXT}ok{END_MESSAGE}{MESSAGE_MODEL}x < y <|content_th"), "okx < y "),
+    ] {
+        let bounds: Vec<usize> = input.char_indices().map(|(i, _)| i).chain([input.len()]).collect();
+        for split in bounds {
+            let mut parser = Inkling2StreamParser::new();
+            let mut streamed = parser.feed(&input[..split]).content;
+            streamed.push_str(&parser.feed(&input[split..]).content);
+            let done = parser.finish("length");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(done.content, expected, "input={input:?} split={split}");
+            assert_eq!(streamed, expected, "input={input:?} split={split}");
+            assert!(!done.content.contains(MESSAGE_MODEL), "leaked marker: {:?}", done.content);
+        }
+        for width in [1usize, 2, 3, 5, 13] {
+            let mut parser = Inkling2StreamParser::new();
+            let chars: Vec<char> = input.chars().collect();
+            let mut streamed = String::new();
+            for chunk in chars.chunks(width) {
+                let piece: String = chunk.iter().collect();
+                streamed.push_str(&parser.feed(&piece).content);
+            }
+            let done = parser.finish("length");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(done.content, expected, "input={input:?} width={width}");
+            assert_eq!(streamed, expected, "input={input:?} width={width}");
+        }
+    }
+
+    // Malformed header name followed by `<not_a_tag>` preserves raw fallback and chunk-split parity.
+    let fake = "<|message_model|>fake_hdr<not_a_tag><|content_text|>after<|end_message|>";
+    let one = run_stream(&[fake.to_string()]);
+    let chars: Vec<String> = fake.chars().map(|c| c.to_string()).collect();
+    let many = run_stream(&chars);
+    assert_eq!(one, many);
+    assert_eq!(one.final_content, "<|message_model|>fake_hdr<not_a_tag>after");
 }

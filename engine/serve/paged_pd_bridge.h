@@ -42,8 +42,6 @@ class PagedPdBridgeT {
     crucible::SnapshotChunkPool::Instance().StopReserve();
     receiver_.reset();
     base_cache_.Clear();
-    if (stk_) HIP_OK_CLEANUP(hipFree(stk_));
-    if (carry_) HIP_OK_CLEANUP(hipFree(carry_));
   }
   PagedPdBridgeT(const PagedPdBridgeT&) = delete;
   PagedPdBridgeT& operator=(const PagedPdBridgeT&) = delete;
@@ -53,11 +51,16 @@ class PagedPdBridgeT {
 
   crucible::BatchCacheHooks Hooks() {
     crucible::BatchCacheHooks hooks;
+    auto load_pd_cfg = [&] {
+      auto cfg = crucible::pd::LoadConfig(pd_);
+      if constexpr (requires { engine_.PeftLoraSha256(); }) cfg.lora_sha256 = engine_.PeftLoraSha256();
+      return cfg;
+    };
     if (pd_.role == "recv") {
       // Receiver's background thread reads only base_cache_ (immutable ConversationSnapshots
       // recorded on the engine loop after RestorePaged) and never touches KvPagePool or HIP.
       receiver_ = std::make_unique<crucible::pd::Receiver>(
-          crucible::pd::LoadConfig(pd_), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows,
+          load_pd_cfg(), engine_.ActiveSequence(), rows_, pd_reserve_.bytes, pd_reserve_.rows,
           [this](std::span<const int> ids, const crucible::StateTenant& tenant) {
             return base_cache_.FindLongestPrefix(ids, tenant, crucible::kStateBlockRows);
           });
@@ -73,7 +76,7 @@ class PagedPdBridgeT {
       };
       hooks.pd_cancel = [this](const std::string& ticket) { receiver_->Cancel(ticket); };
     } else if (pd_.role == "send") {
-      sender_ = crucible::pd::LoadConfig(pd_);
+      sender_ = load_pd_cfg();
     }
     hooks.pd_claim = [this](const crucible::ServeRequest& r) -> crucible::BatchCacheHooks::PdRestore {
       if (receiver_ && r.pd_ticket.empty()) return {};
@@ -110,7 +113,7 @@ class PagedPdBridgeT {
         crucible::ConversationResume resume;
         resume.length = r.ids.size();
         resume.prompt_only = true;
-        float* carry = carry_;
+        float* carry = carry_.get();
         if (r.spec) {
           const auto paired = mtp_->Paired(id, slot, resume.length);
           resume.have_carry = true;
@@ -118,7 +121,7 @@ class PagedPdBridgeT {
           carry = mtp_->Carry(slot);
         }
         const double start = crucible::GenerationNow();
-        const auto snapshot = ConversationStateIO::SavePaged(engine_, seq, kv_pool_, slot, resume, stk_, carry);
+        const auto snapshot = ConversationStateIO::SavePaged(engine_, seq, kv_pool_, slot, resume, stk_.get(), carry);
         const double saved = crucible::GenerationNow();
         std::fprintf(stderr, "pd_export rows=%zu save_ms=%.3f\n", r.ids.size(), (saved - start) * 1000);
         return [cfg = *sender_, r, snapshot, head = ConversationStateIO::HeadBytes(seq), rows = rows_,
@@ -148,7 +151,7 @@ class PagedPdBridgeT {
       mtp_->Restored(slot, held);
     } else {
       ConversationStateIO::RestorePaged(engine_, engine_.ActiveSequence(), kv_pool_, slot, *item->snapshot,
-                                        stk_, carry_);
+                                        stk_.get(), carry_.get());
     }
     base_cache_.Insert(r.tenant, item->snapshot);
     std::fprintf(stderr, "PD restore rows=%zu ms=%.6f\n", r.ids.size(),
@@ -162,8 +165,11 @@ class PagedPdBridgeT {
   crucible::pd::Reserve pd_reserve_;
   int rows_ = 0;
   BatchMtpSlots* mtp_ = nullptr;
-  float* stk_ = nullptr;
-  float* carry_ = nullptr;
+  struct FreeDevice {
+    void operator()(float* buffer) const noexcept { HIP_OK_CLEANUP(hipFree(buffer)); }
+  };
+  std::unique_ptr<float, FreeDevice> stk_;
+  std::unique_ptr<float, FreeDevice> carry_;
   crucible::pd::BaseCache base_cache_;
   std::unique_ptr<crucible::pd::Receiver> receiver_;
   std::optional<crucible::pd::Config> sender_;

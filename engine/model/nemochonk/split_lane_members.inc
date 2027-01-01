@@ -4,7 +4,7 @@
   // RunPromptLanes the first entry stands for the whole launch: every field but `hop` has its default.
   struct PromptLane {
     int base = 0, rows = 0, index = 0;
-    int launch_pos = -1;      // of a launch in lanes: the attention chooses its path with it
+    int launch_end = 0;       // context of a launch in lanes: the attention chooses its path with it
     bool ends_prompt = true;  // see LaneEndsPrompt
     bool shortcut_panel = false;
     kernels::native_wide::BufFormat update_fmt = kernels::native_wide::BufFormat::kFp32;

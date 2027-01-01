@@ -1,7 +1,7 @@
 //! Family detection, checkpoint config inspection, and family-gated CLI flag validation for `cli::run`.
 use super::{Early, Family, Main};
 use crate::cli::argparse::Arg;
-use crate::cli::family::{detect_family, format_family_list, FamilyId, StartupSetup};
+use crate::cli::family::{detect_family, format_family_list, FamilyId, StartupSetup, UmaSizing};
 use crate::cli::formats;
 use crate::cli::options::{normalize_path, Args};
 use crate::cli::startup::{Flow, Startup};
@@ -10,12 +10,27 @@ use std::path::{Path, PathBuf};
 /// Validate shared family-gated CLI flags against [`crate::cli::family::FAMILY_CAPABILITIES`].
 pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Result<(), String> {
     let caps = family.caps();
-    if family.startup_policy().setup != StartupSetup::Dfly {
-        for key in ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"] {
+    let setup = family.startup_policy().setup;
+    // NemoChonk takes both sidecars for Flash only. Its layout check knows the checkpoint.
+    if setup != StartupSetup::CheckedLayout {
+        if args.str("vision_tower").is_some() {
+            return Err("--vision-tower requires a NemoChonk Flash checkpoint".into());
+        }
+        if args.str("mtp").is_some() && setup != StartupSetup::Dfly {
+            return Err("--mtp requires a Hy4.1-flash or NemoChonk Flash checkpoint".into());
+        }
+    }
+    if setup != StartupSetup::Dfly {
+        for key in ["engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"] {
             if !args.get(key).is_none() {
                 return Err(format!("--{} requires a Hy4.1-flash checkpoint", key.replace('_', "-")));
             }
         }
+    }
+    if args.flag("dflash_adaptive")
+        && (!family.supports_dflash_adaptive() || args.str("dflash").is_none() || args.flag("dflash_tree"))
+    {
+        return Err("--dflash-adaptive requires Muse-Glimmer with --dflash and without --dflash-tree".into());
     }
     if args.get("dflash").str().is_some() {
         if !caps.supports_dflash {
@@ -71,45 +86,131 @@ fn check_trunk<S: Startup>(m: &mut Main<S>, raw: &str, is_nemo: bool) -> Result<
     Ok(normalize_path(&dir.to_string_lossy()))
 }
 
+/// Validate `--draft-overlay` and `--draft-overlay-sha256` against family support, exact mode,
+/// MTP window, DSpark config, symlink refusal, and digest format.
+pub(in crate::cli) fn validate_draft_overlay_preflight(
+    family: FamilyId,
+    ckpt: &Path,
+    overlay_path: Option<&Path>,
+    overlay_raw_valid: bool,
+    sha_raw: Option<&str>,
+    mtp_window: Option<i64>,
+    exact: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let caps = family.caps();
+    let is_dsv41 = family.uma_policy().sizing == UmaSizing::DeepseekV41;
+    let overlay = if let Some(path) = overlay_path {
+        if !caps.supports_draft_overlay {
+            let supported = format_family_list(|c| c.supports_draft_overlay);
+            return Err(format!("--draft-overlay is only supported for {supported} checkpoints"));
+        }
+        if exact && !is_dsv41 {
+            return Err("--draft-overlay is disabled in exact mode (CRUCIBLE_EXACT=1)".into());
+        }
+        if is_dsv41 {
+            let cfg = formats::deepseekv41_config(ckpt)?;
+            if cfg.num_nextn_predict_layers <= 0 {
+                return Err(
+                    "--draft-overlay requires a DeepSeek-V4.1 checkpoint with num_nextn_predict_layers > 0".into(),
+                );
+            }
+        }
+        if mtp_window == Some(0) {
+            return Err("--draft-overlay cannot be combined with --mtp-window 0".into());
+        }
+        if !overlay_raw_valid {
+            return Err("--draft-overlay must be a valid file path".into());
+        }
+        if is_dsv41 && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!("--draft-overlay must be a regular file, not a symbolic link: {}", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("--draft-overlay must be an existing file: {}", path.display()));
+        }
+        Some(normalize_path(&path.to_string_lossy()))
+    } else {
+        None
+    };
+    let sha = if let Some(raw) = sha_raw {
+        if !caps.supports_draft_overlay {
+            let supported = format_family_list(|c| c.supports_draft_overlay);
+            return Err(format!("--draft-overlay-sha256 is only supported for {supported} checkpoints"));
+        }
+        if overlay.is_none() {
+            return Err("--draft-overlay-sha256 requires --draft-overlay PATH".into());
+        }
+        if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("--draft-overlay-sha256 must be 64 hexadecimal characters".into());
+        }
+        Some(raw.to_ascii_lowercase())
+    } else {
+        None
+    };
+    Ok((overlay, sha))
+}
+
 fn validate_nemo_overlay_and_trunk<S: Startup>(
     m: &mut Main<S>,
     args: &mut Args,
-    is_nemo: bool,
+    family_id: FamilyId,
+    ckpt: &Path,
 ) -> Result<(), Early> {
-    if let Some(overlay_raw) = args.str("draft_overlay") {
-        if !is_nemo {
-            return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
+    let caps = family_id.caps();
+    let (overlay_fs, overlay_valid) = match args.str("draft_overlay") {
+        Some(overlay_raw) if caps.supports_draft_overlay => {
+            let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
+            let valid = !overlay.is_empty() && overlay.len() <= 4096 && !overlay.chars().any(char::is_control);
+            (Some(m.fs(&overlay)), valid)
         }
-        let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
-        if overlay.is_empty() || overlay.len() > 4096 || overlay.chars().any(char::is_control) {
-            return Err(m.error("--draft-overlay must be a valid file path"));
-        }
-        let overlay_fs = m.fs(&overlay);
-        if !overlay_fs.is_file() {
-            return Err(m.error(&format!("--draft-overlay must be an existing file: {}", overlay_fs.display())));
-        }
-        args.set("draft_overlay", Arg::Str(normalize_path(&overlay_fs.to_string_lossy())));
+        Some(overlay_raw) => (Some(PathBuf::from(overlay_raw)), true),
+        None => (None, true),
+    };
+    let exact = m.s.env("CRUCIBLE_EXACT").as_deref().map(str::trim) == Some("1");
+    let (overlay_norm, sha_norm) = validate_draft_overlay_preflight(
+        family_id,
+        ckpt,
+        overlay_fs.as_deref(),
+        overlay_valid,
+        args.str("draft_overlay_sha256").as_deref(),
+        args.int("mtp_window"),
+        exact,
+    )
+    .map_err(|msg| m.error(&msg))?;
+    if let Some(norm) = overlay_norm {
+        args.set("draft_overlay", Arg::Str(norm));
     }
-    if let Some(sha_raw) = args.str("draft_overlay_sha256") {
-        if !is_nemo {
-            return Err(m.error("--draft-overlay-sha256 is only supported for NemoChonk checkpoints"));
-        }
-        if args.str("draft_overlay").is_none() {
-            return Err(m.error("--draft-overlay-sha256 requires --draft-overlay PATH"));
-        }
-        if sha_raw.len() != 64 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
-        }
-        args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
+    if let Some(norm) = sha_norm {
+        args.set("draft_overlay_sha256", Arg::Str(norm));
     }
     if let Some(raw) = args.str("trunk") {
-        let trunk = check_trunk(m, &raw, is_nemo)?;
+        let trunk = check_trunk(m, &raw, family_id.startup_policy().accepts_trunk_options)?;
         args.set("trunk", Arg::Str(trunk));
     }
     Ok(())
 }
 
-fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckpt: &Path) -> Result<(), Early> {
+/// Store the absolute path of the sidecar option KEY in ARGS, and return it.
+fn resolve_sidecar<S: Startup>(m: &mut Main<S>, args: &mut Args, key: &str) -> Result<Option<String>, Early> {
+    let Some(raw) = args.str(key) else { return Ok(None) };
+    let flag = format!("--{}", key.replace('_', "-"));
+    if raw.is_empty() || raw.starts_with("--") || raw.chars().any(char::is_control) {
+        return Err(m.error(&format!("{flag} requires a valid path")));
+    }
+    let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
+    let path = normalize_path(&m.fs(&expanded).to_string_lossy());
+    if path.len() > 4096 {
+        return Err(m.error(&format!("{flag} path exceeds 4096 bytes")));
+    }
+    args.set(key, Arg::Str(path.clone()));
+    Ok(Some(path))
+}
+
+/// Check the layout, fill in the slot options, and return the engine options of the sidecars.
+fn configure_nemochonk_startup<S: Startup>(
+    m: &mut Main<S>,
+    args: &mut Args,
+    ckpt: &Path,
+) -> Result<Vec<String>, Early> {
     if let Some(dflash_raw) = args.str("dflash") {
         let dflash = m.expanduser(&dflash_raw).map_err(Flow::Raise)?;
         if dflash.is_empty() || dflash.len() > 4096 || dflash.chars().any(char::is_control) {
@@ -120,6 +221,9 @@ fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckp
             return Err(m.error("--dflash must be an existing directory"));
         }
         args.set("dflash", Arg::Str(normalize_path(&dflash_fs.to_string_lossy())));
+    }
+    for key in ["mtp", "vision_tower"] {
+        resolve_sidecar(m, args, key)?;
     }
     // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
     let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
@@ -132,15 +236,33 @@ fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckp
     args.set("vision", Arg::Bool(layout.vision));
     args.set("host_reserve_mib", Arg::Int(layout.reserve));
     args.set("ctx", Arg::Int(layout.ctx));
-    if args.int("streams").is_none() {
-        args.set("streams", Arg::Int(layout.streams));
-    }
+    args.set("streams", Arg::Int(layout.streams));
     if args.int("conversation_cache_mib").is_none() {
-        args.set("conversation_cache_mib", Arg::Int(crate::cli::nemochonk::DEFAULT_CACHE_MIB));
+        args.set("conversation_cache_mib", Arg::Int(layout.cache));
     }
     args.set("prefill", Arg::Int(crate::cli::nemochonk::PREFILL));
     args.set("slot_checkpoints", Arg::None);
-    Ok(())
+    Ok(layout.flash.map_or_else(Vec::new, |sidecars| set_flash_options(m, args, &sidecars)))
+}
+
+/// Store what a Flash plan loads in ARGS for the later steps, and return the engine options.
+pub(super) fn set_flash_options<S: Startup>(
+    m: &mut Main<S>,
+    args: &mut Args,
+    sidecars: &crate::cli::nemochonk::flash::Sidecars,
+) -> Vec<String> {
+    if !sidecars.has_draft {
+        if args.int("mtp_window") != Some(0) {
+            m.say("crucible: this checkpoint has no MTP draft. Give the file with --mtp to use speculative decoding.");
+        }
+        args.set("mtp_window", Arg::Int(0));
+    }
+    // The vision setup trusts this path, so it must name only a tower that the plan loads.
+    args.set("vision_tower", sidecars.vision_tower.clone().map_or(Arg::None, Arg::Str));
+    if args.str("model_name").as_deref() == crate::cli::nemochonk::FAMILY.caps().default_model_name {
+        args.set("model_name", Arg::Str(crate::cli::nemochonk::flash::MODEL_NAME.into()));
+    }
+    sidecars.engine_options()
 }
 
 fn configure_hy4_startup<S: Startup>(
@@ -192,16 +314,7 @@ fn configure_hy4flash<S: Startup>(
 ) -> Result<crate::cli::memory_fit::hy4flash::Arena, Early> {
     use crate::cli::memory_fit::hy4flash::RESERVE_MIB;
     for (key, flag) in [("mtp", "--mtp"), ("engram_dir", "--engram-dir")] {
-        if let Some(raw) = args.str(key) {
-            if raw.is_empty() || raw.starts_with("--") || raw.chars().any(char::is_control) {
-                return Err(m.error(&format!("{flag} requires a valid path")));
-            }
-            let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
-            let path = normalize_path(&m.fs(&expanded).to_string_lossy());
-            if path.len() > 4096 {
-                return Err(m.error(&format!("{flag} path exceeds 4096 bytes")));
-            }
-            args.set(key, Arg::Str(path.clone()));
+        if let Some(path) = resolve_sidecar(m, args, key)? {
             options.extend([flag.into(), path]);
         }
     }
@@ -249,10 +362,11 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
             m.error("--hy4-engram and --hy4-view are for a K4-MC pack (crucible_pack.json format hy4-exl3-mc) only")
         );
     }
-    validate_nemo_overlay_and_trunk(m, args, policy.accepts_trunk_options)?;
+    validate_nemo_overlay_and_trunk(m, args, family_id, &ckpt)?;
     // Parse family-specific config.json before applying engine/name defaults.
     let native_positions = family_id.read_max_positions(&ckpt).map_err(|msg| m.error(&msg))?;
     validate_family_flags(family_id, args).map_err(|msg| m.error(&msg))?;
+    args.normalize_streams(family_id, m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some()).map_err(|msg| m.error(msg))?;
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if args.get("engine").is_none() {
         args.set("engine", Arg::Str(path_text(build.join(caps.engine_binary))));
@@ -268,7 +382,7 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
         StartupSetup::Dfly => {
             hy4flash = Some(configure_hy4flash(m, args, &ckpt, &mut hy4_engine_options)?);
         }
-        StartupSetup::CheckedLayout => configure_nemochonk_startup(m, args, &ckpt)?,
+        StartupSetup::CheckedLayout => hy4_engine_options = configure_nemochonk_startup(m, args, &ckpt)?,
         StartupSetup::RoutedPrefill => {
             if let Some(rows) = args.int("prefill") {
                 let env = m.s.env("CRUCIBLE_MOE_TOP_K");

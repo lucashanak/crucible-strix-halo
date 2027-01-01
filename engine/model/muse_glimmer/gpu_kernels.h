@@ -11,6 +11,7 @@
 #include "../../runtime/dflash_tree.h"
 #include "dflash_geometry.h"
 #include "geometry.h"
+#include "gpu_lane_ops.h"
 #include "gpu_state.h"
 
 #include <hip/hip_fp16.h>
@@ -26,19 +27,13 @@ namespace crucible::muse_glimmer {
 // ---- Shared device helpers --------------------------------------------------------------------
 
 __device__ __forceinline__ float MuseBlockSum256(float v, float* smem8) {
-  v = crucible::WaveSum(v);
+  v = MuseWaveSum(v);
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   __syncthreads();
   if (lane == 0) smem8[wave] = v;
   __syncthreads();
   const float t = (lane < int(blockDim.x >> 5)) ? smem8[lane] : 0.0f;
-  return crucible::WaveSum(t);
-}
-
-__device__ __forceinline__ float MuseWaveMax32(float v) {
-#pragma unroll
-  for (int off = 16; off >= 1; off >>= 1) v = fmaxf(v, __shfl_xor(v, off));
-  return v;
+  return MuseWaveSum(t);
 }
 
 __device__ __forceinline__ float MuseSigmoid(float x) {
@@ -72,9 +67,30 @@ __device__ __forceinline__ float4 LoadKv4(const Kv* p) {
   }
 }
 
+// Keys and values of N rows for one lane (four channels each), as the cache stores them. A kernel fetches
+// the next tile into registers, works on the current tile, and stages the registers after its last LDS read.
+template <class Kv, int N>
+struct MuseKvRows {
+  // FP32 rows use a native vector, which stays in registers. The compiler moves an array of float4 to LDS.
+  typedef float F32x4 __attribute__((ext_vector_type(4)));
+  using Bits = std::conditional_t<std::is_same_v<Kv, uint16_t>, uint2, F32x4>;
+  Bits k[N], v[N];
+
+  __device__ __forceinline__ void Fetch(int i, const Kv* key, const Kv* value) {
+    k[i] = *reinterpret_cast<const Bits*>(key);
+    v[i] = *reinterpret_cast<const Bits*>(value);
+  }
+};
+
+// Slot of key first + i in a ring of cap slots. slot0 is the slot of key first, and i is less than cap.
+__device__ __forceinline__ int MuseRingSlot(int slot0, int i, int cap) {
+  const int slot = slot0 + i;
+  return slot >= cap ? slot - cap : slot;
+}
+
 template <class Kv>
-struct SlotKvPtrs8 {
-  Kv* ptr[kMaxSlotBatch] = {};
+struct SlotKvViews8 {
+  MuseKvView<Kv> slot[kMaxSlotBatch] = {};
 };
 
 // ---- Target Kernels: Embedding, Norms, PostNorm+Add+Tap+NextNorm ------------------------------
@@ -267,7 +283,7 @@ __device__ __forceinline__ void MuseWeightlessHeadNormRopeDev(
     float& a, float& b, bool live, int i, int half, int head_dim, float eps,
     bool use_rope, float theta, int pos, bool bf16_act, float* smem2) {
   float ss = live ? (a * a + b * b) : 0.0f;
-  ss = crucible::WaveSum(ss);
+  ss = MuseWaveSum(ss);
   if ((threadIdx.x & 31) == 0) smem2[threadIdx.x >> 5] = ss;
   __syncthreads();
   const float inv = rsqrtf((smem2[0] + smem2[1]) / float(head_dim) + eps);
@@ -288,17 +304,13 @@ __device__ __forceinline__ void MuseWeightlessHeadNormRopeDev(
 
 // Single-slot Q/K norm + RoPE + KV write (sequential, staged linear verify, or rooted tree verify).
 // Grid: (q_heads + kv_heads, rows), Block: 64 (head_dim == 128).
-// When write_to_kv == true:
-//   - if is_full: writes row r into kv_k[pos0 + r] / kv_v[pos0 + r]
-//   - if !is_full && stage_k != nullptr: writes row r into stage_k[r] / stage_v[r]
-//   - if !is_full && stage_k == nullptr: writes row r into kv_k[(pos0 + r) % swa_cap] (used only when rows == 1)
+// The tree row, not its depth, selects the physical destination before compaction.
 // When write_to_kv == false (SWA prefill chunk rows > 1): keeps normalized K and rounded V in k/v workspaces
 //   (rounded to Kv precision if Kv is uint16_t so prefill == serial bit-for-bit!).
 template <class Kv>
 __global__ void __launch_bounds__(64) MuseQkNormRopeKernel(
     float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
-    Kv* __restrict__ kv_k, Kv* __restrict__ kv_v,
-    Kv* __restrict__ stage_k, Kv* __restrict__ stage_v,
+    MuseKvView<Kv> cache, MuseKvView<Kv> stage,
     int q_heads, int kv_heads, int head_dim, float eps, bool use_rope, float theta,
     int pos0, int swa_cap, bool is_full, bool write_to_kv, bool bf16_act,
     const dflash::TreePaths* __restrict__ tree = nullptr,
@@ -340,21 +352,9 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeKernel(
     vp[i + half] = DecodeKv(vb_q);
     return;
   }
-  Kv* dk = nullptr;
-  Kv* dv = nullptr;
-  if (is_full) {
-    const size_t off = size_t(p0 + r) * kv_dim + size_t(h) * head_dim;
-    dk = kv_k + off;
-    dv = kv_v + off;
-  } else if (stage_k) {
-    const size_t off = size_t(r) * kv_dim + size_t(h) * head_dim;
-    dk = stage_k + off;
-    dv = stage_v + off;
-  } else {
-    const size_t off = size_t((p0 + r) % swa_cap) * kv_dim + size_t(h) * head_dim;
-    dk = kv_k + off;
-    dv = kv_v + off;
-  }
+  const auto row = cache.Current(p0, r, swa_cap, kv_dim, is_full, stage);
+  Kv* dk = row.k + size_t(h) * head_dim;
+  Kv* dv = row.v + size_t(h) * head_dim;
   dk[i] = ka_q;
   dk[i + half] = kb_q;
   dv[i] = va_q;
@@ -367,8 +367,7 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeKernel(
 template <class Kv>
 __global__ void __launch_bounds__(64) MuseQkNormRopeSlotsKernel(
     float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
-    SlotKvPtrs8<Kv> kv_ks, SlotKvPtrs8<Kv> kv_vs,
-    SlotKvPtrs8<Kv> stage_ks, SlotKvPtrs8<Kv> stage_vs,
+    SlotKvViews8<Kv> caches, SlotKvViews8<Kv> stages,
     SlotMeta8 meta, int rows_per_slot, int q_heads, int kv_heads, int head_dim,
     float eps, bool use_rope, float theta, bool is_full, bool bf16_act,
     const dflash::TreePaths* __restrict__ trees = nullptr,
@@ -404,21 +403,9 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeSlotsKernel(
   if (!live) return;
   const float va = MuseMaybeBf16(vp[i], bf16_act);
   const float vb = MuseMaybeBf16(vp[i + half], bf16_act);
-  Kv* dk = nullptr;
-  Kv* dv = nullptr;
-  if (is_full) {
-    const size_t off = size_t(pos0 + r) * kv_dim + size_t(h) * head_dim;
-    dk = kv_ks.ptr[b] + off;
-    dv = kv_vs.ptr[b] + off;
-  } else if (stage_ks.ptr[b]) {
-    const size_t off = size_t(r) * kv_dim + size_t(h) * head_dim;
-    dk = stage_ks.ptr[b] + off;
-    dv = stage_vs.ptr[b] + off;
-  } else {
-    const size_t off = size_t((pos0 + r) % swa_cap) * kv_dim + size_t(h) * head_dim;
-    dk = kv_ks.ptr[b] + off;
-    dv = kv_vs.ptr[b] + off;
-  }
+  const auto row = caches.slot[b].Current(pos0, r, swa_cap, kv_dim, is_full, stages.slot[b]);
+  Kv* dk = row.k + size_t(h) * head_dim;
+  Kv* dv = row.v + size_t(h) * head_dim;
   dk[i] = EncodeKv<Kv>(a);
   dk[i + half] = EncodeKv<Kv>(bval);
   dv[i] = EncodeKv<Kv>(va);
@@ -454,8 +441,7 @@ __global__ void __launch_bounds__(256) MuseCommitSwaChunkKernel(
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnExactKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
-    const Kv* __restrict__ stage_k, const Kv* __restrict__ stage_v,
+    MuseKvView<Kv> cache, MuseKvView<Kv> stage,
     const float* __restrict__ ws_k, const float* __restrict__ ws_v,
     int q_heads, int kv_heads, int head_dim, float attn_scale,
     int pos0, int swa_cap, int sliding_window, bool is_full, bool bf16_act,
@@ -481,7 +467,7 @@ __global__ void __launch_bounds__(32) MuseAttnExactKernel(
 
   float m = -INFINITY, l = 0.0f;
   auto attend = [&](float dot_part, const float vv[4]) {
-    const float sc = crucible::WaveSum(dot_part) * attn_scale;
+    const float sc = MuseWaveSum(dot_part) * attn_scale;
     const float m_new = fmaxf(m, sc);
     const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
     const float beta = expf(sc - m_new);
@@ -495,13 +481,14 @@ __global__ void __launch_bounds__(32) MuseAttnExactKernel(
   const int prefix_end = min(p0_val, row_pos + 1);
   for (int p = k_min; p < prefix_end; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-        vv[j] = DecodeKv(kv_v[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
     attend(d, vv);
@@ -513,40 +500,23 @@ __global__ void __launch_bounds__(32) MuseAttnExactKernel(
     if (pk < k_min) continue;
     const int k_row = tree ? int(tree->key[r][rank]) : rank;
     float d = 0.0f, vv[4] = {};
-    if (is_full) {
-      const size_t off = size_t(p0_val + k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
+    if (ws_k && !is_full && !stage.k) {
+      const size_t base = size_t(k_row) * kv_dim + off;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (j < per) {
-          d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-          vv[j] = DecodeKv(kv_v[off + j]);
-        }
-      }
-    } else if (stage_k) {
-      const size_t off = size_t(k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (j < per) {
-          d = fmaf(qv[j], DecodeKv(stage_k[off + j]), d);
-          vv[j] = DecodeKv(stage_v[off + j]);
-        }
-      }
-    } else if (ws_k) {
-      const size_t off = size_t(k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (j < per) {
-          d = fmaf(qv[j], ws_k[off + j], d);
-          vv[j] = ws_v[off + j];
+          d = fmaf(qv[j], ws_k[base + j], d);
+          vv[j] = ws_v[base + j];
         }
       }
     } else {
-      const size_t off = size_t((p0_val + k_row) % swa_cap) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+      const auto row = cache.Current(p0_val, k_row, swa_cap, kv_dim, is_full, stage);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (j < per) {
-          d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-          vv[j] = DecodeKv(kv_v[off + j]);
+          d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+          vv[j] = DecodeKv(row.v[off + j]);
         }
       }
     }
@@ -570,7 +540,7 @@ __global__ void __launch_bounds__(32) MuseAttnExactKernel(
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnDecode1Kernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    MuseKvView<Kv> cache,
     int q_heads, int kv_heads, float attn_scale,
     int pos0, int swa_cap, int sliding_window, bool is_full, bool bf16_act,
     float* __restrict__ out, const int* __restrict__ pos_dev = nullptr) {
@@ -588,11 +558,12 @@ __global__ void __launch_bounds__(32) MuseAttnDecode1Kernel(
   float m = -INFINITY, l = 0.0f;
   for (int p = k_min; p <= p0; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * HD + size_t(lane) * 4u;
-    const float4 kv = LoadKv4(kv_k + off);
-    const float4 vv = LoadKv4(kv_v + off);
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * HD + size_t(lane) * 4u;
+    const float4 kv = LoadKv4(row.k + off);
+    const float4 vv = LoadKv4(row.v + off);
     const float d = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
-    const float sc = crucible::WaveSum(d) * attn_scale;
+    const float sc = MuseWaveSum(d) * attn_scale;
     const float m_new = fmaxf(m, sc);
     const float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
     const float beta = __expf(sc - m_new);
@@ -617,7 +588,7 @@ __global__ void __launch_bounds__(32) MuseAttnDecode1Kernel(
 // Grid: (q_heads, splits), Block: 32.
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnSplitKvKernel(
-    const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    const float* __restrict__ q, MuseKvView<Kv> cache,
     int q_heads, int kv_heads, int head_dim, float attn_scale,
     int k_min, int k_end, int swa_cap, bool is_full, int splits,
     float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l,
@@ -648,16 +619,17 @@ __global__ void __launch_bounds__(32) MuseAttnSplitKvKernel(
   float m = -INFINITY, l = 0.0f;
   for (int p = p0; p < p1; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-        vv[j] = DecodeKv(kv_v[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
-    const float sc = crucible::WaveSum(d) * attn_scale;
+    const float sc = MuseWaveSum(d) * attn_scale;
     const float m_new = fmaxf(m, sc);
     const float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
     const float beta = __expf(sc - m_new);
@@ -716,8 +688,7 @@ __global__ void __launch_bounds__(32) MuseAttnSplitKvReduceKernel(
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    SlotKvPtrs8<Kv> kv_ks, SlotKvPtrs8<Kv> kv_vs,
-    SlotKvPtrs8<Kv> stage_ks, SlotKvPtrs8<Kv> stage_vs,
+    SlotKvViews8<Kv> caches, SlotKvViews8<Kv> stages,
     SlotMeta8 meta, int rows_per_slot, int q_heads, int kv_heads, int head_dim,
     float attn_scale, int sliding_window, bool is_full, bool bf16_act,
     float* __restrict__ out, const dflash::TreePaths* __restrict__ trees = nullptr,
@@ -737,10 +708,7 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
   const int row_pos = pos0 + depth_r;
   const int k_min = is_full ? 0 : max(0, row_pos - sliding_window + 1);
   const size_t q_base = (size_t(r_glob) * q_heads + h) * head_dim + size_t(lane) * per;
-  const Kv* kv_k = kv_ks.ptr[b];
-  const Kv* kv_v = kv_vs.ptr[b];
-  const Kv* st_k = stage_ks.ptr[b];
-  const Kv* st_v = stage_vs.ptr[b];
+  const auto cache = caches.slot[b];
 
   float qv[4] = {}, acc[4] = {};
 #pragma unroll
@@ -749,7 +717,7 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
   }
   float m = -INFINITY, l = 0.0f;
   auto attend = [&](float dot_part, const float vv[4]) {
-    const float sc = crucible::WaveSum(dot_part) * attn_scale;
+    const float sc = MuseWaveSum(dot_part) * attn_scale;
     const float m_new = fmaxf(m, sc);
     const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
     const float beta = expf(sc - m_new);
@@ -762,13 +730,14 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
   const int prefix_end = min(pos0, row_pos + 1);
   for (int p = k_min; p < prefix_end; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-        vv[j] = DecodeKv(kv_v[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
     attend(d, vv);
@@ -777,18 +746,14 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
     const int pk = pos0 + rank;
     if (pk < k_min) continue;
     const int k_row = tree ? int(tree->key[r][rank]) : rank;
-    const size_t off = is_full ? (size_t(pos0 + k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per)
-                               : (st_k ? (size_t(k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per)
-                                       : (size_t((pos0 + k_row) % swa_cap) * kv_dim + size_t(kvh) * head_dim +
-                                          size_t(lane) * per));
-    const Kv* kp = (!is_full && st_k) ? st_k : kv_k;
-    const Kv* vp = (!is_full && st_k) ? st_v : kv_v;
+    const auto row = cache.Current(pos0, k_row, swa_cap, kv_dim, is_full, stages.slot[b]);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kp[off + j]), d);
-        vv[j] = DecodeKv(vp[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
     attend(d, vv);
@@ -803,19 +768,22 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
   }
 }
 
+// Permute V^T LDS rows [0..127] so 32-lane stores spread across 8 bank groups (16-way -> 4-way; informed by gufo-org/gufo, MIT).
+__device__ __forceinline__ int MuseVtRow(int d) { return d ^ (d >> 3); }
+
 // Fast BQ=16 x BK=32 Wave32 FP16 WMMA Prefill Attention (head_dim == 128, !NumericsExact).
-// Supports both SWA (reading prefix from kv_k/kv_v and current chunk from ws_k/ws_v) and Global Full.
-// Grid: (q_heads, ceil(n_tokens / 16)), Block: 128 (4 waves). LDS: 27,840 B (2 WGs/CU).
+// Supports both SWA (reading prefix from the ring and current chunk from ws_k/ws_v) and Global Full.
+// Grid: (ceil(n_tokens / 16), q_heads) for 32 MiB MALL KV head reuse (informed by scientist42-lab/strix-halo-silicon-atlas, MIT), Block: 128 (4 waves). LDS: 27,840 B (2 WGs/CU).
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    MuseKvView<Kv> cache,
     const float* __restrict__ ws_k, const float* __restrict__ ws_v,
     int n_tokens, int pos0, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, int swa_cap, bool is_full, bool bf16_act, float* __restrict__ out) {
   constexpr int HD = 128, BQ = 16, BK = 32;
-  const int h = int(blockIdx.x);
-  const int q_row0 = int(blockIdx.y) * BQ;
+  const int h = int(blockIdx.y);
+  const int q_row0 = int(blockIdx.x) * BQ;
   if (h >= q_heads || q_row0 >= n_tokens) return;
 
   const int tid = int(threadIdx.x);
@@ -873,18 +841,19 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
             vv = *reinterpret_cast<const float4*>(ws_v + off);
           } else {
             const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-            const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-            kv = LoadKv4(kv_k + off);
-            vv = LoadKv4(kv_v + off);
+            const auto row = cache.At(slot, kv_dim);
+            const size_t off = size_t(kvh) * HD + lane * 4;
+            kv = LoadKv4(row.k + off);
+            vv = LoadKv4(row.v + off);
           }
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }
         *reinterpret_cast<H4*>(&s_k[kk][(chunk ^ (kk & 7)) * 8 + sub * 4]) = kh4;
-        s_v[lane * 4 + 0][kk] = vh4[0];
-        s_v[lane * 4 + 1][kk] = vh4[1];
-        s_v[lane * 4 + 2][kk] = vh4[2];
-        s_v[lane * 4 + 3][kk] = vh4[3];
+        s_v[MuseVtRow(lane * 4 + 0)][kk] = vh4[0];
+        s_v[MuseVtRow(lane * 4 + 1)][kk] = vh4[1];
+        s_v[MuseVtRow(lane * 4 + 2)][kk] = vh4[2];
+        s_v[MuseVtRow(lane * 4 + 3)][kk] = vh4[3];
       }
     }
     __syncthreads();
@@ -919,7 +888,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
       const float l_old = s_l[r];
       const float alpha = (l_old > 0.0f && m_new > -INFINITY) ? expf(m_old - m_new) : 0.0f;
       const float pval = (valid && m_new > -INFINITY) ? expf(sc - m_new) : 0.0f;
-      const float psum = crucible::WaveSum(pval);
+      const float psum = MuseWaveSum(pval);
       s_p[r][lane] = (_Float16)pval;
       if (lane == 0) {
         s_m[r] = m_new;
@@ -943,7 +912,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
       ap[1] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 8]);
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
-        const int d_col = (w * 2 + u) * 16 + row16;
+        const int d_col = MuseVtRow((w * 2 + u) * 16 + row16);
         crucible::GemmH16 bf;
         U4* bp = reinterpret_cast<U4*>(&bf);
         bp[0] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 0]);
@@ -974,11 +943,11 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
 // Fast GQA-4 BQ=16 x BK=32 Wave32 FP16 WMMA Prefill Flash-Attention (head_dim == 128, gqa % 4 == 0, !NumericsExact).
 // 4 waves (128 threads) own 4 Q-heads sharing ONE KV head: 4x fewer KV loads, in-register online softmax
 // with hardware exp2f, 31.7 KB LDS (2 WGs/CU), ~115 VGPRs (0 spills, 0 scratch), 128 WMMAs per WG per tile!
-// Grid: (q_heads / 4, ceil(n_tokens / 16)), Block: 128.
+// Grid: (ceil(n_tokens / 16), q_heads / 4) for 32 MiB MALL KV head reuse, Block: 128.
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    MuseKvView<Kv> cache,
     const float* __restrict__ ws_k, const float* __restrict__ ws_v,
     int n_tokens, int pos0, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, int swa_cap, bool is_full, bool bf16_act, float* __restrict__ out) {
@@ -986,11 +955,11 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
   const int tid = int(threadIdx.x);
   const int w = tid >> 5, lane = tid & 31;
   const int half = lane >> 4, row16 = lane & 15;
-  const int h = int(blockIdx.x) * 4 + w;
-  const int q_row0 = int(blockIdx.y) * BQ;
+  const int h = int(blockIdx.y) * 4 + w;
+  const int q_row0 = int(blockIdx.x) * BQ;
   if (h >= q_heads || q_row0 >= n_tokens) return;
 
-  const int kvh = (int(blockIdx.x) * 4) / (q_heads / kv_heads);
+  const int kvh = (int(blockIdx.y) * 4) / (q_heads / kv_heads);
   const int kv_dim = kv_heads * HD;
   const int n_q = min(BQ, n_tokens - q_row0);
 
@@ -1044,8 +1013,9 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
           kv = *reinterpret_cast<const float4*>(ws_k + off);
         } else {
           const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-          const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-          kv = LoadKv4(kv_k + off);
+          const auto row = cache.At(slot, kv_dim);
+          const size_t off = size_t(kvh) * HD + lane * 4;
+          kv = LoadKv4(row.k + off);
         }
         kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
       }
@@ -1085,15 +1055,16 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
           vv = *reinterpret_cast<const float4*>(ws_v + off);
         } else {
           const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-          const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-          vv = LoadKv4(kv_v + off);
+          const auto row = cache.At(slot, kv_dim);
+          const size_t off = size_t(kvh) * HD + lane * 4;
+          vv = LoadKv4(row.v + off);
         }
         vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
       }
-      s_kv.v[lane * 4 + 0][kk] = vh4[0];
-      s_kv.v[lane * 4 + 1][kk] = vh4[1];
-      s_kv.v[lane * 4 + 2][kk] = vh4[2];
-      s_kv.v[lane * 4 + 3][kk] = vh4[3];
+      s_kv.v[MuseVtRow(lane * 4 + 0)][kk] = vh4[0];
+      s_kv.v[MuseVtRow(lane * 4 + 1)][kk] = vh4[1];
+      s_kv.v[MuseVtRow(lane * 4 + 2)][kk] = vh4[2];
+      s_kv.v[MuseVtRow(lane * 4 + 3)][kk] = vh4[3];
     }
 
     const int pk0 = k0 + row16;
@@ -1107,20 +1078,20 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
       const float s0 = v0 ? sc_acc[0][z] : -INFINITY;
       const float s1 = v1 ? sc_acc[1][z] : -INFINITY;
       float rmax = fmaxf(s0, s1);
-      rmax = fmaxf(rmax, __shfl_xor(rmax, 8));
-      rmax = fmaxf(rmax, __shfl_xor(rmax, 4));
-      rmax = fmaxf(rmax, __shfl_xor(rmax, 2));
-      rmax = fmaxf(rmax, __shfl_xor(rmax, 1));
+      rmax = fmaxf(rmax, LaneXor<8>(rmax));
+      rmax = fmaxf(rmax, LaneXor<4>(rmax));
+      rmax = fmaxf(rmax, LaneXor<2>(rmax));
+      rmax = fmaxf(rmax, LaneXor<1>(rmax));
       const float m_old = m_row[z];
       const float m_new = fmaxf(m_old, rmax);
       const float alpha = (l_row[z] > 0.0f && m_new > -INFINITY) ? exp2f(m_old - m_new) : 0.0f;
       const float p0 = (v0 && m_new > -INFINITY) ? exp2f(s0 - m_new) : 0.0f;
       const float p1 = (v1 && m_new > -INFINITY) ? exp2f(s1 - m_new) : 0.0f;
       float psum = p0 + p1;
-      psum += __shfl_xor(psum, 8);
-      psum += __shfl_xor(psum, 4);
-      psum += __shfl_xor(psum, 2);
-      psum += __shfl_xor(psum, 1);
+      psum += LaneXor<8>(psum);
+      psum += LaneXor<4>(psum);
+      psum += LaneXor<2>(psum);
+      psum += LaneXor<1>(psum);
       m_row[z] = m_new;
       l_row[z] = l_row[z] * alpha + psum;
 #pragma unroll
@@ -1139,7 +1110,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
       ap[1] = *reinterpret_cast<const U4*>(&s_p[w][row16][kh * 16 + 8]);
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
-        const int d_col = u * 16 + row16;
+        const int d_col = MuseVtRow(u * 16 + row16);
         crucible::GemmH16 bf;
         U4* bp = reinterpret_cast<U4*>(&bf);
         bp[0] = *reinterpret_cast<const U4*>(&s_kv.v[d_col][kh * 16 + 0]);
@@ -1170,12 +1141,12 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
 // Handles BOTH linear verify (rows_per_slot <= 16, trees == nullptr) AND 31-node rooted tree verify
 // (rows_per_slot <= 32, trees != nullptr) in one unified kernel!
 // Reads prefix KV [k_min..pos0) ONCE per BQ=16 query tile and evaluates all speculative rows in 1 BK=32 tile.
+// The loads of each key tile overlap the scores and the softmax of the tile before it.
 // Grid: (q_heads, B, ceil(rows_per_slot / 16)), Block: 128 (4 waves).
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    SlotKvPtrs8<Kv> kv_ks, SlotKvPtrs8<Kv> kv_vs,
-    SlotKvPtrs8<Kv> stage_ks, SlotKvPtrs8<Kv> stage_vs,
+    SlotKvViews8<Kv> caches, SlotKvViews8<Kv> stages,
     SlotMeta8 meta, int rows_per_slot, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, bool is_full, bool bf16_act, float* __restrict__ out,
     const dflash::TreePaths* __restrict__ trees = nullptr,
@@ -1194,10 +1165,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
   const int q_row0 = b * rows_per_slot + r_tile0;
   const int pos0 = meta_dev ? meta_dev->pos[b] : meta.pos[b];
   const int swa_cap = meta_dev ? meta_dev->swa_cap[b] : meta.swa_cap[b];
-  const Kv* kv_k = kv_ks.ptr[b];
-  const Kv* kv_v = kv_vs.ptr[b];
-  const Kv* st_k = is_full ? nullptr : stage_ks.ptr[b];
-  const Kv* st_v = is_full ? nullptr : stage_vs.ptr[b];
+  const auto cache = caches.slot[b];
   const dflash::TreePaths* tree = trees ? &trees[b] : nullptr;
 
   __shared__ __align__(16) _Float16 s_q[BQ][HD];
@@ -1205,7 +1173,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
   __shared__ __align__(16) _Float16 s_v[HD][BK + 8];
   __shared__ float s_s[2][BQ][BK];
   __shared__ __align__(16) _Float16 s_p[BQ][BK];
-  __shared__ float s_m[BQ], s_l[BQ], s_alpha[BQ];
+  __shared__ float s_alpha[BQ];
 
   typedef _Float16 H4 __attribute__((ext_vector_type(4)));
   typedef uint32_t U4 __attribute__((ext_vector_type(4)));
@@ -1222,129 +1190,68 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
       *reinterpret_cast<H4*>(&s_q[r][(chunk ^ (r & 7)) * 8 + sub * 4]) = h4;
     }
   }
-  if (tid < BQ) {
-    s_m[tid] = -INFINITY;
-    s_l[tid] = 0.0f;
-  }
-  __syncthreads();
-
-  const int k_half = w & 1, d_half = w >> 1, r16_sw = row16 & 7;
-  crucible::GemmF8 o_acc[2] = {};
-
-  // Phase 1: Prefix keys [k_min .. pos0).
-  const int prefix_k_min = is_full ? 0 : max(0, pos0 - sliding_window + 1);
-  for (int k0 = prefix_k_min; k0 < pos0; k0 += BK) {
-    {
-      const int chunk = lane >> 1, sub = lane & 1;
-      for (int kk = w; kk < BK; kk += 4) {
-        const int pk = k0 + kk;
-        H4 kh4 = {}, vh4 = {};
-        if (pk < pos0) {
-          const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-          const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-          const float4 kv = LoadKv4(kv_k + off);
-          const float4 vv = LoadKv4(kv_v + off);
-          kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
-          vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
-        }
-        *reinterpret_cast<H4*>(&s_k[kk][(chunk ^ (kk & 7)) * 8 + sub * 4]) = kh4;
-        s_v[lane * 4 + 0][kk] = vh4[0];
-        s_v[lane * 4 + 1][kk] = vh4[1];
-        s_v[lane * 4 + 2][kk] = vh4[2];
-        s_v[lane * 4 + 3][kk] = vh4[3];
-      }
-    }
-    __syncthreads();
-
-    crucible::GemmF8 sc_acc = {};
-    const int k_row = k_half * 16 + row16;
-    const int kr_sw = k_row & 7;
-#pragma unroll 1
-    for (int st = 0; st < 4; ++st) {
-      const int c0 = d_half * 8 + st * 2, c1 = c0 + 1;
-      crucible::GemmH16 af, bf;
-      U4* ap = reinterpret_cast<U4*>(&af);
-      U4* bp = reinterpret_cast<U4*>(&bf);
-      ap[0] = *reinterpret_cast<const U4*>(&s_q[row16][(c0 ^ r16_sw) * 8]);
-      ap[1] = *reinterpret_cast<const U4*>(&s_q[row16][(c1 ^ r16_sw) * 8]);
-      bp[0] = *reinterpret_cast<const U4*>(&s_k[k_row][(c0 ^ kr_sw) * 8]);
-      bp[1] = *reinterpret_cast<const U4*>(&s_k[k_row][(c1 ^ kr_sw) * 8]);
-      sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, sc_acc);
-    }
+  // Wave w owns rows 4w to 4w + 3 of the softmax. LaneXor sums give every lane the same maximum and sum.
+  int depth[4];
+  float m[4], l[4];
 #pragma unroll
-    for (int z = 0; z < 8; ++z) s_s[d_half][crucible::prefill::FragmentRow(z)][k_row] = sc_acc[z];
-    __syncthreads();
-
-    for (int r = w * 4; r < w * 4 + 4; ++r) {
-      const int rl = r_tile0 + r;
-      const int depth_r = (r < n_q) ? (tree ? int(tree->depth[rl]) : rl) : 0;
-      const int pos_q = pos0 + depth_r;
-      const int pk = k0 + lane;
-      const bool valid = (r < n_q) && (pk < pos0) && (is_full || pk >= pos_q - sliding_window + 1);
-      const float sc = valid ? (s_s[0][r][lane] + s_s[1][r][lane]) : -INFINITY;
-      const float rmax = MuseWaveMax32(sc);
-      const float m_old = s_m[r];
-      const float m_new = fmaxf(m_old, rmax);
-      const float l_old = s_l[r];
-      const float alpha = (l_old > 0.0f && m_new > -INFINITY) ? expf(m_old - m_new) : 0.0f;
-      const float pval = (valid && m_new > -INFINITY) ? expf(sc - m_new) : 0.0f;
-      const float psum = crucible::WaveSum(pval);
-      s_p[r][lane] = (_Float16)pval;
-      if (lane == 0) {
-        s_m[r] = m_new;
-        s_l[r] = l_old * alpha + psum;
-        s_alpha[r] = alpha;
-      }
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int z = 0; z < 8; ++z) {
-      const float a = s_alpha[crucible::prefill::FragmentRow(z)];
-      o_acc[0][z] *= a;
-      o_acc[1][z] *= a;
-    }
-#pragma unroll
-    for (int kh = 0; kh < 2; ++kh) {
-      crucible::GemmH16 af;
-      U4* ap = reinterpret_cast<U4*>(&af);
-      ap[0] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 0]);
-      ap[1] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 8]);
-#pragma unroll
-      for (int u = 0; u < 2; ++u) {
-        const int d_col = (w * 2 + u) * 16 + row16;
-        crucible::GemmH16 bf;
-        U4* bp = reinterpret_cast<U4*>(&bf);
-        bp[0] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 0]);
-        bp[1] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 8]);
-        o_acc[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, o_acc[u]);
-      }
-    }
-    __syncthreads();
+  for (int j = 0; j < 4; ++j) {
+    const int r = w * 4 + j;
+    depth[j] = r < n_q ? (tree ? int(tree->depth[r_tile0 + r]) : r_tile0 + r) : 0;
+    m[j] = -INFINITY;
+    l[j] = 0.0f;
   }
 
-  // Phase 2: All speculative rows [0 .. rows_per_slot) fit in ONE BK=32 tile!
-  {
+  // The prefix tiles hold keys [k_min, pos0). One last tile holds all speculative rows.
+  const int k_min = is_full ? 0 : max(0, pos0 - sliding_window + 1);
+  const int prefix_tiles = (pos0 - k_min + BK - 1) / BK;
+  const size_t kv_off = size_t(kvh) * HD + lane * 4;
+  int slot0 = is_full ? 0 : k_min % swa_cap;
+  MuseKvRows<Kv, BK / 4> next;
+  // Block of the prefix tile to fetch. A full tile is inside one page. Without a prefix there is no page to read.
+  auto page = prefix_tiles > 0 ? cache.Page(0, kv_dim) : MuseKvPage<Kv>{};
+  auto tile_rows = [&](int tile) { return tile < prefix_tiles ? min(BK, pos0 - k_min - tile * BK) : rows_per_slot; };
+  auto fetch = [&](int tile) {
+    const int n = tile_rows(tile);
+#pragma unroll
+    for (int i = 0; i < BK / 4; ++i) {
+      const int kk = i * 4 + w < n ? i * 4 + w : 0;
+      const auto row = tile == prefix_tiles
+                           ? cache.Current(pos0, kk, swa_cap, kv_dim, is_full, stages.slot[b])
+                           : page.At(is_full ? tile * BK + kk : MuseRingSlot(slot0, kk, swa_cap), kv_dim);
+      next.Fetch(i, row.k + kv_off, row.v + kv_off);
+    }
+    slot0 = MuseRingSlot(slot0, BK, swa_cap);
+    if (is_full && tile + 1 < prefix_tiles) page = cache.Page(size_t(tile + 1) * BK, kv_dim);
+  };
+  auto stage = [&](int n) {
     const int chunk = lane >> 1, sub = lane & 1;
-    for (int kk = w; kk < BK; kk += 4) {
+#pragma unroll
+    for (int i = 0; i < BK / 4; ++i) {
+      const int kk = i * 4 + w;
       H4 kh4 = {}, vh4 = {};
-      if (kk < rows_per_slot) {
-        const size_t off = (is_full ? size_t(pos0 + kk) : size_t(kk)) * kv_dim + size_t(kvh) * HD + lane * 4;
-        const float4 kv = LoadKv4((is_full ? kv_k : st_k) + off);
-        const float4 vv = LoadKv4((is_full ? kv_v : st_v) + off);
+      if (kk < n) {
+        const float4 kv = LoadKv4(reinterpret_cast<const Kv*>(&next.k[i]));
+        const float4 vv = LoadKv4(reinterpret_cast<const Kv*>(&next.v[i]));
         kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
         vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
       }
       *reinterpret_cast<H4*>(&s_k[kk][(chunk ^ (kk & 7)) * 8 + sub * 4]) = kh4;
-      s_v[lane * 4 + 0][kk] = vh4[0];
-      s_v[lane * 4 + 1][kk] = vh4[1];
-      s_v[lane * 4 + 2][kk] = vh4[2];
-      s_v[lane * 4 + 3][kk] = vh4[3];
+      s_v[MuseVtRow(lane * 4 + 0)][kk] = vh4[0];
+      s_v[MuseVtRow(lane * 4 + 1)][kk] = vh4[1];
+      s_v[MuseVtRow(lane * 4 + 2)][kk] = vh4[2];
+      s_v[MuseVtRow(lane * 4 + 3)][kk] = vh4[3];
     }
-  }
-  __syncthreads();
+  };
 
-  {
+  const int k_half = w & 1, d_half = w >> 1, r16_sw = row16 & 7;
+  crucible::GemmF8 o_acc[2] = {};
+  fetch(0);
+  for (int tile = 0; tile <= prefix_tiles; ++tile) {
+    const bool tail = tile == prefix_tiles;
+    stage(tile_rows(tile));
+    if (!tail) fetch(tile + 1);
+    MuseLocalSync();
+
     crucible::GemmF8 sc_acc = {};
     const int k_row = k_half * 16 + row16;
     const int kr_sw = k_row & 7;
@@ -1362,36 +1269,34 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
     }
 #pragma unroll
     for (int z = 0; z < 8; ++z) s_s[d_half][crucible::prefill::FragmentRow(z)][k_row] = sc_acc[z];
-    __syncthreads();
+    MuseLocalSync();
 
-    for (int r = w * 4; r < w * 4 + 4; ++r) {
-      const int rl = r_tile0 + r;
-      bool valid = false;
-      if (r < n_q && lane < rows_per_slot) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int r = w * 4 + j, rl = r_tile0 + r;
+      bool valid = r < n_q;
+      if (tail) {
+        valid = valid && lane < rows_per_slot;
         if (tree) {
-          const int dr = int(tree->depth[rl]);
-          const int dj = int(tree->depth[lane]);
-          valid = (dj <= dr) && (int(tree->key[rl][dj]) == lane) && (is_full || (dr - dj) < sliding_window);
+          const int dj = valid ? int(tree->depth[lane]) : 0;
+          valid = valid && dj <= depth[j] && int(tree->key[rl][dj]) == lane && (is_full || depth[j] - dj < sliding_window);
         } else {
-          valid = (lane <= rl) && (is_full || (rl - lane) < sliding_window);
+          valid = valid && lane <= rl && (is_full || rl - lane < sliding_window);
         }
+      } else {
+        const int pk = k_min + tile * BK + lane;
+        valid = valid && pk < pos0 && (is_full || pk >= pos0 + depth[j] - sliding_window + 1);
       }
       const float sc = valid ? (s_s[0][r][lane] + s_s[1][r][lane]) : -INFINITY;
-      const float rmax = MuseWaveMax32(sc);
-      const float m_old = s_m[r];
-      const float m_new = fmaxf(m_old, rmax);
-      const float l_old = s_l[r];
-      const float alpha = (l_old > 0.0f && m_new > -INFINITY) ? expf(m_old - m_new) : 0.0f;
+      const float m_new = fmaxf(m[j], MuseWaveMax32(sc));
+      const float alpha = (l[j] > 0.0f && m_new > -INFINITY) ? expf(m[j] - m_new) : 0.0f;
       const float pval = (valid && m_new > -INFINITY) ? expf(sc - m_new) : 0.0f;
-      const float psum = crucible::WaveSum(pval);
       s_p[r][lane] = (_Float16)pval;
-      if (lane == 0) {
-        s_m[r] = m_new;
-        s_l[r] = l_old * alpha + psum;
-        s_alpha[r] = alpha;
-      }
+      l[j] = l[j] * alpha + MuseWaveSum(pval);
+      m[j] = m_new;
+      if (lane == 0) s_alpha[r] = alpha;
     }
-    __syncthreads();
+    MuseLocalSync();
 
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
@@ -1407,7 +1312,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
       ap[1] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 8]);
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
-        const int d_col = (w * 2 + u) * 16 + row16;
+        const int d_col = MuseVtRow((w * 2 + u) * 16 + row16);
         crucible::GemmH16 bf;
         U4* bp = reinterpret_cast<U4*>(&bf);
         bp[0] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 0]);
@@ -1415,10 +1320,13 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
         o_acc[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, o_acc[u]);
       }
     }
-    __syncthreads();
+    MuseLocalSync();
   }
 
-  if (tid < n_q) s_alpha[tid] = 1.0f / s_l[tid];
+  if (lane == 0) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) s_alpha[w * 4 + j] = 1.0f / l[j];
+  }
   __syncthreads();
 #pragma unroll
   for (int u = 0; u < 2; ++u) {
@@ -1456,28 +1364,25 @@ __global__ void __launch_bounds__(256) MuseLogitSoftcapKernel(
 }
 
 // Copies one lateral tree row (src -> dst) across all sliding staging layers and global full layers.
-// Grid: (ceil(kv_dim / 256), 2 * layers), Block: 256.
+// Grid: (ceil(kv_dim / 256), layers), Block: 256.
 template <class Kv>
 __global__ void __launch_bounds__(256) MuseCompactTreeKernel(
     Kv* __restrict__ swa_k, Kv* __restrict__ swa_v,
-    Kv* __restrict__ full_k, Kv* __restrict__ full_v,
-    int n_swa, int n_full, int kv_dim, int stage_rows, int max_ctx, int pos0, int dst, int src) {
+    Kv* __restrict__ full_k, Kv* __restrict__ full_v, uint8_t* const* pages,
+    int n_swa, int kv_dim, int stage_rows, int max_ctx, int pos0, int dst, int src) {
   const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
   if (c >= kv_dim) return;
   const int m = int(blockIdx.y);
   if (m < n_swa) {
-    Kv* base = swa_k + size_t(m) * stage_rows * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
-  } else if (m < 2 * n_swa) {
-    Kv* base = swa_v + size_t(m - n_swa) * stage_rows * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
-  } else if (m < 2 * n_swa + n_full) {
-    Kv* base = full_k + (size_t(m - 2 * n_swa) * max_ctx + pos0) * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
-  } else {
-    Kv* base = full_v + (size_t(m - 2 * n_swa - n_full) * max_ctx + pos0) * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
+    const size_t off = size_t(m) * stage_rows * kv_dim;
+    MuseKvView<Kv>{swa_k + off, swa_v + off}.CopyChannel(dst, src, kv_dim, c);
+    return;
   }
+  const int visit = m - n_swa;
+  const size_t off = size_t(visit) * max_ctx * kv_dim;
+  const auto cache = pages ? MuseKvView<Kv>{nullptr, nullptr, pages, visit}
+                           : MuseKvView<Kv>{full_k + off, full_v + off};
+  cache.CopyChannel(pos0 + dst, pos0 + src, kv_dim, c);
 }
 
 // Commits accepted prefix rows [0..keep) from verify staging into the wrapping SWA rings.
@@ -1769,7 +1674,7 @@ __device__ __forceinline__ void MuseDFlashHeadNormRopeDev(
     float& a, float& b, bool live, const uint16_t* nw, int i, int half, int head_dim,
     float eps, float theta, int pos, float* smem2) {
   float ss = live ? (a * a + b * b) : 0.0f;
-  ss = crucible::WaveSum(ss);
+  ss = MuseWaveSum(ss);
   if ((threadIdx.x & 31) == 0) smem2[threadIdx.x >> 5] = ss;
   __syncthreads();
   const float inv = rsqrtf((smem2[0] + smem2[1]) / float(head_dim) + eps);
@@ -1894,7 +1799,7 @@ __global__ void __launch_bounds__(32) MuseDFlashBlockAttnKernel(
   }
   float m = -INFINITY, l = 0.0f;
   auto step = [&](float dot_part, const float* vv) {
-    const float s = crucible::WaveSum(dot_part) * scale;
+    const float s = MuseWaveSum(dot_part) * scale;
     const float m_new = fmaxf(m, s);
     const float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
     const float beta = __expf(s - m_new);
@@ -1934,6 +1839,98 @@ __global__ void __launch_bounds__(32) MuseDFlashBlockAttnKernel(
   for (int j = 0; j < 4; ++j) {
     if (j < per) out[(size_t(r) * q_heads + qh) * head_dim + lane * per + j] = DFlashRoundBf16(acc[j] * inv_l);
   }
+}
+
+// MuseDFlashBlockAttnKernel for head_dim 128 when four query heads or more share a KV head. The 16 waves of a
+// workgroup (4 heads x 4 block rows) stage each key tile once in LDS (16 KiB) and fetch the next tile while they
+// use it. Every head keeps the key order and the arithmetic of the one-head kernel (0 ULP).
+// Grid: (q_heads / 4, B * ceil(block_size / 4)), Block: 512.
+__global__ void __launch_bounds__(512) MuseDFlashBlockAttnGqa4Kernel(
+    const float* __restrict__ q, MuseDFlashBatchRings8 rings,
+    const float* __restrict__ kb, const float* __restrict__ vb,
+    int q_heads, int kv_heads, int block_size, int window,
+    MuseDFlashBatchMeta8 meta, float* __restrict__ out,
+    const MuseDFlashBatchMeta8* __restrict__ meta_dev) {
+  constexpr int HD = 128, kRing = 32, kBlock = 16;
+  const int wave = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+  const int groups = (block_size + 3) >> 2;
+  const int slot = int(blockIdx.y) / groups, t0 = (int(blockIdx.y) - slot * groups) * 4;
+  const int qh = int(blockIdx.x) * 4 + (wave & 3), t = t0 + (wave >> 2);
+  const bool live = t < block_size;
+  const int kvd = kv_heads * HD;
+  const size_t kv_off = size_t(qh / (q_heads / kv_heads)) * HD + size_t(lane) * 4u;
+  const float scale = rsqrtf(float(HD));
+  const int pos = meta_dev ? meta_dev->pos[slot] : meta.pos[slot];
+  const int ctx_rows = meta_dev ? meta_dev->ctx_rows[slot] : meta.ctx_rows[slot];
+  const size_t q_off = (size_t(slot * block_size + (live ? t : t0)) * q_heads + qh) * HD + size_t(lane) * 4u;
+  const float4 qv = *reinterpret_cast<const float4*>(q + q_off);
+
+  union alignas(16) Tile {
+    uint16_t ring[2][kRing][HD];
+    float block[2][kBlock][HD];
+  };
+  __shared__ Tile s;
+  float4 acc = {};
+  float m = -INFINITY, l = 0.0f;
+  auto step = [&](float4 kv, float4 vv) {
+    const float d = fmaf(qv.w, kv.w, fmaf(qv.z, kv.z, fmaf(qv.y, kv.y, fmaf(qv.x, kv.x, 0.0f))));
+    const float score = MuseWaveSum(d) * scale;
+    const float m_new = fmaxf(m, score);
+    const float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
+    const float beta = __expf(score - m_new);
+    l = fmaf(l, alpha, beta);
+    acc.x = fmaf(acc.x, alpha, beta * vv.x);
+    acc.y = fmaf(acc.y, alpha, beta * vv.y);
+    acc.z = fmaf(acc.z, alpha, beta * vv.z);
+    acc.w = fmaf(acc.w, alpha, beta * vv.w);
+    m = m_new;
+  };
+
+  // The window of row t starts t - t0 keys after the window of row t0, which sets the tiles of the group.
+  const int first0 = max(pos - ctx_rows, pos + t0 - window + 1);
+  const int first = max(pos - ctx_rows, pos + t - window + 1);
+  int slot0 = first0 < pos ? first0 % window : 0;
+  MuseKvRows<uint16_t, 2> next;
+  auto fetch = [&](int n) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int row = i * 16 + wave < n ? i * 16 + wave : 0;
+      const size_t off = size_t(MuseRingSlot(slot0, row, window)) * kvd + kv_off;
+      next.Fetch(i, rings.k[slot] + off, rings.v[slot] + off);
+    }
+    slot0 = MuseRingSlot(slot0, kRing, window);
+  };
+  if (first0 < pos) fetch(min(kRing, pos - first0));
+  for (int p = first0; p < pos; p += kRing) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      *reinterpret_cast<uint2*>(&s.ring[0][i * 16 + wave][lane * 4]) = next.k[i];
+      *reinterpret_cast<uint2*>(&s.ring[1][i * 16 + wave][lane * 4]) = next.v[i];
+    }
+    if (p + kRing < pos) fetch(min(kRing, pos - p - kRing));
+    MuseLocalSync();
+    const int n = min(kRing, pos - p);
+    for (int i = max(0, first - p); i < n; ++i) {
+      step(LoadKv4(&s.ring[0][i][lane * 4]), LoadKv4(&s.ring[1][i][lane * 4]));
+    }
+    MuseLocalSync();
+  }
+  for (int p = 0; p < block_size; p += kBlock) {
+    if (p + wave < block_size) {
+      const size_t off = size_t(slot * block_size + p + wave) * kvd + kv_off;
+      *reinterpret_cast<float4*>(&s.block[0][wave][lane * 4]) = *reinterpret_cast<const float4*>(kb + off);
+      *reinterpret_cast<float4*>(&s.block[1][wave][lane * 4]) = *reinterpret_cast<const float4*>(vb + off);
+    }
+    MuseLocalSync();
+    const int n = min(kBlock, block_size - p);
+    for (int i = 0; i < n; ++i) step(LoadKv4(&s.block[0][i][lane * 4]), LoadKv4(&s.block[1][i][lane * 4]));
+    MuseLocalSync();
+  }
+  if (!live) return;
+  const float inv_l = 1.0f / l;
+  *reinterpret_cast<float4*>(out + q_off) = make_float4(
+      DFlashRoundBf16(acc.x * inv_l), DFlashRoundBf16(acc.y * inv_l),
+      DFlashRoundBf16(acc.z * inv_l), DFlashRoundBf16(acc.w * inv_l));
 }
 
 __global__ void __launch_bounds__(256) MuseDFlashSiluMulKernel(
@@ -2127,7 +2124,7 @@ __global__ void __launch_bounds__(32) MuseDFlashWalkKernel(
       const double u = crucible::sampling::KeyedUniform(seed, pos0 + uint64_t(e), id);
       const float logit = (lane < k) ? scores[(idx * k + prev) * k + lane] : -INFINITY;
       float mx = logit;
-      for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor(mx, d));
+      mx = MuseWaveMax32(mx);
       const float weight = expf((logit - mx) / temperature);
       float sum = weight;
       for (int d = 16; d; d >>= 1) sum += __shfl_xor(sum, d);

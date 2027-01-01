@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace crucible {
@@ -22,9 +23,14 @@ inline bool PrefillWidthSupported(int K) { return (K >= 3 && K <= kPrefillMaxK) 
 inline int ParseRows(int n) { return n == 4 || n == 8 || n == 16 ? n : 2; }
 template<class T> inline T* PrefillUpload(const std::vector<T>& values) {
   if (values.empty()) return nullptr;
-  T* dst;
+  T* dst = nullptr;
   HIP_OK(hipMalloc(&dst, values.size()*sizeof(T)));
-  HIP_OK(hipMemcpy(dst, values.data(), values.size()*sizeof(T), hipMemcpyHostToDevice));
+  try {
+    HIP_OK(hipMemcpy(dst, values.data(), values.size()*sizeof(T), hipMemcpyHostToDevice));
+  } catch (...) {
+    HIP_OK_CLEANUP(hipFree(std::exchange(dst, nullptr)));
+    throw;
+  }
   return dst;
 }
 
@@ -213,7 +219,7 @@ struct PrefillTileWalk {
 // the results are bitwise equal. COPY > 0 only makes a separate instantiation (the same code): see
 // PrefillMoeGemmBody.
 template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bool HALF_OUT=false,bool FRONT=false,int COPY=0,
-         class Columns=std::nullptr_t> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
+         int WeightAux=kCacheDefault, class Columns=std::nullptr_t> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
     const Exl3GemmItem& it, uint32_t* ws, GemmF8* keep=nullptr, Columns columns=nullptr) {
   constexpr bool packet_order = !std::is_same_v<Columns, std::nullptr_t>;
   static_assert(!FRONT || !packet_order);
@@ -252,9 +258,9 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
   uint32_t raw[NB][3];
 #pragma unroll
   for (int n=0; n<NB; ++n) {
-    raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0,0,0);
-    raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1,0,0);
-    raw[n][2]=K>=5 ? __builtin_amdgcn_raw_buffer_load_b32(rs[n],o2,0,0) : 0;
+    raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0,0,WeightAux);
+    raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1,0,WeightAux);
+    raw[n][2]=K>=5 ? __builtin_amdgcn_raw_buffer_load_b32(rs[n],o2,0,WeightAux) : 0;
   }
   for (int a=0; a<A; ++a) {
     GemmH16 afr[RM];
@@ -288,9 +294,9 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
 #pragma unroll
     for (int n=0; n<NB; ++n) {
       const uint32_t w0=raw[n][0], w1=raw[n][1], w2=raw[n][2];
-      raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0+next,0,0);
-      raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1+next,0,0);
-      if constexpr (K>=5) raw[n][2]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o2+next,0,0);
+      raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0+next,0,WeightAux);
+      raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1+next,0,WeightAux);
+      if constexpr (K>=5) raw[n][2]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o2+next,0,WeightAux);
       GemmH16 bf;
       if constexpr (EARLY_A) {
         __half2 p[4];
@@ -459,7 +465,7 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
 // PrefillGemmOutKernel for groups whose jobs all have the width KW (7 or 8, the h6_ng8 packs); one
 // width per instantiation, as for K6. A copy of PrefillGemmOutKernel, not a shared inline store
 // function: that refactor changed the code of the train 23 kernels (isa_same).
-template <int RM, int NB, bool EARLY, int KW, bool FRONT = false, class... EPI>
+template <int RM, int NB, bool EARLY, int KW, bool FRONT = false, int WeightAux = kCacheDefault, class... EPI>
 __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKernel(const LinJob* __restrict__ lin,
     const Exl3GemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
   static_assert(sizeof...(EPI) <= 1 && (KW == 7 || KW == 8));
@@ -471,7 +477,7 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   const Exl3GemmJob j = jobs[it.job];
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
-  PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
+  PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT,0,WeightAux>(j,it,ws,acc);
   // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
   const LinJob L = lin[it.job];
   if constexpr (sizeof...(EPI) > 0 || RM > 8) {
@@ -677,6 +683,9 @@ __global__ void __launch_bounds__(256) VerifyWmmaK6FrontKernel(
   }
 }
 
+#endif
+
+#if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_LINEAR_TU)
 // Split-K front-order K5..K8 WMMA output projection for row-major j.xh (G.a_out at R = 17..32):
 // launches dim3(O / 128, S) blocks of 8 waves (NB=1), streams weights with CACHE=4 and 4-tile
 // prefetch, writes j.partial, and fuses the deterministic Wht128 + residual epilogue on the last split.
@@ -852,14 +861,25 @@ inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* j
 
 // A group of one wide width kw (7 or 8), engine or front tile order, RM 2, 4 or 8 (as K6).
 template <class... EPI>
-inline void LaunchPrefillGemmOutWide(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+inline void LaunchPrefillGemmOutWide(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count, const EPI&... epi) {
+#ifdef QWEN4_MODEL_TARGET
+  // Every item still covers the whole row range, including the GDN convolution halo.
+  const int tile = PrefillStreamTile(kw, front, rm, rows);
+  if (tile) {
+    if (tile == 2) PrefillGemmOutWideKernel<2, 2, true, 8, true, kCacheStream, EPI...>
+        <<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    else PrefillGemmOutWideKernel<4, 2, true, 8, true, kCacheStream, EPI...>
+        <<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    return;
+  }
+#endif
   auto go = [&](auto kc, auto fc) {
     constexpr int KW = decltype(kc)::value;
     constexpr bool F = decltype(fc)::value;
-    if (rm == 8) PrefillGemmOutWideKernel<8, 2, true, KW, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
-    else if (rm == 4) PrefillGemmOutWideKernel<4, 2, true, KW, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
-    else if (rm == 2) PrefillGemmOutWideKernel<2, 2, true, KW, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    if (rm == 8) PrefillGemmOutWideKernel<8, 2, true, KW, F, kCacheDefault, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    else if (rm == 4) PrefillGemmOutWideKernel<4, 2, true, KW, F, kCacheDefault, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    else if (rm == 2) PrefillGemmOutWideKernel<2, 2, true, KW, F, kCacheDefault, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
     else { std::fprintf(stderr, "K%d fused output GEMM supports RM 2, 4 and 8\n", KW); std::abort(); }
   };
   auto order = [&](auto kc) {
@@ -874,21 +894,19 @@ inline void LaunchPrefillGemmOutWide(int kw, int rm, bool front, const LinJob* l
 #ifdef MODULAR_BUILD
 void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
                                  const Exl3GemmItem* items, int count, bool k6, bool front);
-void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count);
-#ifdef QWEN4_MODEL_TARGET
 void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
                                      hipStream_t stream = nullptr);
-#endif
 template <class Epi>
 inline void LaunchPrefillGemmOutWithEpi(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
                                         const Exl3GemmItem* items, int count, bool k6, bool front, const Epi& epi) {
   LaunchPrefillGemmOut(rm, lin, jobs, items, count, k6, front, epi);
 }
 template <class Epi>
-inline void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+inline void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                             const Exl3GemmItem* items, int count, const Epi& epi) {
-  LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count, epi);
+  LaunchPrefillGemmOutWide(kw, rm, front, rows, lin, jobs, items, count, epi);
 }
 template <class Epi>
 inline void LaunchHalfGemmOutWithEpi(const LinJob* lin, const HalfGemmJob* jobs, const Exl3GemmItem* items,
@@ -901,16 +919,14 @@ void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* j
                                  const Exl3GemmItem* items, int count, bool k6, bool front) {
   LaunchPrefillGemmOut(rm, lin, jobs, items, count, k6, front);
 }
-void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count) {
-  LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count);
+  LaunchPrefillGemmOutWide(kw, rm, front, rows, lin, jobs, items, count);
 }
-#ifdef QWEN4_MODEL_TARGET
 void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
                                      hipStream_t stream) {
   LaunchVerifyWmmaOutSplit(K, jobs, actual_R, col_blocks, splits, stream);
 }
-#endif
 #endif
 
 // Per-group GEMM shapes. By default they follow the chunk rows, as measured by
@@ -982,11 +998,26 @@ struct PrefillLinear {
   }
 
   // Releases the device plan arrays (the engine's plan cache evicts with it).
-  void Free() {
-    for (void* p : {(void*)linear, (void*)gemm, (void*)items, (void*)input, (void*)output, (void*)hjobs, (void*)hitems})
-      if (p) HIP_OK(hipFree(p));
-    linear = nullptr; gemm = nullptr; items = nullptr; input = nullptr; output = nullptr;
-    hjobs = nullptr; hitems = nullptr;
+  // Detaches every pointer before HIP_OK_CLEANUP so destructors never throw and retries never double-free.
+  void Free() noexcept {
+    auto release = [](auto*& ptr) noexcept {
+      if (auto* p = std::exchange(ptr, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    };
+    release(linear);
+    release(gemm);
+    release(items);
+    release(input);
+    release(output);
+    release(hjobs);
+    release(hitems);
+    count = 0;
+    nin = 0;
+    nout = 0;
+    count6 = 0;
+    nruns = 0;
+    half = false;
+    wcopy = nullptr;
+    hcount = 0;
   }
   __half* repack = nullptr;  // packed copy of an input written row-major elsewhere
 
@@ -997,22 +1028,30 @@ struct PrefillLinear {
   void Build(std::vector<LinJob> source, PrefillGemmShape g, __half* repack_dst, float* partial,
              size_t partial_cap, __half* xh, size_t xh_cap, const std::vector<int>& front_s = {},
              __half* wcopy_dst = nullptr, size_t wcopy_cap = 0) {
+    PrefillLinear built;
+    struct BuiltGuard {
+      PrefillLinear& plan;
+      bool armed = true;
+      ~BuiltGuard() {
+        if (armed) plan.Free();
+      }
+    } guard{built};
     size_t po = 0, xo = 0;
-    nin = 0;
-    nruns = 0;
-    shape = g; repack = g.packed ? repack_dst : nullptr; front = false;
+    built.nin = 0;
+    built.nruns = 0;
+    built.shape = g; built.repack = g.packed ? repack_dst : nullptr; built.front = false;
     std::vector<int> widths, outs;
     for (const LinJob& job : source) { widths.push_back(job.K); outs.push_back(job.O); }
     const bool fusable = PrefillGroupFusable(g.packed, outs.data(), (int)outs.size());
     const PrefillFusedClasses classes = PrefillFusedClassesOf(widths.data(), (int)widths.size(), fusable);
-    fused = classes.fused; k6 = classes.k6; split = classes.split;
-    wide = PrefillWideKOf(widths.data(), (int)widths.size());
-    if (wide != 0 && !fused) {
+    built.fused = classes.fused; built.k6 = classes.k6; built.split = classes.split;
+    built.wide = PrefillWideKOf(widths.data(), (int)widths.size());
+    if (built.wide != 0 && !built.fused) {
       std::fprintf(stderr,"prefill GEMM: K7 and K8 need the fused packed GEMM\n");
       std::exit(2);
     }
-    if (wide < 0) split = false;  // the class runs cover the split role
-    const int step = fused ? kFusedWaves : 4;
+    if (built.wide < 0) built.split = false;  // the class runs cover the split role
+    const int step = built.fused ? kFusedWaves : 4;
     // Packed input transforms derive their items (PrefillInItem) when every
     // job has the same R and I; LinInKernel and mixed groups read a list.
     const bool listed = !g.packed || std::any_of(source.begin(), source.end(), [&](const LinJob& j) {
@@ -1029,56 +1068,63 @@ struct PrefillLinear {
       job.S = 1; job.partial = partial+po; job.xh = xh+xo;
       // A fused group never writes the fp32 partial (PrefillGemmOutKernel keeps the tile in registers and LDS), so
       // only an unfused group takes workspace; the fused jobs point at its start.
-      if (!fused) po += (size_t)job.R*job.O;
+      if (!built.fused) po += (size_t)job.R*job.O;
       xo += (size_t)job.R*job.I;
-      jobs.push_back(job);
+      built.jobs.push_back(job);
       const int fs = j < front_s.size() ? front_s[j] : 0;
-      if (j > 0 && (fs > 0) != front) {
+      if (j > 0 && (fs > 0) != built.front) {
         std::fprintf(stderr,"prefill linear group mixes front and engine tile orders\n"); std::exit(2);
       }
-      front = fs > 0;
-      if (front && (!fused || !FrontFitsShape(job.I/16,job.O/16,fs))) {
+      built.front = fs > 0;
+      if (built.front && (!built.fused || !FrontFitsShape(job.I/16,job.O/16,fs))) {
         std::fprintf(stderr,"front tile order needs the fused packed prefill GEMM\n"); std::exit(2);
       }
-      gj.push_back({job.tiles,repack ? repack : job.xh,job.partial,nullptr,job.I,job.O,job.R,1,job.K,job.R,fs});
+      gj.push_back({job.tiles,built.repack ? built.repack : job.xh,job.partial,nullptr,job.I,job.O,job.R,1,job.K,job.R,fs});
       for (int r = 0; r < job.R; r += 16*g.rm)
         for (int b = 0; b < job.O/16; b += step) gi.push_back({(int)j,0,r,b});
       // The fused GEMM applies the output transform itself, so Run never
       // reads output items there (about 322 MiB per 4096-row plan).
-      nin += job.R*(job.I/128);
+      built.nin += job.R*(job.I/128);
       for (int r = 0; r < job.R; ++r) {
         if (listed) for (int b = 0; b < job.I/128; ++b) in.push_back({(int)j,r,b});
-        if (!fused) for (int b = 0; b < job.O/128; ++b) out.push_back({(int)j,r,b});
+        if (!built.fused) for (int b = 0; b < job.O/128; ++b) out.push_back({(int)j,r,b});
       }
     }
     // Split: K6 items first. The order of items does not change any output.
-    count6 = split ? (int)(std::stable_partition(gi.begin(), gi.end(), [&](const Exl3GemmItem& it) {
+    built.count6 = built.split ? (int)(std::stable_partition(gi.begin(), gi.end(), [&](const Exl3GemmItem& it) {
       return source[it.job].K == 6;
     }) - gi.begin()) : 0;
     // A wide-mixed fused group runs one fused launch per width class. Items
     // are disjoint tiles, so the bucket order changes no output.
-    if (wide < 0) {
+    if (built.wide < 0) {
       std::vector<int> item_k(gi.size());
       for (size_t i = 0; i < gi.size(); ++i) item_k[i] = source[gi[i].job].K;
-      const std::vector<int> perm = PrefillClassRuns(item_k.data(), (int)gi.size(), runs);
+      const std::vector<int> perm = PrefillClassRuns(item_k.data(), (int)gi.size(), built.runs);
       std::vector<Exl3GemmItem> bucketed(gi.size());
       for (size_t i = 0; i < perm.size(); ++i) bucketed[i] = gi[perm[i]];
       gi.swap(bucketed);
-      nruns = 0;
+      built.nruns = 0;
       for (int r = 0; r < 4; ++r)
-        if (runs[r].count > 0) runs[nruns++] = runs[r];
+        if (built.runs[r].count > 0) built.runs[built.nruns++] = built.runs[r];
       static std::atomic<bool> mixed_logged{false};
       if (!mixed_logged.exchange(true)) {
-        std::fprintf(stderr, "prefill GEMM: wide-mixed group, %d fused launches per run\n", nruns);
+        std::fprintf(stderr, "prefill GEMM: wide-mixed group, %d fused launches per run\n", built.nruns);
       }
     }
-    if (po > partial_cap || xo > xh_cap || (repack && (source.size() != 1 || source[0].I % 128))) {
+    if (po > partial_cap || xo > xh_cap || (built.repack && (source.size() != 1 || source[0].I % 128))) {
       std::fprintf(stderr,"prefill linear workspace is too small\n"); std::exit(1);
     }
-    linear=PrefillUpload(jobs); gemm=PrefillUpload(gj); items=PrefillUpload(gi);
-    input=PrefillUpload(in); output=PrefillUpload(out);
-    count=gi.size(); nout=out.size();
-    BuildHalf(gj, front_s, wcopy_dst, wcopy_cap);
+    built.linear = PrefillUpload(built.jobs);
+    built.gemm = PrefillUpload(gj);
+    built.items = PrefillUpload(gi);
+    built.input = PrefillUpload(in);
+    built.output = PrefillUpload(out);
+    built.count = (int)gi.size();
+    built.nout = (int)out.size();
+    built.BuildHalf(gj, front_s, wcopy_dst, wcopy_cap);
+    Free();
+    *this = std::move(built);
+    guard.armed = false;
   }
   // The half path takes fused groups of supported widths (K3..8 on Qwen4, K3..6 on Flash-Next)
   // with at least kHalfMinRows rows whose decode copy fits.
@@ -1097,10 +1143,13 @@ struct PrefillLinear {
     int columns = 0;
     for (const auto& e : gj) columns += e.O;
     const std::vector<Exl3GemmItem> hi = HalfItems(hj, HalfGroupFor(columns));
-    half = true; wcopy = dst; hcount = (int)hi.size();
     hfront.assign(gj.size(), 0);
     for (size_t j = 0; j < gj.size() && j < front_s.size(); ++j) hfront[j] = front_s[j];
-    hjobs = PrefillUpload(hj); hitems = PrefillUpload(hi);
+    hjobs = PrefillUpload(hj);
+    hitems = PrefillUpload(hi);
+    half = true;
+    wcopy = dst;
+    hcount = (int)hi.size();
   }
   // Every job reads the fp16 source with one stride and has the same R and I.
   bool SharedSource() const {
@@ -1163,11 +1212,11 @@ struct PrefillLinear {
           if (rn.k >= 7) {
 #ifdef MODULAR_BUILD
             if constexpr (sizeof...(EPI) == 0)
-              LaunchPrefillGemmOutWideModular(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count);
+              LaunchPrefillGemmOutWideModular(rn.k, shape.rm, front, 0, linear, gemm, items + rn.off, rn.count);
             else
-              LaunchPrefillGemmOutWideWithEpi(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+              LaunchPrefillGemmOutWideWithEpi(rn.k, shape.rm, front, 0, linear, gemm, items + rn.off, rn.count, epi...);
 #else
-            LaunchPrefillGemmOutWide(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+            LaunchPrefillGemmOutWide(rn.k, shape.rm, front, 0, linear, gemm, items + rn.off, rn.count, epi...);
 #endif
           } else {
 #ifdef MODULAR_BUILD
@@ -1197,11 +1246,13 @@ struct PrefillLinear {
         HalfGemmOutKernel<kHalfKC, EPI...><<<hcount, 128>>>(linear, hjobs, hitems, hcount, epi...);
 #endif
       } else if (wide) {
+        // An explicit input list can contain different row counts or widths.
+        const int rows = !input && jobs[0].I == kHidden ? jobs[0].R : 0;
 #ifdef MODULAR_BUILD
-        if constexpr (sizeof...(EPI) == 0) LaunchPrefillGemmOutWideModular(wide,shape.rm,front,linear,gemm,items,count);
-        else LaunchPrefillGemmOutWideWithEpi(wide,shape.rm,front,linear,gemm,items,count,epi...);
+        if constexpr (sizeof...(EPI) == 0) LaunchPrefillGemmOutWideModular(wide,shape.rm,front,rows,linear,gemm,items,count);
+        else LaunchPrefillGemmOutWideWithEpi(wide,shape.rm,front,rows,linear,gemm,items,count,epi...);
 #else
-        LaunchPrefillGemmOutWide(wide,shape.rm,front,linear,gemm,items,count,epi...);
+        LaunchPrefillGemmOutWide(wide,shape.rm,front,rows,linear,gemm,items,count,epi...);
 #endif
       } else if (split) {
 #ifdef MODULAR_BUILD
@@ -1237,6 +1288,39 @@ struct PrefillLinear {
     size_t o = 0;
     for (size_t i = 0; i < j; ++i) o += (size_t)jobs[i].I * jobs[i].O;
     return wcopy + o;
+  }
+  bool CanFuseHalfLora() const { return fused && half && !nruns && jobs.size() == 1; }
+  // Runs a single-job half-path output projection with fused mid @ B_T LoRA add in the epilogue.
+  template <class Mark>
+  void RunWithLora(Mark mark, bool input_packed, const float* lora_mid, const void* lora_b_t, int lora_rank,
+                   bool lora_b_bf16) const {
+    if (!CanFuseHalfLora() || lora_mid == nullptr || lora_b_t == nullptr || lora_rank <= 0) {
+      std::fprintf(stderr, "prefill linear: invalid fused LoRA half-path call\n");
+      std::abort();
+    }
+    if (repack && !input_packed) {
+      const LinJob& j = jobs[0];
+#ifdef MODULAR_BUILD
+      LaunchPrefillPackRowsModular(j.xh, repack, j.R, j.I);
+#else
+      PrefillPackRowsKernel<<<(PackRowsThreads(j.R, j.I) + 255) / 256, 256>>>(j.xh, repack, j.R, j.I);
+#endif
+    }
+    mark("lin_in");
+    const LinJob& J = jobs[0];
+    LaunchHalfCopy(J.K, hfront[0], J.tiles, HalfCopyOf(0), J.I, J.O);
+#ifdef MODULAR_BUILD
+    LaunchHalfGemmOutLoraModular(lora_b_bf16, linear, hjobs, hitems, hcount, lora_mid, lora_b_t, lora_rank);
+#else
+    if (lora_b_bf16) {
+      HalfGemmOutLoraKernel<kHalfKC, true><<<hcount, 128>>>(linear, hjobs, hitems, hcount, lora_mid, lora_b_t,
+                                                            lora_rank);
+    } else {
+      HalfGemmOutLoraKernel<kHalfKC, false><<<hcount, 128>>>(linear, hjobs, hitems, hcount, lora_mid, lora_b_t,
+                                                             lora_rank);
+    }
+#endif
+    mark("lin_gemm");
   }
   void Run(bool transform_input = true, bool transform_output = true) const {
     Run(transform_input, transform_output, [](const char*) {});

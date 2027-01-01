@@ -14,8 +14,10 @@
 #include <vector>
 
 #include "../model/hy4flash/arena_plan.h"
+#include "../model/hy4flash/hy4flash_tu_api.h"
 #include "../model/hy4flash/schema.h"
 #include "../runtime/dflash_accept.h"
+#include "../runtime/pixel_staging.h"
 #include "../runtime/sha256.h"
 #include "crucible_plugin_v1.h"
 #include "hy4flash_paged_kv.h"
@@ -77,7 +79,7 @@ inline Options ParseFlags(const ServeConfig& config) {
       sc.kv_pages_per_segment = args.Int(1, h::kHy4FlashKvMaxPagesPerSeg);
       if (!h::IsValidHy4FlashPagesPerSegment(sc.kv_pages_per_segment))
         args.Refuse("--kv-pages-per-segment must be a power of two");
-    } else if (args.Is("--kv-pool-tokens")) o.pool_tokens = args.Int(1, h::kMaxBatchSlots * h::kMaxContext);
+    } else if (args.Is("--kv-pool-tokens")) o.pool_tokens = args.Int(1, h::kMaxPoolTokens);
     else if (args.Is("--kv-tier")) {
       const auto tier = args.Value();
       if (tier == "bf16") o.tier = h::Hy4KvTier::kBf16;
@@ -95,7 +97,6 @@ inline Options ParseFlags(const ServeConfig& config) {
   CheckPagedServeStart(kFamily, sc);
   CheckShortStreams(kFamily, o, "less than --streams");
   CheckShortContext(kFamily, o, o.load.context, "in 1..ctx-1");
-  if (o.pool_tokens > o.load.context * o.streams) args.Refuse("KV pool exceeds the requested contexts");
   if (o.numerics.exact_mode) o.tier = h::Hy4KvTier::kBf16;
   if (o.load.prefill_rows == 0) o.load.prefill_rows = h::kMaxPrefillRows;
   o.load.vision = o.vision;
@@ -112,9 +113,7 @@ inline h::Hy4ArenaPlan Arena(const Options& o, const SessionConfig& sc, uint64_t
   r.context_tokens = o.load.context;
   r.prefill_rows = o.load.prefill_rows;
   r.pooled_tokens = o.pool_tokens;
-  if (!r.pooled_tokens && !sc.state_dir.empty() && sc.state_disk_write_gib_per_day != 0 &&
-      int64_t(sc.slots) * o.load.context > h::kMaxContext)
-    r.pooled_tokens = h::kMaxContext;
+  r.min_segments = sc.kv_min_segments;
   if (sc.kv_pages_per_segment) r.pages_per_segment = sc.kv_pages_per_segment;
   r.kv_tier = o.tier;
   r.exact_mode = o.numerics.exact_mode;
@@ -123,16 +122,27 @@ inline h::Hy4ArenaPlan Arena(const Options& o, const SessionConfig& sc, uint64_t
   r.text_bytes = text;
   r.vision_bytes = vision;
   r.draft_bytes = draft;
-  r.reserve_bytes = (uint64_t(sc.host_reserve_mib) + sc.cache_mib) << 20;
-  auto p = h::PlanArena(r);
-  if (p.fits() && sc.kv_min_segments > p.segments) p.refusal = "--kv-min-segments exceeds the resident KV pool";
-  return p;
+  r.reserve_bytes = (uint64_t(sc.host_reserve_mib) << 20) +
+                    h::Hy4CheckpointPeakBytes(uint64_t(sc.cache_mib) << 20, draft != 0);
+  return h::PlanArena(r);
 }
 
 inline EngineInfo ModelInfo(const Options& o, bool vision, bool draft) {
   return {.vocab = h::kVocab, .context = o.load.context, .prefill_rows = o.load.prefill_rows,
           .eos = kEos, .layers = h::kLayers, .hidden = h::kHidden, .has_vision = vision,
           .max_spec = draft ? h::kDflyMaxDraft : 0};
+}
+
+inline bool CanBatchDflyPropose(std::span<const int> limits, bool exact_mode) noexcept {
+  if (exact_mode) return false;
+  int active = 0, uniform = 0;
+  for (int limit : limits) {
+    if (limit <= 0) continue;
+    if (uniform == 0) uniform = limit;
+    else if (limit != uniform) return false;
+    ++active;
+  }
+  return active >= 2;
 }
 
 // A newline is an embedding, not a separate text token. All patches of a frame
@@ -195,7 +205,8 @@ inline std::vector<ImageSpanDesc> ImageSpans(const OpenRequest& req, bool vision
   if (!req.images.empty() && (!vision || req.images.size() > 256)) RefuseOpen(kCaps.request.label, "invalid image count");
   for (const auto& im : req.images) {
     const auto digest = ParseTenantHex(im.digest);
-    if (!digest || im.path.empty() || im.path.front() != '/' || im.path.size() > 4096 || im.path.find('\0') != std::string::npos)
+    if (!digest || im.path.empty() || im.path.front() != '/' || im.path.size() > 4096 ||
+        im.path.find('\0') != std::string::npos || !SplitStagingPath(im.path))
       RefuseOpen(kCaps.request.label, "invalid image digest or path");
     if (im.height < 32 || im.width < 32 || im.height % 32 || im.width % 32 ||
         int64_t(im.height) * im.width > 2048 * 2048) RefuseOpen(kCaps.request.label, "invalid image dimensions");
@@ -252,24 +263,24 @@ class Hy4Session : public SessionBackend {
 // Rust can unlink the private file after open. Keep the descriptor, not a
 // pathname or several gigabytes of decoded pixels, until the first use.
 class ImageFile {
-  int fd_;
+  st::FdGuard fd_;
  public:
-  explicit ImageFile(const std::string& path) : fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) {
-    if (fd_ < 0) RefuseOpen(kCaps.request.label, "cannot open image");
+  explicit ImageFile(const std::string& path) : fd_(OpenBelowStaging(path)) {
+    if (fd_.Get() < 0) RefuseOpen(kCaps.request.label, "cannot open image");
   }
   ImageFile(const ImageFile&) = delete;
   ImageFile& operator=(const ImageFile&) = delete;
-  ImageFile(ImageFile&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-  ~ImageFile() { Release(); }
-  void Release() noexcept { if (fd_ >= 0) ::close(std::exchange(fd_, -1)); }
+  ImageFile(ImageFile&& other) noexcept = default;
+  ~ImageFile() = default;
+  void Release() noexcept { fd_ = st::FdGuard(); }
   std::vector<uint8_t> Read(const ImageSpanDesc& im) const {
     struct stat status{};
     const size_t bytes = size_t(im.height) * im.width * 3;
-    if (::fstat(fd_, &status) || !S_ISREG(status.st_mode) || size_t(status.st_size) != bytes)
+    if (::fstat(fd_.Get(), &status) || !S_ISREG(status.st_mode) || status.st_size < 0 || size_t(status.st_size) != bytes)
       RefuseOpen(kCaps.request.label, "image file must hold exactly height * width RGB triples");
     std::vector<uint8_t> pixels(bytes);
     for (size_t at = 0; at < bytes;) {
-      const auto got = ::pread(fd_, pixels.data() + at, bytes - at, off_t(at));
+      const auto got = ::pread(fd_.Get(), pixels.data() + at, bytes - at, off_t(at));
       if (got < 0 && errno == EINTR) continue;
       if (got <= 0) RefuseOpen(kCaps.request.label, "cannot read image");
       at += size_t(got);
@@ -331,6 +342,11 @@ struct Turn {
   bool Finished() const { return stopped || generated >= req.max_tokens || limited || (grammar && grammar->DeadEnd()); }
   bool Cache() const { return req.cache_control != "bypass"; }
   bool Refresh() const { return req.cache_control == "refresh"; }
+  size_t SharedStart() const {
+    if (req.shared_prefix_tokens <= 0 || req.ids.empty()) return 0;
+    // PrefillCheckpoints rounds a hint down and skips cuts inside an image.
+    return AlignSafeCheckpointPos(size_t(req.shared_prefix_tokens), kKvPageTokens, req.ids.size() - 1, images);
+  }
   const sampling::Options& Active() const { return req.phases.Active(base, phase.phase); }
   int DraftLimit(const Options& opts, size_t slots) const {
     if (limited) return 0;
@@ -366,6 +382,12 @@ struct Turn {
     if (o.temperature == 0) return GreedyHostToken(logits);
     return sampling::FromLogits(logits, o).KeyedSample(o.seed, offset);
   }
+  void SetDraftCounts(Event& e) const {
+    e.has_draft = req.spec > 0;
+    e.draft_steps = steps;
+    e.draft_proposed = proposed;
+    e.draft_accepted = accepted;
+  }
   bool Emit(int token, bool matched, std::span<const float> logits, Events& events) {
     if (grammar && grammar->DeadEnd()) return true;
     if (token < 0 || token >= h::kVocab) throw std::domain_error("Hy4.1: no valid target token");
@@ -375,6 +397,7 @@ struct Turn {
     if (penalties.Active()) penalties.Add(token);
     phase = req.phases.Step(phase, token);
     Event e = TokenEvent(*this, token, capacity);
+    SetDraftCounts(e);
     if (req.top_logprobs > 0) e.logprobs = TopLogprobs(logits, req.top_logprobs);
     events.push_back(std::move(e));
     stopped = (req.default_stop && token == kEos) || std::ranges::find(req.stop_ids, token) != req.stop_ids.end() ||
@@ -425,7 +448,8 @@ class RuntimeSession final : public Hy4Session {
     const auto start = SteadyNowSeconds();
     auto match = Mutate([&] {
       return kv_.OpenSequence(physical, id, turn.slot_generation, req.tenant, "target", req.ids, turn.images,
-                              req.cache_control, config_.slot_resume);
+                              req.cache_control, config_.slot_resume, ClassifyPrefix(req.penalty_prompt, req.ids.size()),
+                              turn.SharedStart());
     });
     if (!match.admitted) {
       turns_.erase(it);
@@ -548,7 +572,7 @@ class RuntimeSession final : public Hy4Session {
   void Capture(Turn& t) {
     if (!t.Cache() || t.limited || t.history.size() <= t.cached) return;
     const auto start = SteadyNowSeconds();
-    kv_.CaptureCheckpoint(t.physical, t.slot_generation, t.tenant, t.history, t.images, t.Refresh());
+    kv_.CaptureCheckpoint(t.physical, t.slot_generation, t.tenant, t.history, t.images, t.Refresh(), t.SharedStart());
     t.capture_seconds += SteadyNowSeconds() - start;
   }
   void Release(Turn& t, bool pause, bool capture) {
@@ -571,10 +595,7 @@ class RuntimeSession final : public Hy4Session {
       done.cache_bytes = kv_.CachedBytes();
       done.restore_seconds = t.restore_seconds;
       done.capture_seconds = t.capture_seconds;
-      done.has_draft = t.req.spec > 0;
-      done.draft_steps = t.steps;
-      done.draft_proposed = t.proposed;
-      done.draft_accepted = t.accepted;
+      t.SetDraftCounts(done);
       if (t.grammar) done.constraint_counts = t.grammar->counts;
       events.push_back(std::move(done));
     }
@@ -585,6 +606,7 @@ class RuntimeSession final : public Hy4Session {
     if (it == turns_.end()) throw std::logic_error("Hy4.1: pause of inactive sequence");
     auto& t = it->second;
     events.push_back(LeaseEvent(kEventPaused, t, t.capacity));
+    t.SetDraftCounts(events.back());
     Release(t, true, true);
   }
 
@@ -625,18 +647,53 @@ class RuntimeSession final : public Hy4Session {
     std::vector<h::Hy4Axes> axes;
     size_t offset = 0;
   };
-  Chain Propose(Turn& t, int requested, uint64_t& extra) {
+  Chain FinalizeChain(Turn& t, int limit, std::vector<int> drafts) {
     Chain c;
-    const int limit = kv_.ClampSpeculativeDraftsToCapacity(t.slot_generation, requested, extra);
     if (limit > 0) {
-      c.tokens = model_->Propose(t.physical, t.anchor, limit);
-      if (t.grammar) CutDrafts(*t.grammar, c.tokens);
-      t.proposed += int(c.tokens.size());
+      if (t.grammar) CutDrafts(*t.grammar, drafts);
+      t.proposed += int(drafts.size());
       ++t.steps;
+      c.tokens = std::move(drafts);
     }
     c.tokens.insert(c.tokens.begin(), t.anchor);
     if (!t.images.empty()) c.axes = AxesFor(t.images, int(t.history.size()), int(t.history.size() + c.tokens.size()));
     return c;
+  }
+  std::vector<Chain> ProposeAll(std::span<const uint64_t> ids, bool spec, uint64_t& extra) {
+    std::vector<int> limits(ids.size(), 0);
+    if (spec) {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        const auto& t = Find(ids[i]);
+        limits[i] = kv_.ClampSpeculativeDraftsToCapacity(t.slot_generation, t.DraftLimit(options_, ids.size()), extra);
+      }
+    }
+    std::vector<std::vector<int>> proposed(ids.size());
+    if (CanBatchDflyPropose(limits, options_.numerics.exact_mode)) {
+      std::vector<size_t> active;
+      std::vector<h::Hy4DflyBatchSlotReq> reqs;
+      active.reserve(ids.size());
+      reqs.reserve(ids.size());
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (limits[i] <= 0) continue;
+        const auto& t = Find(ids[i]);
+        active.push_back(i);
+        reqs.push_back({t.physical, t.anchor, limits[i]});
+      }
+      auto batched = model_->ProposeBatch(reqs);
+      if (batched.size() != active.size()) throw std::logic_error("Hy4.1: batch proposal size mismatch");
+      for (size_t k = 0; k < active.size(); ++k) proposed[active[k]] = std::move(batched[k]);
+    } else {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (limits[i] <= 0) continue;
+        const auto& t = Find(ids[i]);
+        proposed[i] = model_->Propose(t.physical, t.anchor, limits[i]);
+      }
+    }
+    std::vector<Chain> chains;
+    chains.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      chains.push_back(FinalizeChain(Find(ids[i]), limits[i], std::move(proposed[i])));
+    return chains;
   }
 
   int Accept(Turn& t, const Chain& chain, Events& events) {
@@ -673,15 +730,14 @@ class RuntimeSession final : public Hy4Session {
       auto extra = Reserve(ids, spec, events);
       if (ids.empty()) return events;
       const auto begin = SteadyNowSeconds();
-      std::vector<Chain> chains;
+      auto chains = ProposeAll(ids, spec, extra);
       std::vector<Input> batch;
-      chains.reserve(ids.size());
+      batch.reserve(ids.size());
       size_t rows = 0;
       int screen = kHeadScreenTopBGreedy;
-      for (auto id : ids) {
-        auto& t = Find(id);
-        const int requested = spec ? t.DraftLimit(options_, ids.size()) : 0;
-        auto& c = chains.emplace_back(Propose(t, requested, extra));
+      for (size_t i = 0; i < ids.size(); ++i) {
+        auto& t = Find(ids[i]);
+        auto& c = chains[i];
         c.offset = rows;
         rows += c.tokens.size();
         batch.push_back({t.physical, c.tokens, c.axes, false});

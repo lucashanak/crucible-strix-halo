@@ -3,6 +3,7 @@
 // (rust/crucible-server/src/structured/nemochonk.rs), so these are the specs of the serve path.
 #include "../../engine/ffi/nemochonk_backend.h"
 #include "../../engine/runtime/constraint_vocab.h"
+#include "../../engine/runtime/constraint_forced.h"
 
 #include <algorithm>
 #include <cassert>
@@ -223,6 +224,37 @@ void TestACallInAThought(const Grammar& g) {
   assert(Legal(*asked, Tokens("[/THINK]Text ")) == Tokens("[/THINK]Text ").size() && !asked->Allows(kThinkStart));
 }
 
+// Compare the production Tekken sentinel mask and the target draw at each call boundary.
+void TestForcedCall(const Grammar& g) {
+  const auto ids = Tokens("[TOOL_CALLS]codemode[ARGS]{}[TOOL_CALLS]ls[ARGS]{}</s>");
+  for (double temperature : {0., .75}) {
+    auto full = g.Open(false, false), compact = g.Open(false, false);
+    sampling::Options o;
+    o.temperature = temperature;
+    o.top_k = 5;
+    o.seed = 720;
+    o.presence_penalty = 1.5;
+    sampling::PenaltyHistory h({}, 0, kRows);
+    bool forced_args = false;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      std::vector<int> drafts;
+      auto plan = PlanConstraint(*compact, drafts, 7, {});
+      assert(compact->counts.tokens == full->counts.tokens);
+      auto& row = plan.front();
+      assert(MaskAllows(row.mask, ids[i]));
+      forced_args |= ids[i] == kArgs && row.Forced();
+      std::vector<float> logits(kRows, -50.f);
+      logits[ids[i]] = 8.f;
+      for (int id : row.ids) row.values.push_back(logits[id]);
+      const int expected = ChoosePenalized(*full, logits, o, h, i);
+      const auto actual = DrawLegal(row, o, h, i);
+      assert(expected == ids[i] && actual == expected && compact->Accept(*actual));
+      h.Add(expected);
+    }
+    assert(forced_args && compact->Terminated() && full->Terminated());
+  }
+}
+
 // Speculative decoding takes tokens back. In each order of phases, a rollback gives the masks of that place again.
 void TestRollbackInAnyOrder(const Grammar& g) {
   std::mt19937 random(20261226);
@@ -268,6 +300,18 @@ void TestLooseArguments(const Grammar& g) {
     Accepts(g, std::string("[TOOL_CALLS]codemode[ARGS]") + arguments + "</s>");
 }
 
+// Tekken enables the XGrammar compiler cache in the helper. Check each UTF-8 byte on the first
+// compile and when Crucible opens the compiled grammar again.
+void TestCachedEnum(ConstraintVocab& vocab) {
+  const ConstraintSpec spec{"json_schema", R"({"enum":["éclair"]})"};
+  const auto ids = Tokens(R"("éclair"</s>)");
+  for (int hit : {0, 1}) {
+    auto c = MakeConstraint(vocab, spec, kThinkEnd, kThinkStart);
+    assert(c->counts.cache_hit == hit);
+    assert(Legal(*c, ids) == ids.size() && c->Terminated());
+  }
+}
+
 void TestAStrictToolKeepsItsSchema(const Grammar& g) {
   Accepts(g, "[TOOL_CALLS]read[ARGS]{\"path\": \"a.py\", \"limit\": 3}[TOOL_CALLS]ls[ARGS]{\"any\": [1]}</s>");
   Refuses(g, "[TOOL_CALLS]read[ARGS]{\"path\": ", "3");
@@ -290,6 +334,7 @@ void TestManyToolsAreCheap(const std::string& two, const std::string& many) {
 
 int main() {
   const auto vocab = Vocabulary();
+  TestCachedEnum(*vocab);
   const Grammar loose{vocab, Spec("loose")}, mixed{vocab, Spec("mixed")}, one_call{vocab, Spec("one_call")};
   for (const Grammar* g : {&loose, &mixed, &one_call}) {
     TestTheMalformedCall(*g);
@@ -299,6 +344,7 @@ int main() {
     TestACallInAThought(*g);
     TestRollbackInAnyOrder(*g);
   }
+  TestForcedCall(loose);
   TestTheCallSyntax(loose);
   TestTheCallSyntax(mixed);
   TestAStrictToolKeepsItsSchema(mixed);

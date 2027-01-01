@@ -1,6 +1,7 @@
 // Identity, options, NVMe thermal probe, and aligned direct I/O helpers for the NVMe state tier.
 #pragma once
 
+#include "checkpoint_digest.h"
 #include "conversation_resume.h"
 #include "nvme_controller.h"
 #include "retained_prefix.h"
@@ -16,8 +17,10 @@
 #include "../switches.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
@@ -33,7 +36,9 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -60,33 +65,30 @@ inline StateDiskIdentity StateDiskIdentityFor(const std::string& epoch, const st
   const std::string text = "binary=" + epoch + "\ncheckpoint=" + checkpoint_sha + "\nsettings=" + settings_sha + "\n";
   return {StateSha(text), epoch.substr(0, 16) + "-" + checkpoint_sha.substr(0, 16) + "-" + settings_sha.substr(0, 16)};
 }
-// "" when the file cannot be read.
-inline std::string FileSha256(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  std::vector<char> data((std::istreambuf_iterator<char>(in)), {});
-  return StateSha256(reinterpret_cast<const uint8_t*>(data.data()), data.size());
-}
-// The checkpoint identity of the gate records (tools/gates.py checkpoint_identity).
-inline std::string CheckpointSha256(const std::filesystem::path& checkpoint) {
-  std::string text;
-  for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
-    const std::string sha = FileSha256(checkpoint / name);
-    text += std::string(name) + ":" + (sha.empty() ? "-" : sha) + "\n";
+inline constexpr uint64_t kAblateSidecarMaxBytes = uint64_t(16) << 20;        // matches ablation_core.h kAblationMaxBytes
+inline constexpr uint64_t kRouterBiasSidecarMaxBytes = uint64_t(256) << 10;   // matches router_bias.h kRouterBiasMaxBytes
+inline constexpr uint64_t kLoopAdapterSidecarMaxBytes = uint64_t(1024) << 20; // matches loop_adapter.h kLoopMaxFileBytes
+inline constexpr uint64_t kMtpSidecarMaxBytes = uint64_t(4) << 30;            // matches active_config.h kMaxSidecarIdBytes
+
+// Sidecar identity value: rejects symlinks (O_NOFOLLOW), non-regular files (S_ISREG), and files above max_bytes.
+// Distinguishes empty and unreadable/refused sidecars by failure reason and path hash so distinct unreadable
+// paths never collide onto "" or onto each other.
+inline std::string SidecarIdentityValue(const std::string& path, uint64_t max_bytes) {
+  if (path.empty()) return "empty";
+  FileShaError err = FileShaError::kOk;
+  int errnum = 0;
+  const std::string sha = FileSha256Bounded(path, max_bytes, /*follow_symlinks=*/false, &err, &errnum);
+  if (!sha.empty()) return sha;
+  const char* reason = "unreadable";
+  switch (err) {
+    case FileShaError::kSymlink: reason = "symlink"; break;
+    case FileShaError::kNotRegular: reason = "not_regular"; break;
+    case FileShaError::kTooLarge: reason = "too_large"; break;
+    case FileShaError::kReadError: reason = "read_error"; break;
+    case FileShaError::kOpenFailed: reason = "open_error"; break;
+    case FileShaError::kOk: break;
   }
-  // The weight files themselves, cheaply: name, size and modification time (a changed file gives a new identity).
-  std::vector<std::string> weights;
-  std::error_code error;
-  for (const auto& item : std::filesystem::directory_iterator(checkpoint, error)) {
-    const std::string name = item.path().filename();
-    struct stat info{};
-    if (!name.ends_with(".safetensors") || ::stat(item.path().c_str(), &info) != 0) continue;
-    weights.push_back(name + ":" + std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
-                      std::to_string(info.st_mtim.tv_nsec));
-  }
-  std::sort(weights.begin(), weights.end());
-  for (const auto& item : weights) text += item + "\n";
-  return StateSha(text);
+  return std::string("unreadable:") + reason + ":" + std::to_string(errnum) + ":" + StateSha(path);
 }
 // Every CRUCIBLE_* switch of this process that can change state bytes (numerics A/Bs, layouts, profiles, unknown names,
 // and the exact-speed and diagnostic switches that state_switches.h keeps), the content of an ablation file and of the
@@ -99,17 +101,19 @@ inline std::vector<std::string> StateDiskSettings(char** environ_list, int prefi
     if (!StateSwitchInIdentity(std::string_view(entry).substr(0, entry.find('=')))) continue;
     settings.push_back(entry);
     if (entry.rfind("CRUCIBLE_ABLATE=", 0) == 0)
-      settings.push_back("ablate_sha256=" + FileSha256(entry.substr(16)));
+      settings.push_back("ablate_sha256=" + SidecarIdentityValue(entry.substr(16), kAblateSidecarMaxBytes));
     if (entry.rfind("CRUCIBLE_LOOP_ADAPTER=", 0) == 0) {
       const std::string val = entry.substr(22);
       const size_t comma = val.find(',');
-      settings.push_back("loop_adapter_sha256=" + FileSha256(comma == std::string::npos ? val : val.substr(0, comma)));
+      settings.push_back("loop_adapter_sha256=" +
+                         SidecarIdentityValue(comma == std::string::npos ? val : val.substr(0, comma),
+                                              kLoopAdapterSidecarMaxBytes));
     }
     // The sidecar's content, not only its path: a file that changes in place gives other MTP rows and drafts.
     if (entry.rfind("CRUCIBLE_MTP_SIDECAR=", 0) == 0)
-      settings.push_back("mtp_sidecar_sha256=" + FileSha256(entry.substr(21)));
+      settings.push_back("mtp_sidecar_sha256=" + SidecarIdentityValue(entry.substr(21), kMtpSidecarMaxBytes));
     if (entry.rfind("CRUCIBLE_ROUTER_BIAS=", 0) == 0)
-      settings.push_back("router_bias_sha256=" + FileSha256(entry.substr(21)));
+      settings.push_back("router_bias_sha256=" + SidecarIdentityValue(entry.substr(21), kRouterBiasSidecarMaxBytes));
     // The BF16 n-gram table (102 GB) is too large to hash at each start: size and modification time, as the
     // checkpoint identity names its weight files, plus inode and ctime. touch -r can set the mtime of a
     // same-size replacement back; a rename then gives a new inode and an in-place rewrite a new ctime.
@@ -228,9 +232,29 @@ inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sys
            !hec && it != std::filesystem::directory_iterator(); it.increment(hec)) {
         const std::string name = it->path().filename().string();
         if (!name.starts_with("temp") || !name.ends_with("_input")) continue;
-        std::ifstream in(it->path());
+        const StateFd fd(::open(it->path().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        if (!fd.Valid()) continue;
+        struct stat st{};
+        if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        char buf[64]{};
+        size_t got = 0;
+        bool read_ok = true;
+        while (got < sizeof(buf)) {
+          const ssize_t n = ::read(fd.Get(), buf + got, sizeof(buf) - got);
+          if (n < 0) {
+            if (errno == EINTR) continue;
+            read_ok = false;
+            break;
+          }
+          if (n == 0) break;
+          got += static_cast<size_t>(n);
+        }
+        if (!read_ok || got == 0) continue;
+        size_t i = 0;
+        while (i < got && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r')) ++i;
         long long millic = 0;
-        if (!(in >> millic) || millic <= 0 || millic >= 200000) continue;
+        const auto [ptr, ec_num] = std::from_chars(buf + i, buf + got, millic);
+        if (ec_num != std::errc{} || ptr == buf + i || millic <= 0 || millic >= 200000) continue;
         const int c = int(millic / 1000);
         if (!max_c || c > *max_c) max_c = c;
       }
@@ -365,18 +389,98 @@ inline int StateReadAll(int fd, uint8_t* p, size_t n, uint64_t offset) {
   }
   return 0;
 }
+// The regular file `name` of this user in the open folder `dir`. The open follows no link and never waits for the other
+// end of a pipe. Invalid with errno: ELOOP for a link, EPERM for another kind of file or another user's file, or
+// another open error.
+inline StateFd StateOpenAt(int dir, const std::string& name, int flags) {
+  StateFd fd(::openat(dir, name.c_str(), flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
+  if (!fd.Valid()) return fd;
+  struct stat info{};
+  if (::fstat(fd.Get(), &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == ::geteuid()) return fd;
+  fd = StateFd();
+  errno = EPERM;
+  return fd;
+}
 // O_DIRECT where the filesystem supports it: page cache copies would double the memory traffic. Payload I/O uses only
 // StateBounce buffers (malloc pages), never the pinned chunks.
-inline int StateOpen(const std::filesystem::path& path, int flags, mode_t mode = 0600) {
-  const int fd = ::open(path.c_str(), flags | O_DIRECT | O_CLOEXEC, mode);
-  if (fd >= 0 || errno != EINVAL) return fd;
-  return ::open(path.c_str(), flags | O_CLOEXEC, mode);
+inline StateFd StateOpen(int dir, const std::string& name, int flags) {
+  StateFd fd = StateOpenAt(dir, name, flags | O_DIRECT);
+  return fd.Valid() || errno != EINVAL ? std::move(fd) : StateOpenAt(dir, name, flags);
 }
+// The errno of an open says that the name holds no file of the tier: nothing, a link, or a pipe, a socket or a folder.
+inline bool StateFileGone(int error) {
+  return error == ENOENT || error == ELOOP || error == EPERM || error == ENXIO;
+}
+// A new file at a temporary name in the folder `dir`. It leaves with this object unless Publish gave it its name, also
+// when an exception ends the write.
+class StateTempFile {
+ public:
+  StateTempFile(int dir, std::string name) : dir_(dir), name_(std::move(name)) {
+    fd_ = StateOpen(dir_, name_, O_WRONLY | O_CREAT | O_EXCL);
+    error_ = fd_.Valid() ? 0 : errno;
+    made_ = fd_.Valid();
+  }
+  StateTempFile(const StateTempFile&) = delete;
+  StateTempFile& operator=(const StateTempFile&) = delete;
+  ~StateTempFile() { if (made_) ::unlinkat(dir_, name_.c_str(), 0); }
+  int Error() const { return error_; }  // the errno of the open, or 0
+  int Get() const { return fd_.Get(); }
+  // Syncs and closes the file and gives it its name. Returns 0 or the errno.
+  int Publish(const std::string& name) {
+    if (::fsync(fd_.Get()) != 0) return errno;
+    fd_ = StateFd();
+    if (::renameat(dir_, name_.c_str(), dir_, name.c_str()) != 0) return errno;
+    made_ = false;
+    return 0;
+  }
+
+ private:
+  const int dir_;
+  const std::string name_;
+  StateFd fd_;
+  int error_ = 0;
+  bool made_ = false;
+};
+// a + b, or UINT64_MAX when the sum does not fit.
+constexpr uint64_t StateBytesAdd(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 // The reason of a failed write step: "full", or "io errno=N" (the number only, for diagnosis).
 inline std::string StateIoReason(int error) {
   return error == ENOSPC || error == EDQUOT ? "full" : "io errno=" + std::to_string(error);
 }
-// Runs io(index, bounce) for every index on up to `threads` threads; returns the first error ("" when all pass).
+constexpr int kStateErrnoMax = 4095;  // the largest errno of a Linux system call (MAX_ERRNO)
+// The reason word of the exception that a catch block handles now. An exception that leaves a thread ends the process, so
+// the threads of the tier turn each one into a refused write or a failed read. Each word fits in the string object (15
+// characters), so it needs no heap memory: a second std::bad_alloc in the catch block would leave the thread.
+inline std::string StateFaultReason() noexcept {
+  try {
+    throw;
+  } catch (const std::bad_alloc&) {
+    return "memory";
+  } catch (const SnapshotLost&) {
+    return "lost";
+  } catch (const std::system_error& error) {
+    const auto& category = error.code().category();
+    const int value = error.code().value();
+    const bool is_errno = (category == std::generic_category() || category == std::system_category()) && value > 0 &&
+                          value <= kStateErrnoMax;
+    return is_errno ? StateIoReason(value) : "fault";
+  } catch (...) {
+    return "fault";
+  }
+}
+// Starts one more thread. False when the system has no room for it (EAGAIN, no memory). A template: a std::function of
+// `run` would take its memory in the caller, before the try.
+template<class Run>
+bool StateStartThread(std::vector<std::thread>& pool, const Run& run) {
+  try {
+    pool.emplace_back(run);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+// Runs io(index, bounce) for every index on up to `threads` threads; returns the first error ("" when all pass). This
+// thread takes part, so the work ends also when no other thread can start.
 inline std::string StateParallel(size_t count, int threads, const std::function<std::string(size_t, StateBounce&)>& io) {
   std::atomic<size_t> next = 0;
   std::mutex mutex;
@@ -389,19 +493,26 @@ inline std::string StateParallel(size_t count, int threads, const std::function<
         if (!error.empty()) return;
       }
       std::string failed;
-      try { failed = io(index, bounce); }
-      catch (const std::bad_alloc&) { failed = "memory"; }
-      catch (const SnapshotLost&) { failed = "lost"; }  // an exception must not leave a thread
+      try {
+        failed = io(index, bounce);
+      } catch (...) {
+        failed = StateFaultReason();
+      }
       if (failed.empty()) continue;
       std::lock_guard lock(mutex);
-      if (error.empty()) error = failed;
+      if (error.empty()) error = std::move(failed);
       return;
     }
   };
-  std::vector<std::thread> pool;
-  for (int t = 1; t < std::min<int>(threads, int(count)); ++t) pool.emplace_back(run);
-  run();
-  for (auto& thread : pool) thread.join();
+  {
+    struct Pool {
+      std::vector<std::thread> threads;
+      ~Pool() { for (auto& thread : threads) thread.join(); }
+    } pool;
+    const size_t wanted = std::min(size_t(std::max(threads, 1)), count);
+    while (pool.threads.size() + 1 < wanted && StateStartThread(pool.threads, run)) continue;
+    run();
+  }
   return error;
 }
 

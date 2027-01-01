@@ -14,6 +14,7 @@
   static void DrainSplit() noexcept {}
   static void CheckSplit() {}
   static void RefuseInSplit(const char*) {}
+  static const Group& OutGroup(int, const LayerGroups& G) { return G.a_out; }
   static bool SplitMoe(int, const Layer&, const LayerGroups&, int, bool, bool) { return false; }
   // The decode lanes (split_decode_members.inc).
   struct DecodeLaneRows {

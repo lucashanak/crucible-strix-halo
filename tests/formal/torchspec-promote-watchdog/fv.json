@@ -1,0 +1,688 @@
+{
+  "spec": "torchspecPromoteWatchdog.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "ff8897efd3fda38700bae79d549938c626ef233a",
+  "covers": [
+    {
+      "path": "tools/spec_train/drafts.py",
+      "what": "Initialization, locking, installation and pointer validation"
+    },
+    {
+      "path": "tools/spec_train/files.py",
+      "what": "Regular files, directory traversal and atomic publication"
+    },
+    {
+      "path": "tools/spec_train/offline.py",
+      "what": "Held-out screen, prompt selection and minimum gain"
+    },
+    {
+      "path": "tools/spec_train/gate.py",
+      "what": "Promotion and resume"
+    },
+    {
+      "path": "tools/spec_train/serving.py",
+      "what": "Runner binding, parity, KLD and paired ABBA"
+    },
+    {
+      "path": "tools/spec_train/watchdog.py",
+      "what": "Baseline, journal, reload, live window and recovery"
+    }
+  ],
+  "invariants": [
+    "gateClosed",
+    "writeAhead",
+    "freshInvocation",
+    "guarded",
+    "liveWindow",
+    "exactBoundary",
+    "waitBound",
+    "restored",
+    "noWake",
+    "finalStable",
+    "checkEarly",
+    "protectArm",
+    "numericTemperature",
+    "stableBaseline",
+    "noThrash",
+    "baselineOwner",
+    "stopRace",
+    "lostOnce",
+    "stopProgress"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-temperature",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:77 or type(result.get('temperature')) not in (int, float) -> (removed)",
+      "replace": [
+        {
+          "from": "f != \"temperature\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "numericTemperature"
+      }
+    },
+    {
+      "name": "mutant-baseline",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:113 if not _settled(conn, profile, baseline_since, rows[-1][4], cutoff): -> if False:",
+      "replace": [
+        {
+          "from": "f != \"pendingBase\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "stableBaseline"
+      }
+    },
+    {
+      "name": "mutant-prior-run",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:156 None, _baseline_since(store, previous) -> None, 0",
+      "replace": [
+        {
+          "from": "f != \"priorRun\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "baselineOwner"
+      }
+    },
+    {
+      "name": "mutant-restart-race",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:213 if _clean_stop(phase, state, current): -> if state['stopped'] or _clean_stop(phase, state, current):",
+      "replace": [
+        {
+          "from": "val cleanStop = s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)",
+          "to": "val cleanStop = (s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)) or s.stopped"
+        }
+      ],
+      "expect": {
+        "violates": "stopRace"
+      }
+    },
+    {
+      "name": "mutant-crash",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:220 publish(store.watch, pending) -> publish(store.watch, state)",
+      "replace": [
+        {
+          "from": "s.fenced and s.fresh",
+          "to": "s.fenced and s.fresh and not(s.cutAfterEffect)"
+        }
+      ],
+      "expect": {
+        "violates": "noThrash"
+      }
+    },
+    {
+      "name": "mutant-lost-reply",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:222 elif current.phase == 'active' and current.identifier != state['rollback_from'] and phase in (None, 'ready'): -> elif False:",
+      "replace": [
+        {
+          "from": "s.fenced and s.fresh",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "lostOnce"
+      }
+    },
+    {
+      "name": "mutant-stopped",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:213 if _clean_stop(phase, state, current): -> if state['stopped'] and _clean_stop(phase, state, current):",
+      "replace": [
+        {
+          "from": "val cleanStop = s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)",
+          "to": "val cleanStop = (s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)) and s.stopped"
+        }
+      ],
+      "expect": {
+        "violates": "stopProgress"
+      }
+    },
+    {
+      "name": "mutant-stale-stop",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:219 rollback_from=current.identifier, stopped=False -> rollback_from=current.identifier",
+      "replace": [
+        {
+          "from": "fenced: true, stopped: false",
+          "to": "fenced: true"
+        }
+      ],
+      "expect": {
+        "violates": "restored"
+      }
+    },
+    {
+      "name": "mutant-manual-stop",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:204 (phase != 'failed' or state['stopped']) -> phase != 'failed'",
+      "replace": [
+        {
+          "from": "(s.kiln != \"failed\" or s.stopped)",
+          "to": "s.kiln != \"failed\""
+        }
+      ],
+      "expect": {
+        "violates": "noWake"
+      }
+    },
+    {
+      "name": "mutant-kiln-profile",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:162 if kiln_state is not None and _kiln_phase(kiln_state, store.profile) != 'ready': -> if False:",
+      "replace": [
+        {
+          "from": "f != \"wrongProfile\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-readiness",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:186 if phase in ('starting', 'stopping'): -> if phase == 'starting':\n        return 'ready'\n    if phase == 'stopping':",
+      "replace": [
+        {
+          "from": "Set(\"starting\", \"stopping\", \"unowned\")",
+          "to": "Set(\"stopping\", \"unowned\")"
+        }
+      ],
+      "expect": {
+        "violates": "restored"
+      }
+    },
+    {
+      "name": "mutant-gain",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/offline.py:189 check_gain(old, new) -> check_gain(old, old + MIN_GAIN)",
+      "replace": [
+        {
+          "from": "gain >= 5",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-nonce",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:66 response.get('nonce') != nonce or -> (removed)",
+      "replace": [
+        {
+          "from": "f != \"nonce\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-digest",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:66 response.get('sha256') != request['sha256'] -> False",
+      "replace": [
+        {
+          "from": "f != \"digest\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-parity",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:91 {(0, 1), (spec, 1)} <= seen -> {(0, 1)} <= seen",
+      "replace": [
+        {
+          "from": "f != \"parity\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-kl",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:98 result['mean_kl'] != 0 -> result['mean_kl'] < 0",
+      "replace": [
+        {
+          "from": "f != \"kl\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-wave",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:108 or row['index'] != index -> (removed)",
+      "replace": [
+        {
+          "from": "f != \"wave\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-al",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:142 sum(deltas) < len(deltas) * MIN_GAIN or -> (removed)",
+      "replace": [
+        {
+          "from": "f != \"al\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-confidence",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:142 or low <= 0 -> (removed)",
+      "replace": [
+        {
+          "from": "lower > 0",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-speed",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:144 active['tok_s'] * 1.01 -> active['tok_s'] * 0.9",
+      "replace": [
+        {
+          "from": "speed >= 101",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-tail",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:146 active['p95_step_ms'] * 1.05 -> active['p95_step_ms'] * 1.1",
+      "replace": [
+        {
+          "from": "p95 <= 1050",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-snapshot",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/gate.py:47 if replay.snapshot() != snapshot: -> if False:",
+      "replace": [
+        {
+          "from": "f != \"dataset\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-path",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/drafts.py:112 or doc['path'] != f\"runs/{doc['run_id']}/{NAMES[doc['family']]}\" -> or False",
+      "replace": [
+        {
+          "from": "f != \"path\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-sha",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/drafts.py:120 if digest != pointer['sha256']: -> if False:",
+      "replace": [
+        {
+          "from": "f != \"sha\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-copy",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/drafts.py:58 if sha.hexdigest() != draft.sha256: -> if False:",
+      "replace": [
+        {
+          "from": "f == \"copy\" and rejectCopy",
+          "to": "f == \"copy\" and false"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-short",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:157 if count != TURNS: -> if count > TURNS:",
+      "replace": [
+        {
+          "from": "f != \"short\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-journal",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:168 publish(store.watch, state)\n    try: -> try:",
+      "replace": [
+        {
+          "from": "pc: \"prepared\", status: \"prepared\"",
+          "to": "pc: \"prepared\", status: \"\""
+        }
+      ],
+      "expect": {
+        "violates": "writeAhead"
+      }
+    },
+    {
+      "name": "mutant-old-id",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:72 current.phase == 'active' and current.identifier != old -> current.phase == 'active'",
+      "replace": [
+        {
+          "from": "running and unit != \"old\"",
+          "to": "running"
+        }
+      ],
+      "expect": {
+        "violates": "freshInvocation"
+      }
+    },
+    {
+      "name": "mutant-run",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:256 run_id is not None and candidate['run_id'] != run_id -> False",
+      "replace": [
+        {
+          "from": "handle != B",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "guarded"
+      }
+    },
+    {
+      "name": "mutant-pending",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:86 return pending is None -> return True",
+      "replace": [
+        {
+          "from": "not(pending) and w.seconds",
+          "to": "w.seconds"
+        }
+      ],
+      "expect": {
+        "violates": "liveWindow"
+      }
+    },
+    {
+      "name": "mutant-settle",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:20 SETTLE_SECONDS = 10 -> SETTLE_SECONDS = 0",
+      "replace": [
+        {
+          "from": "w.seconds >= SETTLE",
+          "to": "w.seconds >= 0"
+        }
+      ],
+      "expect": {
+        "violates": "liveWindow"
+      }
+    },
+    {
+      "name": "mutant-deadline",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:279 state['settling'] >= MAX_SETTLE_SECONDS -> state['settling'] > MAX_SETTLE_SECONDS",
+      "replace": [
+        {
+          "from": "w.age >= DEADLINE",
+          "to": "w.age > DEADLINE"
+        }
+      ],
+      "expect": {
+        "violates": "waitBound"
+      }
+    },
+    {
+      "name": "mutant-restart",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:270 or current.identifier != state['invocation'] -> (removed)",
+      "replace": [
+        {
+          "from": "Set(\"restart\", \"failed\").contains(w.sample)",
+          "to": "w.sample == \"failed\""
+        }
+      ],
+      "expect": {
+        "violates": "liveWindow"
+      }
+    },
+    {
+      "name": "mutant-boundary",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:284 if live < Fraction( -> if live <= Fraction(",
+      "replace": [
+        {
+          "from": "w.hits * 100 < 15",
+          "to": "w.hits * 100 <= 15"
+        }
+      ],
+      "expect": {
+        "violates": "exactBoundary"
+      }
+    },
+    {
+      "name": "mutant-drop",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:16 MAX_DROP = Fraction(15, 100) -> MAX_DROP = Fraction(16, 100)",
+      "replace": [
+        {
+          "from": "w.hits * 100 < 15",
+          "to": "w.hits * 100 < 14"
+        }
+      ],
+      "expect": {
+        "violates": "liveWindow"
+      }
+    },
+    {
+      "name": "mutant-restore",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:241 if active == candidate or state['status'] == 'rolling_back': -> if active == candidate:",
+      "replace": [
+        {
+          "from": "s.active == B or s.status == \"rolling_back\"",
+          "to": "s.active == B"
+        }
+      ],
+      "expect": {
+        "violates": "restored"
+      }
+    },
+    {
+      "name": "mutant-wake",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:213 if _clean_stop(phase, state, current): -> if not state['stopped'] and _clean_stop(phase, state, current):",
+      "replace": [
+        {
+          "from": "val cleanStop = s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)",
+          "to": "val cleanStop = (s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)) and not(s.stopped)"
+        }
+      ],
+      "expect": {
+        "violates": "noWake"
+      }
+    },
+    {
+      "name": "mutant-final",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:258 if state['status'] in FINAL: -> if False:",
+      "replace": [
+        {
+          "from": "if (cached) \"done\"",
+          "to": "if (false) \"done\""
+        }
+      ],
+      "expect": {
+        "violates": "finalStable"
+      }
+    },
+    {
+      "name": "mutant-early",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:270 if current.phase != 'active' or current.identifier != state['invocation']: -> if not 0 < count < TURNS and (current.phase != 'active' or current.identifier != state['invocation']):",
+      "replace": [
+        {
+          "from": "(not(enough) and w.count > 0) or ",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "checkEarly"
+      }
+    },
+    {
+      "name": "mutant-unsettled",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:270 if current.phase != 'active' or current.identifier != state['invocation']: -> if (count != TURNS or live is not None) and (current.phase != 'active' or current.identifier != state['invocation']):",
+      "replace": [
+        {
+          "from": " or (enough and not(settled))",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "checkEarly"
+      }
+    },
+    {
+      "name": "mutant-arm",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:176 _restore(store, state, 'activation failed') -> if state['status'] != 'watching':\n            _restore(store, state, 'activation failed')",
+      "replace": [
+        {
+          "from": "pc: \"undo\", served: B, input: \"publish\"",
+          "to": "pc: \"orphan\", served: B, input: \"publish\""
+        }
+      ],
+      "expect": {
+        "violates": "protectArm"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 256,
+    "steps": 24,
+    "seed": "0x5eed",
+    "witnesses": [
+      "noTemperature",
+      "noCrossRun",
+      "noStartRace",
+      "noLostReply",
+      "noRefusal",
+      "noCancel",
+      "noEarlyStop",
+      "noEarlyFailure",
+      "noArmFailure",
+      "noEarlyRestart",
+      "noPendingRestart",
+      "noBadCounters",
+      "noBusyRead",
+      "noTransient",
+      "noFailure",
+      "noLateBaseline",
+      "noOverlap",
+      "noChanged",
+      "noDamage",
+      "noForeign",
+      "noShort",
+      "noStopped",
+      "noRestart",
+      "noLow",
+      "noEngine",
+      "noGateway",
+      "noYoung",
+      "noSuperseded",
+      "noBoundary",
+      "noLateJoin",
+      "noDeadline",
+      "noCrashReceipt",
+      "noRetry",
+      "noCut",
+      "noDelay",
+      "noTimeout",
+      "noFenceCut",
+      "noMissingState",
+      "noWrongProfile",
+      "noManualStop",
+      "noStarting",
+      "noStopping",
+      "noUnowned",
+      "noFailedStart",
+      "noReadyResume",
+      "noSwitchedAway",
+      "noFailedProbe"
+    ]
+  }
+}
